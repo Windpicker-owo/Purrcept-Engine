@@ -153,7 +153,7 @@ export function ReviewDetail({ client, state, actionId, workspace }: { client: P
           <p><strong>{s.display_name ?? s.adapter_id}</strong></p><p className="muted">发生：{stimulusTime(s.occurred_at)} · 接收：{stimulusTime(s.received_at)}</p>
           <p className="reading-text">{s.text || "（无文字正文）"}</p>
           {s.media.map((m) => {
-            const url = `/api/reviews/${encodeURIComponent(actionId)}/media/${encodeURIComponent(m.media_id)}`;
+            const url = client.apiPath(`/api/reviews/${encodeURIComponent(actionId)}/media/${encodeURIComponent(m.media_id)}`);
             return <div key={m.media_id} className="review-media">
               {["image/png", "image/jpeg", "image/gif", "image/webp"].includes(m.media_type) ? <img src={url} alt={m.name ?? "原始刺激图片"} loading="lazy" />
                 : m.media_type.startsWith("audio/") ? <audio src={url} controls preload="none" aria-label={m.name ?? "原始刺激音频"} /> : null}

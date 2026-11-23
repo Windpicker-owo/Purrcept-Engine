@@ -22,6 +22,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from purrcept_engine.errors import ConfigError, HostStateError
+from purrcept_engine.infrastructure.files import local_media_source
 from purrcept_engine.plugin_system import (
     CallContext,
     CallOutcome,
@@ -94,7 +95,13 @@ class ImageRuntime:
     再释放客户端；原文和像素已经归 Store，不随插件关闭删除。
     """
 
-    def __init__(self, base_dir: Path, evidence: EvidencePort, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        evidence: EvidencePort,
+        client: httpx.AsyncClient,
+        media_roots: tuple[Path, ...] | None = None,
+    ) -> None:
         """接收已经明确取得的客户端和有限存储端口，不启动采集或后台轮询。
 
         Args:
@@ -102,6 +109,7 @@ class ImageRuntime:
             evidence: 完整原文、媒体及不可变分页服务。
             client: 此组件显式借用的客户端，资源寿命由创建者负责。
         """
+        self.media_roots = media_roots
         self.base_dir, self.evidence, self.client = base_dir, evidence, client
         self._tasks: set[asyncio.Task[CallOutcome]] = set()
         self._closing = False
@@ -167,7 +175,8 @@ class ImageRuntime:
             if source.startswith(("http://", "https://")):
                 data = await self._remote_bytes(source)
             else:
-                data = await asyncio.to_thread(_local_bytes, source, self.base_dir)
+                local = local_media_source(source, self.base_dir, self.media_roots)
+                data = await asyncio.to_thread(_local_bytes, local, self.base_dir)
             media_type, width, height = await asyncio.to_thread(_image_properties, data)
         except (ImageInputError, OSError, httpx.HTTPError, httpx.InvalidURL, TimeoutError) as error:
             raise CapabilityInputError(str(error)) from error
@@ -267,6 +276,7 @@ class ImageRuntime:
 def images_blueprint(
     base_dir: Path,
     *,
+    media_roots: tuple[Path, ...] | None = None,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> PluginBlueprint:
     """声明宿主默认 me.view_image，不要求通过 TOML 另启一个图像插件。
@@ -315,7 +325,7 @@ def images_blueprint(
             if client_factory is None
             else client_factory()
         )
-        runtime = ImageRuntime(base_dir, evidence, client)
+        runtime = ImageRuntime(base_dir, evidence, client, media_roots)
         return PluginRuntime(
             (FunctionCapability(declaration, runtime.view_image),),
             close=runtime.close,

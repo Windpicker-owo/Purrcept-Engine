@@ -12,10 +12,12 @@ import hashlib
 import secrets
 import socket
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from importlib.resources import files
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 import uvicorn
@@ -24,12 +26,14 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from purrcept_engine.app.local_http import LocalHttpBoundary
+from purrcept_engine.app.manifest import ProcessConfig, notebook_roots
 from purrcept_engine.app.panel import ControlRequest
 from purrcept_engine.domain.controls.models import ControlError, ControlRecord
 from purrcept_engine.errors import HostStateError, StorageError
+from purrcept_engine.infrastructure.logging import subject_logging
 from purrcept_engine.plugin_system.panels import PairingOperation, PreviewFrame
 from purrcept_engine.values import ActionProtocolError, JsonObject, decode_object
 
@@ -87,14 +91,79 @@ class PanelHost(Protocol):
 
 
 def create_app(
-    host: PanelHost,
+    host: PanelHost | Mapping[str, PanelHost],
     *,
     port: int,
     token: str,
     config_path: Path | None = None,
     owner_data_dir: Path | None = None,
+    process: ProcessConfig | None = None,
 ) -> ASGIApp:
     """构造有限路由与固定来源边界，不监听或启动宿主。"""
+
+    hosts = dict(host) if isinstance(host, Mapping) else {"default": host}
+    if len(hosts) > 1 and process is None:
+        raise ValueError("多主体 Web 服务需要绑定已校验的进程清单。")
+    if not hosts or (process is not None and hosts.keys() != process.subjects.keys()):
+        raise ValueError("Web 宿主登记与进程清单不一致。")
+    default = "default" if "default" in hosts else next(iter(hosts))
+    write_lock = Lock()
+    apps = {
+        key: _subject_app(
+            current,
+            token=token,
+            config_path=process.paths[key] if process else config_path,
+            owner_data_dir=process.subjects[key].host.data_dir if process else owner_data_dir,
+            process=process,
+            subject_id=key,
+            write_lock=write_lock,
+        )
+        for key, current in hosts.items()
+    }
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path", "")
+        if path == "/api/subjects" and scope["method"] in ("GET", "HEAD"):
+            response = _json(
+                {
+                    "subjects": [
+                        {"subject_id": key, "phase": current.query_health().get("phase")}
+                        for key, current in hosts.items()
+                    ],
+                    "default": default,
+                    "manifest": process is not None
+                    and process.subjects[default].manifest_dir is not None,
+                }
+            )
+            await response(scope, receive, send)
+            return
+        key = default
+        if path.startswith("/api/subjects/"):
+            key, _, tail = path.removeprefix("/api/subjects/").partition("/")
+            if key not in apps or not tail:
+                await _json({"error": "subject_missing"}, 404)(scope, receive, send)
+                return
+            scope = {**scope, "path": "/api/" + tail}
+        with subject_logging(key):
+            await apps[key](scope, receive, send)
+
+    return LocalHttpBoundary(dispatch, port=port, token=token)
+
+
+def _subject_app(
+    host: PanelHost,
+    *,
+    token: str,
+    config_path: Path | None,
+    owner_data_dir: Path | None,
+    process: ProcessConfig | None,
+    subject_id: str,
+    write_lock: Lock,
+) -> ASGIApp:
+    """绑定单个宿主的服务端资源，兼容路径复用同一个路由实例。"""
+    registered = process is not None and process.subjects[subject_id].manifest_dir is not None
+    validate = partial(process.validate_save, subject_id) if process and registered else None
+    roots = notebook_roots(process.subjects[subject_id]) if process and registered else None
 
     async def health(request: Request) -> Response:
         del request
@@ -228,12 +297,22 @@ def create_app(
 
     app = Starlette(
         routes=[
-            *phone_routes(host, config_path, owner_data_dir),
+            *phone_routes(
+                host,
+                config_path,
+                owner_data_dir,
+                write_lock=write_lock,
+                validate_resources=validate,
+                web=process.web if process else None,
+            ),
             *admin_routes(
                 host,
                 token=token,
                 config_path=config_path,
                 owner_data_dir=owner_data_dir,
+                write_lock=write_lock,
+                validate_resources=validate,
+                bound_roots=roots,
             ),
             Route("/api/health", health),
             Route("/api/session", session),
@@ -254,7 +333,7 @@ def create_app(
             StorageError: business_error,
         },
     )
-    return LocalHttpBoundary(app, port=port, token=token)
+    return app
 
 
 def _json(value: JsonObject, status: int = 200) -> JSONResponse:
@@ -283,12 +362,14 @@ class WebServer:
 
     def __init__(
         self,
-        host: PanelHost,
+        host: PanelHost | Mapping[str, PanelHost],
         *,
         port: int,
         config_path: Path | None = None,
         owner_data_dir: Path | None = None,
+        process: ProcessConfig | None = None,
     ) -> None:
+        self.process = process
         self.host, self.port = host, port
         self.config_path, self.owner_data_dir = config_path, owner_data_dir
         self._socket: socket.socket | None = None
@@ -317,6 +398,7 @@ class WebServer:
                 token=secrets.token_urlsafe(32),
                 config_path=self.config_path,
                 owner_data_dir=self.owner_data_dir,
+                process=self.process,
             )
             self._socket = listener
             self._server = _LocalServer(

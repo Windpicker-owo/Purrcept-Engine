@@ -435,18 +435,20 @@ export function System({
                       />
                     )}
                   </Field>
-                  <Field label="Web 管理后台端口（web.port）">
-                    {(control) => (
-                      <input
-                        {...control}
-                        type="number"
-                        min={1}
-                        max={65535}
-                        value={general.web_port}
-                        onChange={(e) => setGeneral({ ...general, web_port: Number(e.target.value) || 8765 })}
-                      />
-                    )}
-                  </Field>
+                  {client.subjectId === null && (
+                    <Field label="Web 管理后台端口（web.port）">
+                      {(control) => (
+                        <input
+                          {...control}
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={general.web_port}
+                          onChange={(e) => setGeneral({ ...general, web_port: Number(e.target.value) || 8765 })}
+                        />
+                      )}
+                    </Field>
+                  )}
                 </div>
 
                 <div className="setting-row">

@@ -128,11 +128,20 @@ export class PanelClient {
     private readonly fetcher: FetchPort,
     private readonly storage: StoragePort,
     private readonly identity: () => string,
+    readonly subjectId: string | null = null,
   ) {
     this.restore();
   }
 
   getState = (): PanelState => this.state;
+
+  apiPath(path: string): string {
+    return this.subjectId === null ? path : path.replace(/^\/api\//, `/api/subjects/${encodeURIComponent(this.subjectId)}/`);
+  }
+
+  storageKey(key: string): string {
+    return this.subjectId === null ? key : `${key}:${this.subjectId}`;
+  }
 
   private async ensureToken(): Promise<string> {
     if (this.session === null) {
@@ -143,7 +152,7 @@ export class PanelClient {
 
   private async adminJsonPost(path: string, body: unknown, timeoutMs = 15000): Promise<unknown> {
     const token = await this.ensureToken();
-    const res = await this.fetcher(path, {
+    const res = await this.fetcher(this.apiPath(path), {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json", "X-Purrcept-Token": token },
@@ -220,7 +229,7 @@ export class PanelClient {
 
   uploadVoiceSource = async (bytes: ArrayBuffer): Promise<{ clip_id: string; duration: number }> => {
     const token = await this.ensureToken();
-    const res = await this.fetcher("/api/studio/source", {
+    const res = await this.fetcher(this.apiPath("/api/studio/source"), {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/octet-stream", "X-Purrcept-Token": token },
@@ -242,7 +251,7 @@ export class PanelClient {
   };
 
   voiceOriginalBlob = async (clipId: string): Promise<Blob> => {
-    const res = await this.fetcher(`/api/studio/source/${encodeURIComponent(clipId)}`, {
+    const res = await this.fetcher(this.apiPath(`/api/studio/source/${encodeURIComponent(clipId)}`), {
       cache: "no-store",
       signal: AbortSignal.timeout(20000),
     });
@@ -254,7 +263,7 @@ export class PanelClient {
 
   renderVoicePreviewBlob = async (clipId: string, profile: VoiceProfileData): Promise<Blob> => {
     const token = await this.ensureToken();
-    const res = await this.fetcher("/api/studio/render", {
+    const res = await this.fetcher(this.apiPath("/api/studio/render"), {
       method: "POST",
       cache: "no-store",
       headers: { "Content-Type": "application/json", "X-Purrcept-Token": token },
@@ -330,7 +339,7 @@ export class PanelClient {
 
   private restore(): void {
     try {
-      const raw = this.storage.getItem(STORAGE_KEY);
+      const raw = this.storage.getItem(this.storageKey(STORAGE_KEY));
       if (raw === null) return;
       const saved: unknown = JSON.parse(raw);
       if (!Array.isArray(saved) || saved.length > 16) throw new ContractError("saved_controls");
@@ -368,7 +377,7 @@ export class PanelClient {
   private save(entries: Entry[]): void {
     try {
       this.storage.setItem(
-        STORAGE_KEY,
+        this.storageKey(STORAGE_KEY),
         JSON.stringify(entries.map(({ request, title, rejected }) => ({ request, title, rejected }))),
       );
     } catch {
@@ -383,7 +392,7 @@ export class PanelClient {
   }
 
   private async get(path: string, init?: RequestInit): Promise<Response> {
-    return await this.fetcher(path, { cache: "no-store", ...init, signal: AbortSignal.timeout(8000) });
+    return await this.fetcher(this.apiPath(path), { cache: "no-store", ...init, signal: AbortSignal.timeout(8000) });
   }
 
   refresh = (): Promise<void> => {

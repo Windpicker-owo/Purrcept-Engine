@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -35,6 +37,7 @@ from purrcept_engine.app.admin_notebooks import (
     read_note_sync,
     save_note_sync,
 )
+from purrcept_engine.app.config import EngineConfig
 from purrcept_engine.app.studio.server import Studio
 from purrcept_engine.errors import ConfigError, StorageError
 from purrcept_engine.plugins.live2d.preferences import (
@@ -88,9 +91,12 @@ def admin_routes(
     token: str,
     config_path: Path | None,
     owner_data_dir: Path | None,
+    write_lock: Lock | None = None,
+    validate_resources: Callable[[EngineConfig], None] | None = None,
+    bound_roots: dict[str, Path] | None = None,
 ) -> list[Route]:
     """构造挂载在统一本机来源边界下的真后台管理路由。"""
-    config_lock = asyncio.Lock()
+    config_lock = write_lock or Lock()
     note_lock = asyncio.Lock()
     live2d_lock = asyncio.Lock()
 
@@ -166,27 +172,31 @@ def admin_routes(
                 {"error": "config_invalid", "message": "配置提交内容过大或格式无效。"}, status
             )
 
-        async with config_lock:
-            try:
-                saved = await asyncio.to_thread(
-                    save_config_file,
+        def save() -> JsonObject:
+            with config_lock:
+                return save_config_file(
                     config_path,
                     parsed_save,
                     owner_data_dir=owner_data_dir,
+                    validate_resources=validate_resources,
                 )
-                new_voice, new_rate, new_exe = await asyncio.to_thread(
-                    resolve_studio_target, config_path
-                )
-                studio.path, studio.rate, studio.executable = new_voice, new_rate, new_exe
-                return _json(saved)
-            except (ConfigError, ParseError, tomllib.TOMLDecodeError) as err:
-                return _json({"error": "config_rejected", "message": str(err)}, 409)
-            except OSError as err:
-                return _json({"error": "config_io", "message": f"配置写入失败：{err}"}, 500)
+
+        try:
+            saved = await asyncio.to_thread(save)
+            studio.path, studio.rate, studio.executable = await asyncio.to_thread(
+                resolve_studio_target, config_path
+            )
+            return _json(saved)
+        except (ConfigError, ParseError, tomllib.TOMLDecodeError) as err:
+            return _json({"error": "config_rejected", "message": str(err)}, 409)
+        except OSError as err:
+            return _json({"error": "config_io", "message": f"配置写入失败：{err}"}, 500)
 
     async def notebooks_list(request: Request) -> Response:
         del request
-        return _json(await asyncio.to_thread(list_notebooks_sync, config_path))
+        return _json(
+            await asyncio.to_thread(list_notebooks_sync, config_path, bound_roots=bound_roots)
+        )
 
     async def notebooks_file(request: Request) -> Response:
         if request.method == "GET":
@@ -195,7 +205,9 @@ def admin_routes(
             if not instance or not rel_path:
                 return _json({"error": "note_invalid", "message": "缺少笔记实例或路径参数。"}, 400)
             try:
-                note = await asyncio.to_thread(read_note_sync, config_path, instance, rel_path)
+                note = await asyncio.to_thread(
+                    read_note_sync, config_path, instance, rel_path, bound_roots=bound_roots
+                )
                 return _json(note)
             except FileNotFoundError as err:
                 return _json({"error": "note_missing", "message": str(err)}, 404)
@@ -208,7 +220,9 @@ def admin_routes(
             return _json({"error": "note_invalid", "message": "笔记保存参数无效或超过上限。"}, 400)
         async with note_lock:
             try:
-                saved = await asyncio.to_thread(save_note_sync, config_path, body)
+                saved = await asyncio.to_thread(
+                    save_note_sync, config_path, body, bound_roots=bound_roots
+                )
                 return _json(saved)
             except FileNotFoundError as err:
                 return _json({"error": "note_missing", "message": str(err)}, 404)

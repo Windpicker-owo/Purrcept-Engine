@@ -8,7 +8,10 @@ WebServer 内存保存；保存沿用宿主已经持有的运行锁，只影响�
 from __future__ import annotations
 
 import asyncio
+import tomllib
+from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 from uuid import uuid4
 
@@ -16,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from purrcept_engine.app.config import EngineConfig, WebSettings
 from purrcept_engine.errors import ConfigError, HostStateError
 from purrcept_engine.plugin_system.panels import PairingOperation
 from purrcept_engine.values import JsonObject, decode_object, encode_json
@@ -43,7 +47,13 @@ class PhoneWebHost(Protocol):
 
 
 def phone_routes(
-    host: PhoneWebHost, config_path: Path | None, owner_data_dir: Path | None
+    host: PhoneWebHost,
+    config_path: Path | None,
+    owner_data_dir: Path | None,
+    *,
+    write_lock: Lock | None = None,
+    validate_resources: Callable[[EngineConfig], None] | None = None,
+    web: WebSettings | None = None,
 ) -> list[Route]:
     """为同一个本机来源边界创建路由；不自行监听或开启配对。
 
@@ -63,6 +73,19 @@ def phone_routes(
     plan: PhoneSetupPlan | None = None
     preview_id: str | None = None
     saving = asyncio.Lock()
+    config_lock = write_lock or Lock()
+
+    def save_plan(current: PhoneSetupPlan) -> Path:
+        with config_lock:
+            if validate_resources is not None:
+                validate_resources(
+                    EngineConfig.validate(
+                        tomllib.loads(current.proposed),
+                        base_dir=current.path.parent,
+                        interpolate_env=True,
+                    )
+                )
+            return apply(current, owner_data_dir=owner_data_dir)
 
     async def setup(request: Request) -> JSONResponse:
         """读取公开设置或预览/提交下次启动的 Phone 配置，禁止任意文件路径。"""
@@ -81,7 +104,8 @@ def phone_routes(
                     None if plugin is None else PhoneSettings.model_validate(plugin.configuration())
                 )
                 port = 8766 if settings is None else settings.port
-                if config.web.enabled and port == config.web.port:
+                listener = web or config.web
+                if listener.enabled and port == listener.port:
                     port = 8767 if port == 8766 else 8766
                 addresses = await asyncio.to_thread(candidate_addresses)
                 return _json(
@@ -111,7 +135,7 @@ def phone_routes(
                         return _json({"message": "请填写电脑地址和端口。"}, 400)
                     plan = None
                     preview_id = None
-                    prepared = await asyncio.to_thread(prepare, config_path, address, port)
+                    prepared = await asyncio.to_thread(prepare, config_path, address, port, web=web)
                     plan, preview_id = prepared, uuid4().hex
                     return _json(
                         {
@@ -128,7 +152,7 @@ def phone_routes(
                     return _json({"message": "预览已失效，请重新查看改动。"}, 409)
                 current = plan
                 plan, preview_id = None, None
-                backup = await asyncio.to_thread(apply, current, owner_data_dir=owner_data_dir)
+                backup = await asyncio.to_thread(save_plan, current)
                 return _json({"saved": True, "restart_required": True, "backup_name": backup.name})
         except ConfigError as error:
             return _json({"message": str(error)}, 409)

@@ -12,7 +12,7 @@ import os
 import re
 import tempfile
 import tomllib
-from collections.abc import Iterator, Mapping, MutableMapping, MutableSequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, MutableSequence
 from pathlib import Path
 from typing import Literal, TypeGuard, cast
 
@@ -530,7 +530,9 @@ def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> 
                 doc.add(item)
 
 
-def _apply_visual_update(original_text: str, payload: VisualSave) -> str:
+def _apply_visual_update(
+    original_text: str, payload: VisualSave, *, process_web: bool = False
+) -> str:
     """在保留原有 TOML 注释的前提下更新核心配置段、模型与插件表。"""
     doc = tomlkit.parse(original_text)
     loaded_orig: object = tomllib.loads(original_text)
@@ -543,9 +545,10 @@ def _apply_visual_update(original_text: str, payload: VisualSave) -> str:
     host_tbl = _ensure_table(doc, "host")
     host_tbl["data_dir"] = payload.general.data_dir
 
-    web_tbl = _ensure_table(doc, "web")
-    web_tbl["enabled"] = payload.general.web_enabled
-    web_tbl["port"] = payload.general.web_port
+    if not process_web:
+        web_tbl = _ensure_table(doc, "web")
+        web_tbl["enabled"] = payload.general.web_enabled
+        web_tbl["port"] = payload.general.web_port
 
     log_tbl = _ensure_table(doc, "logging")
     log_tbl["level"] = payload.general.log_level
@@ -625,6 +628,7 @@ def save_config_file(
     payload: VisualSave | RawSave,
     *,
     owner_data_dir: Path | None,
+    validate_resources: Callable[[EngineConfig], None] | None = None,
 ) -> JsonObject:
     """校验并原子写回 purrcept.toml，自动滚动保留最近 5 份配置备份。"""
     if config_path is None or not config_path.is_file():
@@ -637,7 +641,9 @@ def save_config_file(
 
     original_text = original_bytes.decode("utf-8-sig")
     if isinstance(payload, VisualSave):
-        proposed = _apply_visual_update(original_text, payload)
+        proposed = _apply_visual_update(
+            original_text, payload, process_web=validate_resources is not None
+        )
     else:
         proposed = payload.raw_toml
     proposed = _config_secret_view(proposed, original=original_text)
@@ -646,6 +652,9 @@ def save_config_file(
     validated = EngineConfig.validate(
         parsed_proposed, base_dir=resolved_path.parent, interpolate_env=True
     )
+
+    if validate_resources is not None:
+        validate_resources(validated)
 
     if owner_data_dir is not None and owner_data_dir.resolve() != validated.host.data_dir.resolve():
         raise ConfigError("运行期间不允许更改正在占用的 host.data_dir 目录。")

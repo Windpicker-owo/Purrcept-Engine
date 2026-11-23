@@ -11,18 +11,25 @@ import signal
 import sys
 import time
 import traceback
+from functools import partial
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from purrcept_engine.app.config import LogLevel, load_config
+from purrcept_engine.app.config import LogLevel
 from purrcept_engine.app.host import EngineHost
 from purrcept_engine.app.host_types import HostSnapshot
+from purrcept_engine.app.manifest import load_process_config
 from purrcept_engine.app.onboarding import render_plugin_guide, run_interactive_init
 from purrcept_engine.app.stdin import ConsoleIngress, WindowsLineReader
 from purrcept_engine.domain.health import ComponentHealth
 from purrcept_engine.errors import ConfigError, EngineError
-from purrcept_engine.infrastructure.logging import CliLogging, console_logging, redact_secrets
+from purrcept_engine.infrastructure.logging import (
+    CliLogging,
+    console_logging,
+    redact_secrets,
+    subject_logging,
+)
 
 if TYPE_CHECKING:
     from purrcept_engine.app.web import WebServer
@@ -113,14 +120,20 @@ def main() -> int:
         elif args.command.startswith("db-"):
             from purrcept_engine.infrastructure.sqlite.maintenance_cli import maintain
 
-            selected = None if args.data_dir is not None else load_config(config_path)
-            data_dir = (
-                args.data_dir.resolve()
-                if args.data_dir is not None
-                else selected.host.data_dir
-                if selected is not None
-                else Path.cwd()
-            )
+            selected = None
+            if args.data_dir is not None:
+                data_dir = args.data_dir.resolve()
+            else:
+                process = load_process_config(config_path)
+                key = args.target or (
+                    next(iter(process.subjects)) if len(process.subjects) == 1 else None
+                )
+                if key not in process.subjects:
+                    raise ConfigError(
+                        f"请在 {args.command} 后指定主体 ID：{', '.join(process.subjects)}"
+                    )
+                selected = process.subjects[key]
+                data_dir = selected.host.data_dir
             result = maintain(
                 data_dir,
                 args.command,
@@ -160,11 +173,16 @@ def main() -> int:
                     "查看各插件配置说明。"
                 )
         elif args.command == "check":
-            EngineHost(load_config(config_path))
+            for config in load_process_config(config_path).subjects.values():
+                EngineHost(config)
             print(f"配置校验通过（{config_path}）：模型引用、插件声明与本地依赖均正常。")
         elif args.command == "catalog":
-            host = EngineHost(load_config(config_path))
-            print(f"目录版本：{host.catalog.version}\n{host.catalog.instructions}")
+            process = load_process_config(config_path)
+            for key, config in process.subjects.items():
+                host = EngineHost(config)
+                if len(process.subjects) > 1:
+                    print(f"[{key}]")
+                print(f"目录版本：{host.catalog.version}\n{host.catalog.instructions}")
         else:
             initial_level: LogLevel = cli_level or "INFO"
             with console_logging(level=initial_level):
@@ -195,53 +213,62 @@ def main() -> int:
 async def _run(config_path: Path, *, level_override: LogLevel | None = None) -> None:
     """加载配置并常驻运行宿主，处理 Ctrl+C 优雅关闭与二次信号强制退出。"""
     started = time.perf_counter()
-    config = load_config(config_path)
-    effective_level: LogLevel = level_override or config.logging.level
-    logging.getLogger("purrcept_engine").setLevel(effective_level)
-    for handler in logging.getLogger("purrcept_engine").handlers:
+    process = load_process_config(config_path)
+    multiple = len(process.subjects) > 1
+    effective_level = min(
+        logging.getLevelNamesMapping()[level_override or c.logging.level]
+        for c in process.subjects.values()
+    )
+    package = logging.getLogger("purrcept_engine")
+    package.setLevel(effective_level)
+    for handler in package.handlers:
         handler.setLevel(effective_level)
 
-    early_timings = {"configuration": (time.perf_counter() - started) * 1000}
+    timings = {"configuration": (time.perf_counter() - started) * 1000}
     logging.getLogger(__name__).info(
-        "配置已加载（日志级别=%s）。",
-        effective_level,
-        extra={"stage": "configuration", "duration_ms": early_timings["configuration"]},
+        "配置已加载。", extra={"stage": "configuration", "duration_ms": timings["configuration"]}
     )
-    logs: CliLogging | None = None
+    declaration_times: dict[str, float] = {}
+    logs: dict[str, CliLogging] = {}
+    hosts: dict[str, EngineHost] = {}
+    logger = logging.getLogger(__name__)
 
-    def acquired(data_dir: Path) -> None:
-        """取得数据目录锁后挂载文件滚动日志。"""
-        nonlocal logs
+    def acquired(key: str, data_dir: Path) -> None:
+        settings = process.subjects[key].logging
         try:
-            logs = CliLogging.open(
+            log = logs[key] = CliLogging.open(
                 data_dir,
-                retention_days=config.logging.retention_days,
-                max_bytes=config.logging.max_bytes,
-                max_files=config.logging.max_files,
-                level=effective_level,
+                retention_days=settings.retention_days,
+                max_bytes=settings.max_bytes,
+                max_files=settings.max_files,
+                level=level_override or settings.level,
                 include_console=False,
+                subject_id=key,
             )
-            for stage, duration in early_timings.items():
-                logs.record_startup_phase(stage, duration)
-        except (OSError, UnicodeError) as error:
-            logging.getLogger(__name__).warning(
-                "日志文件初始化失败（%s），本次仅输出终端日志。",
-                error,
-                extra={"error_type": type(error).__name__},
-            )
+            for stage, duration in {
+                **timings,
+                "plugin_declarations": declaration_times[key],
+            }.items():
+                log.record_startup_phase(stage, duration)
+        except (OSError, UnicodeError):
+            logger.exception("日志文件初始化失败，本次仅输出终端日志。")
 
-    declared = time.perf_counter()
-    host = EngineHost(config, on_data_dir_acquired=acquired)
-    early_timings["plugin_declarations"] = (time.perf_counter() - declared) * 1000
-    logging.getLogger(__name__).info(
-        "已校验 %d 个插件声明。",
-        len([p for p in config.plugins if p.enabled]),
-        extra={
-            "stage": "plugin_declarations",
-            "plugin_count": len(config.plugins),
-            "duration_ms": early_timings["plugin_declarations"],
-        },
-    )
+    for key, config in process.subjects.items():
+        declared = time.perf_counter()
+        with subject_logging(key):
+            if multiple:
+                hosts[key] = EngineHost(
+                    config,
+                    on_data_dir_acquired=partial(acquired, key),
+                    console_output=lambda text, key=key: print(f"[{key}] {text}", flush=True),
+                )
+            else:
+                hosts[key] = EngineHost(config, on_data_dir_acquired=partial(acquired, key))
+            declaration_times[key] = (time.perf_counter() - declared) * 1000
+            logger.info(
+                "已校验插件声明。",
+                extra={"stage": "plugin_declarations", "duration_ms": declaration_times[key]},
+            )
     loop = asyncio.get_running_loop()
     requested = asyncio.Event()
     signalled = False
@@ -260,60 +287,86 @@ async def _run(config_path: Path, *, level_override: LogLevel | None = None) -> 
     previous_term = signal.signal(signal.SIGTERM, request_close)
     ingress: ConsoleIngress | None = None
     web: WebServer | None = None
-    log_maintenance: asyncio.Task[None] | None = None
+    maintenance: list[asyncio.Task[None]] = []
     observers: set[asyncio.Task[bool | None]] = set()
+
+    async def start_subject(key: str, host: EngineHost) -> None:
+        with subject_logging(key):
+            await host.start()
+            if key in logs:
+                maintenance.append(asyncio.create_task(_maintain_logs(logs[key], requested)))
+            identity = host.query().instance_id
+            print(
+                f"Engine 已就绪（实例 {identity}）。"
+                if not multiple
+                else f"[{key}] Engine 已就绪（实例 {identity}）。",
+                flush=True,
+            )
+
+    async def close_subject(key: str, host: EngineHost) -> HostSnapshot:
+        with subject_logging(key):
+            return await host.close()
+
+    starting: dict[asyncio.Task[None], str] = {}
     try:
-        if config.web.enabled:
+        if process.web.enabled:
             from purrcept_engine.app.web import WebServer
 
-            web = WebServer(
-                host,
-                port=config.web.port,
-                config_path=config_path,
-                owner_data_dir=config.host.data_dir,
-            )
+            web = WebServer(hosts, port=process.web.port, process=process)
             web_started = time.perf_counter()
             await web.start()
-            early_timings["web"] = (time.perf_counter() - web_started) * 1000
-            logging.getLogger(__name__).info(
-                "WebUI 本机面板已启动。",
-                extra={"stage": "web", "duration_ms": early_timings["web"]},
-            )
+            timings["web"] = (time.perf_counter() - web_started) * 1000
             print(f"本机面板：{web.url}", flush=True)
-        await host.start()
-        if logs is not None:
-            log_maintenance = asyncio.create_task(_maintain_logs(logs, requested))
-        instance_id = host.query().instance_id
-        logging.getLogger(__name__).info(
-            "宿主已就绪（控制台输入=%s）。",
-            "已开启" if config.console else "已关闭",
-            extra={"host_instance": instance_id},
-        )
-        stdin_available = config.console and _has_readable_stdin()
-        if config.console and not stdin_available:
-            logging.getLogger(__name__).info(
-                "标准输入无原生句柄，已跳过终端键盘监听（me.console.output 仍正常可用）。"
+
+        enabled = {key: host for key, host in hosts.items() if process.subjects[key].console}
+
+        observers.add(asyncio.create_task(requested.wait()))
+        starting = {
+            asyncio.create_task(start_subject(key, host)): key for key, host in hosts.items()
+        }
+        failures: list[BaseException] = []
+        while starting:
+            done, _ = await asyncio.wait(
+                [*starting, *observers], return_when=asyncio.FIRST_COMPLETED
             )
-        hint = (
-            "直接输入文字回车即可发送刺激；按 Ctrl+C 退出。"
-            if stdin_available
-            else "按 Ctrl+C 退出。"
-        )
-        print(f"Engine 已就绪（实例 {instance_id}）。{hint}", flush=True)
-        if stdin_available:
-            ingress = ConsoleIngress(
-                host,
-                WindowsLineReader(sys.stdin, max_bytes=config.execution.pending_input_bytes),
+            for observer in observers.intersection(done):
+                await observer
+                return
+            for task in list(starting):
+                if task not in done:
+                    continue
+                key = starting.pop(task)
+                try:
+                    await task
+                except (Exception, BaseExceptionGroup, asyncio.CancelledError) as error:
+                    with subject_logging(key):
+                        logger.exception("主体启动失败。")
+                    if not multiple:
+                        raise
+                    failures.append(error)
+        if len(failures) == len(hosts):
+            raise BaseExceptionGroup("宿主启动失败。", failures)
+        if enabled and _has_readable_stdin():
+            limit = max(
+                process.subjects[key].execution.pending_input_bytes
+                + (len(key) + 2 if multiple else 0)
+                for key in enabled
             )
-            ingress.start()
-            close_requested = asyncio.create_task(requested.wait())
-            input_failed = asyncio.create_task(ingress.wait_failed())
-            observers.update((close_requested, input_failed))
-            done, _ = await asyncio.wait(observers, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                await task
-        else:
-            await requested.wait()
+            if multiple:
+                print(f"输入 @主体ID 消息（{', '.join(enabled)}），按 Ctrl+C 退出。", flush=True)
+            else:
+                print("直接输入文字回车即可发送刺激；按 Ctrl+C 退出。", flush=True)
+            with subject_logging(None if multiple else next(iter(enabled))):
+                ingress = ConsoleIngress(
+                    enabled if multiple else next(iter(enabled.values())),
+                    WindowsLineReader(sys.stdin, max_bytes=limit),
+                )
+                ingress.start()
+            observers.add(asyncio.create_task(ingress.wait_failed()))
+
+        done, _ = await asyncio.wait(observers, return_when=asyncio.FIRST_COMPLETED)
+        for observer in done:
+            await observer
     except BaseException as error:
         if not isinstance(error, asyncio.CancelledError):
             ComponentHealth("cli").fail(error)
@@ -327,23 +380,38 @@ async def _run(config_path: Path, *, level_override: LogLevel | None = None) -> 
             if ingress is not None:
                 await ingress.close()
             try:
-                closes = [host.close()]
+                closes = [close_subject(key, host) for key, host in hosts.items()]
                 if web is not None:
                     results = await asyncio.gather(*closes, web.close(), return_exceptions=True)
                 else:
                     results = await asyncio.gather(*closes, return_exceptions=True)
                 errors = [result for result in results if isinstance(result, BaseException)]
+                for (key, host), snapshot in zip(hosts.items(), results, strict=False):
+                    if isinstance(snapshot, BaseException):
+                        continue
+                    if not isinstance(snapshot, HostSnapshot):
+                        raise TypeError("宿主关闭没有返回生命周期快照。")
+                    if snapshot.phase != "closed":
+                        print(
+                            f"[{key}] 关闭未完成：{', '.join(snapshot.pending_resources)}。",
+                            flush=True,
+                        )
+                        with subject_logging(key):
+                            try:
+                                await host.wait_closed()
+                            except (Exception, BaseExceptionGroup) as error:
+                                if not multiple and not errors:
+                                    raise
+                                errors.append(error)
                 if errors:
                     raise BaseExceptionGroup("应用接入与宿主收尾失败。", errors)
-                snapshot = results[0]
-                if not isinstance(snapshot, HostSnapshot):
-                    raise TypeError("宿主关闭没有返回生命周期快照。")
-                if snapshot.phase != "closed":
-                    print(f"关闭未完成：{', '.join(snapshot.pending_resources)}。", flush=True)
-                    await host.wait_closed()
             except (Exception, BaseExceptionGroup) as failure:
                 ComponentHealth("shutdown").fail(failure)
-                pending = host.query().pending_resources
+                pending = [
+                    f"{key}/{item}"
+                    for key, host in hosts.items()
+                    for item in host.query().pending_resources
+                ]
                 if pending:
                     # 底层非 daemon 线程尚未释放时，保留二次 Ctrl+C 强退处理器，
                     # 使用户仍可结束卡在资源收尾中的进程。
@@ -357,12 +425,17 @@ async def _run(config_path: Path, *, level_override: LogLevel | None = None) -> 
         finally:
             try:
                 requested.set()
-                if log_maintenance is not None:
-                    await log_maintenance
+                for task, key in starting.items():
+                    try:
+                        await task
+                    except (Exception, BaseExceptionGroup, asyncio.CancelledError):
+                        with subject_logging(key):
+                            logger.exception("收尾期间主体启动失败。")
+                await asyncio.gather(*maintenance)
             finally:
                 try:
-                    if logs is not None:
-                        logs.close()
+                    for log in logs.values():
+                        log.close()
                 finally:
                     signal.signal(signal.SIGINT, previous)
                     signal.signal(signal.SIGTERM, previous_term)

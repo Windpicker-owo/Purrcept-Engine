@@ -18,9 +18,9 @@ type StreamEntry =
 
 const SENDER_STORAGE_KEY = "purrcept-chat-sender-v1";
 
-function readInitialSender(): string {
+function readInitialSender(key: string): string {
   try {
-    return window.sessionStorage.getItem(SENDER_STORAGE_KEY) ?? "";
+    return window.sessionStorage.getItem(key) ?? "";
   } catch {
     return "";
   }
@@ -90,7 +90,7 @@ export function Chat({
   const [feed, setFeed] = useState<ChatFeed | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [senderName, setSenderName] = useState(readInitialSender);
+  const [senderName, setSenderName] = useState(() => readInitialSender(client.storageKey(SENDER_STORAGE_KEY)));
   const [editingSender, setEditingSender] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
@@ -131,7 +131,7 @@ export function Chat({
   const updateSender = (val: string): void => {
     setSenderName(val);
     try {
-      window.sessionStorage.setItem(SENDER_STORAGE_KEY, val);
+      window.sessionStorage.setItem(client.storageKey(SENDER_STORAGE_KEY), val);
     } catch {
       // 忽略隐私模式限制
     }

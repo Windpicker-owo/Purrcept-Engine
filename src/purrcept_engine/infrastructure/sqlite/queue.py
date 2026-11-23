@@ -14,6 +14,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import closing
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -171,7 +172,9 @@ class SqliteExecutor:
         self._closing = False
         self._connection_closing = False
         self._failure: BaseException | None = None
-        self._thread = threading.Thread(target=self._run, name="purrcept-storage", daemon=False)
+        self._thread = threading.Thread(
+            target=copy_context().run, args=(self._run,), name="purrcept-storage", daemon=False
+        )
         self._change_revision = 0
         self._changed = asyncio.Event()
 

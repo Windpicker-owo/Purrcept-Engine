@@ -11,5 +11,27 @@ const storage = {
   getItem: (key: string): string | null => window.sessionStorage.getItem(key),
   setItem: (key: string, value: string): void => window.sessionStorage.setItem(key, value),
 };
-const client = new PanelClient((path, options) => fetch(path, options), storage, () => crypto.randomUUID());
-createRoot(element).render(<App client={client} />);
+const root = createRoot(element);
+
+async function openPanel(): Promise<void> {
+  try {
+    const response = await fetch("/api/subjects", { cache: "no-store", signal: AbortSignal.timeout(8000) });
+    let subjects: string[] = [];
+    let selected: string | null = null;
+    if (response.status !== 404) {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      subjects = data.subjects.map((item: { subject_id: string }) => item.subject_id);
+      const requested = new URLSearchParams(window.location.search).get("subject");
+      if (data.manifest || subjects.length > 1 || data.default !== "default") {
+        selected = requested && subjects.includes(requested) ? requested : data.default;
+      }
+    }
+    const client = new PanelClient((path, init) => fetch(path, init), storage, () => crypto.randomUUID(), selected);
+    root.render(<App client={client} subjects={subjects} />);
+  } catch (error) {
+    root.render(<main><p role="alert">主体列表读取失败：{String(error)}</p><button onClick={openPanel}>重试</button></main>);
+  }
+}
+
+void openPanel();

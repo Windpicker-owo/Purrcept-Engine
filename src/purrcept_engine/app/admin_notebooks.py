@@ -63,7 +63,7 @@ def _safe_note_path(root: Path, rel_path: str) -> Path:
         raise ValueError("笔记路径不合法。")
     candidate = (root / cleaned).resolve()
     try:
-        candidate.relative_to(root.resolve())
+        candidate.relative_to(root)
     except ValueError as err:
         raise ValueError("笔记路径不能越出笔记本根目录。") from err
     if candidate.suffix.lower() not in _NOTE_SUFFIXES:
@@ -71,9 +71,11 @@ def _safe_note_path(root: Path, rel_path: str) -> Path:
     return candidate
 
 
-def list_notebooks_sync(config_path: Path | None) -> JsonObject:
+def list_notebooks_sync(
+    config_path: Path | None, *, bound_roots: dict[str, Path] | None = None
+) -> JsonObject:
     """列出所有已发现 Notebook 实例下的笔记与技能摘要。"""
-    roots = discover_notebooks(config_path)
+    roots = bound_roots.items() if bound_roots is not None else discover_notebooks(config_path)
     if not roots:
         return {"available": False, "instances": []}
     instances: list[JsonValue] = []
@@ -141,9 +143,15 @@ def list_notebooks_sync(config_path: Path | None) -> JsonObject:
     return {"available": True, "instances": instances}
 
 
-def read_note_sync(config_path: Path | None, instance: str, rel_path: str) -> JsonObject:
+def read_note_sync(
+    config_path: Path | None,
+    instance: str,
+    rel_path: str,
+    *,
+    bound_roots: dict[str, Path] | None = None,
+) -> JsonObject:
     """读取单篇笔记全文与乐观锁哈希版本。"""
-    roots = dict(discover_notebooks(config_path))
+    roots = bound_roots if bound_roots is not None else dict(discover_notebooks(config_path))
     root = roots.get(instance)
     if root is None:
         raise FileNotFoundError("未找到对应的笔记本实例。")
@@ -161,13 +169,14 @@ def read_note_sync(config_path: Path | None, instance: str, rel_path: str) -> Js
     }
 
 
-def save_note_sync(config_path: Path | None, payload: NoteSave) -> JsonObject:
+def save_note_sync(
+    config_path: Path | None, payload: NoteSave, *, bound_roots: dict[str, Path] | None = None
+) -> JsonObject:
     """校验乐观锁版本后原子保存单篇笔记或技能文件。"""
-    roots = dict(discover_notebooks(config_path))
+    roots = bound_roots if bound_roots is not None else dict(discover_notebooks(config_path))
     root = roots.get(payload.instance)
     if root is None:
         raise FileNotFoundError("未找到对应的笔记本实例。")
-    root.mkdir(parents=True, exist_ok=True)
     target = _safe_note_path(root, payload.path)
     creating = payload.revision in (None, "", "missing")
     if not creating:

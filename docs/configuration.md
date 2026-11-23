@@ -33,6 +33,41 @@ uv run purrcept-engine run              # 正常启动（终端默认输出人�
 uv run purrcept-engine --debug run      # 开启 DEBUG 级别日志与详细堆栈排查问题
 ```
 
+## 在同一进程运行多个主体
+
+为每个主体准备独立目录。先运行下面两条命令，分别填写模型、角色和插件配置。
+
+```powershell
+uv run purrcept-engine --config subjects/jerrymiao/purrcept.toml init
+uv run purrcept-engine --config subjects/kuri/purrcept.toml init
+```
+
+在它们上方创建根清单 `purrcept.toml`。
+
+```toml
+# 可选：两个主体都可以用看图、听音频能力读取这里的文件。
+shared_media_dirs = ["shared/media"]
+
+[web]
+enabled = true
+port = 8765
+
+[subjects.jerrymiao]
+config = "subjects/jerrymiao/purrcept.toml"
+
+[subjects.kuri]
+config = "subjects/kuri/purrcept.toml"
+```
+
+- 在根清单目录执行 `purrcept-engine check` 或 `purrcept-engine run`。同一进程内，每个主体各自持有数据库、手账、插件实例和模型会话。一个主体休息或停止后，其余主体仍可接收消息。
+- 主体 ID 支持英文字母、数字、下划线和连字符。根清单的 `[web]` 管理整个进程的面板监听。子配置沿用单主体格式，各自支持环境变量插值；根清单不能同时声明 `[subject]`。
+- 子配置路径和公共媒体目录相对根清单解析。数据、手账和插件相对路径以各自的子配置目录为基准。`local/包名:factory` 优先查找子配置旁的 `plugins/包名`，缺少该包时再查找根清单旁的同名包。
+- 启动和后台保存子配置时均会检查路径和监听地址。不同主体的配置目录、`host.data_dir`、Notebook 根目录及已知内置插件的私有写入路径必须互不重叠，包括规范化后相同或彼此包含。显式公共媒体目录也须与私有路径分开。Web、Phone 与反向 QQ 监听应使用不同端口或互不冲突的绑定地址。
+- 多主体清单中的 `me.view_image` 和 `me.listen_audio` 可读取本主体配置目录、数据目录、手账根目录及 `shared_media_dirs` 内的本地文件。检查按文件实际路径进行。
+- 终端输入 `@kuri 你好` 即可定向发送，目标需在子配置中开启 `console`。主体输出带 ID，文件日志分别保存在各自数据目录的 `logs/`。数据库维护可用 `purrcept-engine db-stats kuri` 选择主体。
+- 面板顶部可切换主体。`GET /api/subjects` 返回登记顺序、主体阶段及默认 ID。如需调试指定主体，可访问 `/api/subjects/kuri/chat`、`/api/subjects/kuri/config` 或 `/api/subjects/kuri/notebooks`。后台配置保存仅写入所选子文件，保留最近五份配置备份，重启后生效。
+- 已有单主体配置可继续原样使用，内部 ID 为 `default`，终端仍可直接输入消息，本地媒体仍沿用原读取范围。旧 `/api/...` 路径在多主体下优先指向名为 `default` 的主体，否则指向清单的首个主体。
+
 ## 2. 最小单模型配置示例
 
 只需声明一个 OpenAI 兼容模型即可同时驱动主脑（`foreground`）、后台反思（`reflection`，省略时自动沿用 `foreground`）与收件箱注意评估（`attention`）：

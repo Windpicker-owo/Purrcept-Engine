@@ -306,3 +306,28 @@ describe("只读观察与稳定身份", () => {
     expect(client.getState().entries[0]?.unresolved).toBe(false);
   });
 });
+
+
+it("主体的请求、控制缓存和恢复状态各自独立", async () => {
+  const saved = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => { saved.set(key, value); },
+  };
+  function clientFor(id: string): PanelClient {
+    return new PanelClient(async (path, init) => {
+      const base = `/api/subjects/${id}`;
+      if (path === base + "/session") return json({ instance_id: "host-1", token: id });
+      if (path === base + "/snapshot") return json(host());
+      if (path === base + "/controls") return json(result(controlRequest(JSON.parse(String(init?.body))), "completed"), 202);
+      throw new Error(path);
+    }, storage, () => "same-request", id);
+  }
+  const first = clientFor("miao");
+  const second = clientFor("kuri");
+  await Promise.all([first.refresh(), second.refresh()]);
+  expect(first.getState().online && second.getState().online).toBe(true);
+  await first.submit("computer", "connect", "1", {}, "连接");
+  expect(clientFor("miao").getState().entries).toHaveLength(1);
+  expect(clientFor("kuri").getState().entries).toHaveLength(0);
+});

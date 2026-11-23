@@ -22,7 +22,7 @@ import tomlkit
 from tomlkit.exceptions import ParseError
 from tomlkit.items import AoT, Array, Table
 
-from purrcept_engine.app.config import EngineConfig
+from purrcept_engine.app.config import EngineConfig, WebSettings
 from purrcept_engine.app.phone_cli import initialize
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.locking import InstanceLock
@@ -64,7 +64,9 @@ def candidate_addresses() -> tuple[str, ...]:
     )
 
 
-def prepare(path: Path, address: str, port: int) -> PhoneSetupPlan:
+def prepare(
+    path: Path, address: str, port: int, *, web: WebSettings | None = None
+) -> PhoneSetupPlan:
     """读取有效 Engine 配置并预览唯一内置 Phone 实例的改动。
 
     Args:
@@ -85,7 +87,7 @@ def prepare(path: Path, address: str, port: int) -> PhoneSetupPlan:
     try:
         text = original.decode("utf-8-sig")
         raw = tomllib.loads(text)
-        config = EngineConfig.validate(raw, base_dir=path.parent)
+        config = EngineConfig.validate(raw, base_dir=path.parent, interpolate_env=True)
         document = tomlkit.parse(text)
     except (UnicodeError, tomllib.TOMLDecodeError, ParseError):
         raise ConfigError("无法解析配置；请先修复 TOML 格式，原文件未改动。") from None
@@ -115,7 +117,8 @@ def prepare(path: Path, address: str, port: int) -> PhoneSetupPlan:
         valid_address = False
     if not valid_address:
         raise ConfigError("请填写手机可访问的电脑地址；不要填写 localhost、协议、端口或路径。")
-    if config.web.enabled and port == config.web.port:
+    listener = web or config.web
+    if listener.enabled and port == listener.port:
         raise ConfigError("此端口已由 Engine WebUI 使用，请为手机选择其他端口，例如 8767。")
 
     matches = [index for index, plugin in enumerate(config.plugins) if plugin.entry == "phone"]
@@ -179,9 +182,11 @@ def prepare(path: Path, address: str, port: int) -> PhoneSetupPlan:
         "pairing_enabled": True,
         "invitation_file": str(settings.invitation_file).replace("\\", "/"),
     }.items():
+        if key in ("certificate", "private_key", "invitation_file") and key in values:
+            continue
         values[key] = value
     proposed = tomlkit.dumps(document)
-    EngineConfig.validate(tomllib.loads(proposed), base_dir=path.parent)
+    EngineConfig.validate(tomllib.loads(proposed), base_dir=path.parent, interpolate_env=True)
     return PhoneSetupPlan(
         path,
         f"https://{host}:{port}",

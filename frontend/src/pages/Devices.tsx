@@ -219,7 +219,7 @@ function VoiceControls({ client, state, device }: { client: PanelClient; state: 
   );
 }
 
-function CachedPreview({ device, online, refreshAt }: { device: Device; online: boolean; refreshAt: number | null }): ReactElement {
+function CachedPreview({ client, device, online, refreshAt }: { client: PanelClient; device: Device; online: boolean; refreshAt: number | null }): ReactElement {
   const [frame, setFrame] = useState<{ url: string; captured: number | null; etag: string | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [empty, setEmpty] = useState(false);
@@ -232,7 +232,7 @@ function CachedPreview({ device, online, refreshAt }: { device: Device; online: 
       try {
         const headers: Record<string, string> = {};
         if (frame?.etag) headers["If-None-Match"] = frame.etag;
-        const response = await fetch(`/api/preview/${encodeURIComponent(device.instance_id)}`, {
+        const response = await fetch(client.apiPath(`/api/preview/${encodeURIComponent(device.instance_id)}`), {
           cache: "no-store",
           headers,
           signal: abort.signal,
@@ -265,7 +265,7 @@ function CachedPreview({ device, online, refreshAt }: { device: Device; online: 
       current = false;
       abort.abort();
     };
-  }, [device.instance_id, device.has_preview, online, refreshAt]);
+  }, [client, device.instance_id, device.has_preview, online, refreshAt]);
 
   useEffect(
     () => () => {
@@ -516,7 +516,7 @@ export function DeviceDetail({ client, state, device }: { client: PanelClient; s
       ))}
       {device.kind === "voice_input" ? <VoiceControls client={client} state={state} device={device} /> : null}
       {device.kind === "computer" && device.has_preview ? (
-        <CachedPreview device={device} online={state.online} refreshAt={state.receivedAt} />
+        <CachedPreview client={client} device={device} online={state.online} refreshAt={state.receivedAt} />
       ) : null}
       <TechDetails items={deviceTechnical(device)} />
     </div>

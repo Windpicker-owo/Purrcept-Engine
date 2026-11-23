@@ -16,6 +16,7 @@ import re
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -36,7 +37,21 @@ _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+_subject = ContextVar[str | None]("log_subject", default=None)
+
+
+@contextmanager
+def subject_logging(subject_id: str | None) -> Generator[None]:
+    """将随后创建的任务、线程工作及其回调归到指定主体。"""
+    token = _subject.set(subject_id)
+    try:
+        yield
+    finally:
+        _subject.reset(token)
+
+
 _SUMMARY_FIELDS = (
+    "subject_id",
     "source",
     "stage",
     "outcome",
@@ -191,7 +206,7 @@ class ConsoleFormatter(logging.Formatter):
         fields: dict[str, object] = record.__dict__
         tags: list[str] = []
         for name in _SUMMARY_FIELDS:
-            value = fields.get(name)
+            value = _subject.get() if name == "subject_id" else fields.get(name)
             if isinstance(value, bool) or not isinstance(value, str | int | float):
                 continue
             if name == "duration_ms" and isinstance(value, int | float):
@@ -209,9 +224,7 @@ class ConsoleFormatter(logging.Formatter):
         if self._color:
             lvl_color = _LEVEL_ANSI.get(level, "")
             header = (
-                f"{_DIM}{local_time}{_RESET} "
-                f"{lvl_color}{level:<7}{_RESET} "
-                f"{_DIM}[{module}]{_RESET}"
+                f"{_DIM}{local_time}{_RESET} {lvl_color}{level:<7}{_RESET} {_DIM}[{module}]{_RESET}"
             )
             tail = f"{_DIM}{suffix}{_RESET}" if suffix else ""
             line = f"{header} {message}{tail}"
@@ -283,7 +296,7 @@ class _DiagnosticFormatter(logging.Formatter):
             },
         }
         for name in _SUMMARY_FIELDS:
-            value = record.__dict__.get(name)
+            value = _subject.get() if name == "subject_id" else record.__dict__.get(name)
             if not isinstance(value, bool) and isinstance(value, str | int | float):
                 public[name] = redact_secrets(value) if isinstance(value, str) else value
         if isinstance(record.exc_info, tuple) and record.exc_info[1] is not None:
@@ -325,6 +338,7 @@ class _TextLogHandler(logging.Handler):
         level: int = logging.INFO,
     ) -> None:
         super().__init__(level=level)
+        self.subject_id: str | None = None
         self.directory = directory
         self.retention_days = retention_days
         self.max_bytes = max_bytes
@@ -479,26 +493,29 @@ class _TextLogHandler(logging.Handler):
 class CliLogging:
     """管理 CLI 进程运行期的终端与滚动文件日志生命周期。"""
 
+    _previous: tuple[int, bool] | None = None
+
     def __init__(
         self,
         file_handler: _TextLogHandler,
-        console_handler: logging.Handler,
+        console_handler: logging.Handler | None,
         *,
         level: int = logging.INFO,
     ) -> None:
         self._logger = logging.getLogger("purrcept_engine")
-        self._old_level = self._logger.level
-        self._old_propagate = self._logger.propagate
+        if CliLogging._previous is None:
+            CliLogging._previous = self._logger.level, self._logger.propagate
         self._file = file_handler
         self._console = console_handler
         self._closed = False
         target_level = (
-            min(self._old_level, level) if self._old_level != logging.NOTSET else level
+            min(self._logger.level, level) if self._logger.level != logging.NOTSET else level
         )
         self._logger.setLevel(target_level)
         self._logger.propagate = False
         self._logger.addHandler(file_handler)
-        self._logger.addHandler(console_handler)
+        if console_handler is not None:
+            self._logger.addHandler(console_handler)
 
     def record_startup_phase(self, stage: str, duration_ms: float) -> None:
         """将目录锁取得前的早期启动阶段耗时补写入日志文件。"""
@@ -533,6 +550,7 @@ class CliLogging:
         level: int | str = logging.INFO,
         console: TextIO | None = None,
         include_console: bool = True,
+        subject_id: str | None = None,
     ) -> CliLogging:
         """打开数据目录下的滚动日志文件并绑定到包级 logger。
 
@@ -559,7 +577,15 @@ class CliLogging:
             raise ValueError("单文件日志额度必须至少 64 字节。")
         resolved = _resolve_level(level)
         logger = logging.getLogger("purrcept_engine")
-        if any(isinstance(handler, _TextLogHandler) for handler in logger.handlers):
+        if any(
+            isinstance(handler, _TextLogHandler)
+            and (
+                subject_id is None
+                or handler.subject_id in (None, subject_id)
+                or handler.directory == data_dir / "logs"
+            )
+            for handler in logger.handlers
+        ):
             raise RuntimeError("CLI 日志已经有活动所有者。")
 
         file_handler = _TextLogHandler(
@@ -572,9 +598,18 @@ class CliLogging:
             raise
 
         file_handler.setFormatter(_DiagnosticFormatter())
+        file_handler.subject_id = subject_id
+
+        def matches(record: logging.LogRecord) -> bool:
+            return subject_id is None or _subject.get() == subject_id
+
+        file_handler.addFilter(matches)
+        if not include_console:
+            return cls(file_handler, None, level=resolved)
         target_stream = sys.stderr if console is None else console
         console_handler = logging.StreamHandler(target_stream)
-        console_handler.setLevel(resolved if include_console else logging.CRITICAL + 1)
+        console_handler.setLevel(resolved)
+        console_handler.addFilter(matches)
         console_handler.setFormatter(ConsoleFormatter(color=_supports_color(target_stream)))
         return cls(file_handler, console_handler, level=resolved)
 
@@ -606,8 +641,12 @@ class CliLogging:
             return
         self._closed = True
         self._logger.removeHandler(self._file)
-        self._logger.removeHandler(self._console)
+        if self._console is not None:
+            self._logger.removeHandler(self._console)
+            self._console.close()
         self._file.close()
-        self._console.close()
-        self._logger.setLevel(self._old_level)
-        self._logger.propagate = self._old_propagate
+        if not any(isinstance(handler, _TextLogHandler) for handler in self._logger.handlers):
+            assert CliLogging._previous is not None
+            level, self._logger.propagate = CliLogging._previous
+            self._logger.setLevel(level)
+            CliLogging._previous = None

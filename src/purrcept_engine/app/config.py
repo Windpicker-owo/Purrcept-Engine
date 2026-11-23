@@ -427,6 +427,25 @@ class ActivitySettings(_Settings):
         return self
 
 
+_BUILTIN_ENTRIES = {
+    "subagent": "purrcept_engine.plugins.subagent:factory",
+    "phone": "purrcept_engine.plugins.phone.plugin:factory",
+    "notebook": "purrcept_engine.plugins.notebook:factory",
+    "clock": "purrcept_engine.plugins.time:factory",
+    "bed": "purrcept_engine.plugins.rest:factory",
+    "qq": "purrcept_engine.plugins.qq:factory",
+    "computer": "purrcept_engine.plugins.computer:factory",
+    "browser": "purrcept_engine.plugins.browser.plugin:factory",
+    "meme": "purrcept_engine.plugins.meme:factory",
+    "gpt_image": "purrcept_engine.plugins.gpt_image:factory",
+    # 旧配置入口仍加载同一个工厂，能力路径由新版目录声明。
+    "image_generation": "purrcept_engine.plugins.gpt_image:factory",
+    "microphone": "purrcept_engine.plugins.audio.plugin:factory",
+    "live2d": "purrcept_engine.plugins.live2d.plugin:factory",
+    "voice_input": "purrcept_engine.plugins.voice_input:factory",
+}
+
+
 class PluginSettings(_Settings):
     """单个插件实例的启用声明及子配置快照。"""
 
@@ -443,6 +462,11 @@ class PluginSettings(_Settings):
         encoded = encode_json(value)
         decode_object(encoded)
         return encoded.decode("utf-8")
+
+    @property
+    def factory_entry(self) -> str:
+        """将内置别名展开为装配与资源校验共用的工厂入口。"""
+        return _BUILTIN_ENTRIES.get(self.entry, self.entry)
 
     def configuration(self) -> JsonObject:
         """返回插件配置对象的独立字典副本，由对应插件的 Settings 模型二次校验。"""
@@ -471,6 +495,22 @@ class EngineConfig(_Settings):
     web: WebSettings = Field(default_factory=WebSettings)
     plugins: tuple[PluginSettings, ...] = ()
     _plugin_base_dir: Path | None = PrivateAttr(default=None)
+
+    _manifest_dir: Path | None = PrivateAttr(default=None)
+    _media_roots: tuple[Path, ...] | None = PrivateAttr(default=None)
+
+    def bind_manifest(self, directory: Path, media_roots: tuple[Path, ...]) -> None:
+        """登记本地主体配置以外的插件搜索目录和允许读取的媒体根。"""
+        self._manifest_dir = directory
+        self._media_roots = media_roots
+
+    @property
+    def manifest_dir(self) -> Path | None:
+        return self._manifest_dir
+
+    @property
+    def media_roots(self) -> tuple[Path, ...] | None:
+        return self._media_roots
 
     @field_validator("models", mode="before")
     @classmethod
@@ -595,6 +635,8 @@ class EngineConfig(_Settings):
         if self.plugins and plugin_base_dir is None:
             raise ConfigError("plugins: 程序式插件配置必须提供绝对 base_dir")
         resolved._plugin_base_dir = plugin_base_dir
+        resolved._manifest_dir = self._manifest_dir
+        resolved._media_roots = self._media_roots
         return resolved
 
     @property
@@ -631,6 +673,16 @@ def load_config(path: Path, *, environ: Mapping[str, str] | None = None) -> Engi
     Raises:
         ConfigError: 文件无法读取、TOML 语法错误（附行列号）或配置字段校验失败。
     """
+    return EngineConfig.validate(
+        read_config_toml(path),
+        base_dir=path.absolute().parent,
+        interpolate_env=True,
+        environ=environ,
+    )
+
+
+def read_config_toml(path: Path) -> dict[str, object]:
+    """解析 TOML 并保留文件及语法错误位置。"""
     config_path = path.absolute()
     try:
         raw_bytes = config_path.read_bytes()
@@ -670,9 +722,4 @@ def load_config(path: Path, *, environ: Mapping[str, str] | None = None) -> Engi
             f"配置文件 {config_path.name} {pos}存在 TOML 语法错误：{msg}{hint}"
         ) from None
 
-    return EngineConfig.validate(
-        raw_config,
-        base_dir=config_path.parent,
-        interpolate_env=True,
-        environ=environ,
-    )
+    return raw_config

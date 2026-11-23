@@ -22,7 +22,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from purrcept_engine.errors import ConfigError, HostStateError
-from purrcept_engine.infrastructure.files import DownloadError, download_file
+from purrcept_engine.infrastructure.files import DownloadError, download_file, local_media_source
 from purrcept_engine.plugin_system import (
     CallContext,
     CallOutcome,
@@ -112,7 +112,13 @@ class AudioFileRuntime:
         证据端口借自宿主；本实例只归还自己的任务和客户端，不关闭存储。
     """
 
-    def __init__(self, base_dir: Path, evidence: EvidencePort, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        evidence: EvidencePort,
+        client: httpx.AsyncClient,
+        media_roots: tuple[Path, ...] | None = None,
+    ) -> None:
         """借入明确的路径基准与证据端口，取得客户端的唯一关闭责任。
 
         Args:
@@ -120,6 +126,7 @@ class AudioFileRuntime:
             evidence: 宿主借出的同库原文和媒体接管入口。
             client: 当前实例独占、由 close 释放的 HTTP 客户端。
         """
+        self.media_roots = media_roots
         self.base_dir, self.evidence, self.client = base_dir, evidence, client
         self._tasks: set[asyncio.Task[CallOutcome]] = set()
         self._closing = False
@@ -163,7 +170,8 @@ class AudioFileRuntime:
                     self.client, source, max_bytes=MAX_AUDIO_BYTES, timeout_seconds=15.0
                 )
             else:
-                data = await asyncio.to_thread(_local_bytes, source, self.base_dir)
+                local = local_media_source(source, self.base_dir, self.media_roots)
+                data = await asyncio.to_thread(_local_bytes, local, self.base_dir)
             media_type, duration, rate, channels = await asyncio.to_thread(_audio_properties, data)
         except (AudioFileInputError, DownloadError, OSError) as error:
             raise CapabilityInputError(str(error)) from error
@@ -269,6 +277,7 @@ class AudioFileRuntime:
 def audio_files_blueprint(
     base_dir: Path,
     *,
+    media_roots: tuple[Path, ...] | None = None,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> PluginBlueprint:
     """声明主体默认音频文件读取能力，检查目录时不取得实际资源。
@@ -307,7 +316,7 @@ def audio_files_blueprint(
             if client_factory is None
             else client_factory()
         )
-        runtime = AudioFileRuntime(base_dir, ports.evidence, client)
+        runtime = AudioFileRuntime(base_dir, ports.evidence, client, media_roots)
         return PluginRuntime(
             (FunctionCapability(declaration, runtime.listen_audio),),
             close=runtime.close,

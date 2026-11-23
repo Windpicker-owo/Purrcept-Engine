@@ -28,24 +28,6 @@ from purrcept_engine.plugins.audio_files import audio_files_blueprint
 from purrcept_engine.plugins.images import images_blueprint
 from purrcept_engine.plugins.stickers import stickers_blueprint
 
-_BUILTIN_ENTRIES = {
-    "subagent": "purrcept_engine.plugins.subagent:factory",
-    "phone": "purrcept_engine.plugins.phone.plugin:factory",
-    "notebook": "purrcept_engine.plugins.notebook:factory",
-    "clock": "purrcept_engine.plugins.time:factory",
-    "bed": "purrcept_engine.plugins.rest:factory",
-    "qq": "purrcept_engine.plugins.qq:factory",
-    "computer": "purrcept_engine.plugins.computer:factory",
-    "browser": "purrcept_engine.plugins.browser.plugin:factory",
-    "meme": "purrcept_engine.plugins.meme:factory",
-    "gpt_image": "purrcept_engine.plugins.gpt_image:factory",
-    # 旧配置入口仍加载同一个工厂，能力路径由新版目录声明。
-    "image_generation": "purrcept_engine.plugins.gpt_image:factory",
-    "microphone": "purrcept_engine.plugins.audio.plugin:factory",
-    "live2d": "purrcept_engine.plugins.live2d.plugin:factory",
-    "voice_input": "purrcept_engine.plugins.voice_input:factory",
-}
-
 
 @dataclass(frozen=True, slots=True)
 class PreparedPlugins:
@@ -64,6 +46,8 @@ def prepare_plugins(
     settings: tuple[PluginSettings, ...],
     *,
     base_dir: Path,
+    manifest_dir: Path | None = None,
+    media_roots: tuple[Path, ...] | None = None,
     factories: Mapping[str, PluginFactory],
     console_output: Callable[[str], None] | None = None,
 ) -> PreparedPlugins:
@@ -103,8 +87,8 @@ def prepare_plugins(
         ObjectDeclaration("world", "world", "已装配环境"),
     ]
     blueprints: list[tuple[str, PluginBlueprint]] = [
-        ("image", images_blueprint(base_dir)),
-        ("audio_file", audio_files_blueprint(base_dir)),
+        ("image", images_blueprint(base_dir, media_roots=media_roots)),
+        ("audio_file", audio_files_blueprint(base_dir, media_roots=media_roots)),
         ("stickers", stickers_blueprint()),
     ]
     for _, blueprint in blueprints:
@@ -118,7 +102,7 @@ def prepare_plugins(
             continue
         factory = factories.get(item.entry)
         if factory is None:
-            factory = _external_factory(item.entry, base_dir)
+            factory = _external_factory(item.factory_entry, base_dir, manifest_dir)
         try:
             blueprint = factory.prepare(item.instance_id, item.configuration(), base_dir)
         except ValidationError as error:
@@ -150,10 +134,10 @@ def prepare_plugins(
     return PreparedPlugins(catalog, tuple(blueprints))
 
 
-def _external_factory(entry: str, base_dir: Path) -> PluginFactory:
+def _external_factory(entry: str, base_dir: Path, manifest_dir: Path | None) -> PluginFactory:
     """只解析显式包入口；错误定位入口而不输出可能包含配置秘密的异常。"""
     # 内置别名同样只在明确启用时导入纯工厂；未启用可选设备不会加载依赖。
-    module_name, separator, attribute = _BUILTIN_ENTRIES.get(entry, entry).partition(":")
+    module_name, separator, attribute = entry.partition(":")
     if (
         not separator
         or not module_name
@@ -163,7 +147,7 @@ def _external_factory(entry: str, base_dir: Path) -> PluginFactory:
         raise ConfigError(f"插件入口未登记且不是 module:attribute：{entry}")
     try:
         module = (
-            _local_module(module_name.removeprefix("local/"), base_dir)
+            _local_module(module_name.removeprefix("local/"), base_dir, manifest_dir)
             if module_name.startswith("local/")
             else importlib.import_module(module_name)
         )
@@ -175,11 +159,13 @@ def _external_factory(entry: str, base_dir: Path) -> PluginFactory:
     return value
 
 
-def _local_module(name: str, base_dir: Path) -> ModuleType:
+def _local_module(name: str, base_dir: Path, manifest_dir: Path | None) -> ModuleType:
     """只加载显式 local/包名 对应的可信 plugins 子包，不扫描其他文件。"""
     if not name.isidentifier() or name.startswith("_"):
         raise ConfigError("本地插件入口必须为 local/包名:factory。")
     root = (base_dir / "plugins").resolve()
+    if manifest_dir is not None and not (root / name).exists():
+        root = (manifest_dir / "plugins").resolve()
     package = (root / name).resolve()
     if package.parent != root:
         raise ConfigError("本地插件必须位于配置目录的 plugins 子目录。")

@@ -14,12 +14,15 @@ import ctypes
 import logging
 import msvcrt
 import os
+from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Protocol, TextIO
 from uuid import uuid4
 
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
 from purrcept_engine.errors import ConfigError, StorageError
+from purrcept_engine.infrastructure.logging import subject_logging
 from purrcept_engine.plugin_system.contracts import InputPort
 
 _logger = logging.getLogger(__name__)
@@ -250,7 +253,7 @@ class ConsoleIngress:
     显示用户名当权限或去重身份。
     """
 
-    def __init__(self, inputs: InputPort, reader: LineReader) -> None:
+    def __init__(self, inputs: InputPort | Mapping[str, InputPort], reader: LineReader) -> None:
         """借用已运行宿主和可取消读取器，构造不开始读取。
 
         Args:
@@ -294,21 +297,38 @@ class ConsoleIngress:
                     return
                 if not line.strip():
                     continue
+                inputs = self.inputs
+                target = "default"
+                routed = isinstance(inputs, Mapping)
+                if isinstance(inputs, Mapping):
+                    prefix, _, line = line.strip().partition(" ")
+                    target = prefix.removeprefix("@")
+                    if not prefix.startswith("@") or target not in inputs or not line.strip():
+                        _logger.warning("请输入 @主体ID 消息，可用主体：%s", ", ".join(inputs))
+                        continue
+                    inputs = inputs[target]
                 now = datetime.now(UTC)
-                try:
-                    await self.inputs.submit(
-                        InputSubmission(
-                            InputSource("console", "local", "console", "text", uuid4().hex),
-                            line,
-                            now,
-                            now,
-                            context=InputContext(minimum_wake=True),
+                with subject_logging(target) if routed else nullcontext():
+                    try:
+                        await inputs.submit(
+                            InputSubmission(
+                                InputSource("console", "local", "console", "text", uuid4().hex),
+                                line,
+                                now,
+                                now,
+                                context=InputContext(minimum_wake=True),
+                            )
                         )
-                    )
-                except StorageError as error:
-                    if error.code not in ("input_capacity", "queue_capacity"):
-                        raise
-                    _logger.warning("控制台输入未接管：%s", error)
+                    except Exception as error:
+                        if isinstance(error, StorageError) and error.code in (
+                            "input_capacity",
+                            "queue_capacity",
+                        ):
+                            _logger.warning("控制台输入未接管：%s", error)
+                        elif routed:
+                            _logger.exception("主体 %s 未接管控制台输入。", target)
+                        else:
+                            raise
         except asyncio.CancelledError:
             raise
         except BaseException as error:

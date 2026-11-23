@@ -157,7 +157,7 @@ function PageBody({
 
 const OFFLINE_CAPABLE_PAGES: readonly Page[] = ["home", "system", "memory", "devices", "model-usage"];
 
-export function App({ client }: { client: PanelClient }): ReactElement {
+export function App({ client, subjects = [] }: { client: PanelClient; subjects?: readonly string[] }): ReactElement {
   const state = useSyncExternalStore(client.subscribe, client.getState);
   const [route, go] = useRoute();
   const narrow = useMediaQuery(breakpoints.inspector);
@@ -268,7 +268,19 @@ export function App({ client }: { client: PanelClient }): ReactElement {
           <header className="topbar">
             <div className="location">
               <span className="product-name">Purrcept</span>
-              {botName ? (
+              {subjects.length > 1 && (
+                <span className="pc-form-field">
+                  <select aria-label="当前主体" value={client.subjectId ?? ""} onChange={event => {
+                    const url = new URL(window.location.href);
+                    url.searchParams.set("subject", event.target.value);
+                    url.hash = routeHref({ page: route.page, id: null });
+                    window.location.assign(url);
+                  }}>
+                    {subjects.map(id => <option key={id} value={id}>{id}</option>)}
+                  </select>
+                </span>
+              )}
+              {botName && (subjects.length < 2 || botName !== client.subjectId) ? (
                 <>
                   <span className="location-divider" aria-hidden="true">
                     ·

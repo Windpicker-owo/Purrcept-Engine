@@ -5,6 +5,7 @@
 """
 
 import asyncio
+from pathlib import Path
 from urllib.parse import urljoin
 
 import httpx
@@ -12,6 +13,16 @@ import httpx
 
 class DownloadError(Exception):
     """下载未取得完整文件；消息不包含可能带授权信息的下载地址。"""
+
+
+def local_media_source(source: str, base: Path, roots: tuple[Path, ...] | None) -> str:
+    """多主体按实际文件路径检查可读目录，返回已经解析的读取目标。"""
+    if roots is None:
+        return source
+    target = (base / Path(source).expanduser()).resolve()
+    if not any(target.is_relative_to(root) for root in roots):
+        raise PermissionError("媒体文件位于当前主体允许读取的目录之外。")
+    return str(target)
 
 
 def validate_download_url(value: str) -> str:

@@ -91,6 +91,8 @@ class EngineState:
         self.prepared = prepare_plugins(
             config.plugins,
             base_dir=config.plugin_base_dir,
+            manifest_dir=config.manifest_dir,
+            media_roots=config.media_roots,
             factories={} if plugin_factories is None else plugin_factories,
             console_output=console_output if config.console else None,
         )
