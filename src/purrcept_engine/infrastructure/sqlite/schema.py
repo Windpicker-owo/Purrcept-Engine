@@ -106,7 +106,13 @@ def initialize(connection: sqlite3.Connection) -> None:
         for statement in _QUERY_INDEXES:
             connection.execute(statement)
 
-        # 手机账本是可选接入的附加事实表；与原库恢复共用当前事务。
+        # 同伴准入和可选设备的附加事实表随旧库恢复一并建立。
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS peer_inputs (input_id TEXT PRIMARY KEY "
+            "REFERENCES inputs(input_id) ON DELETE CASCADE, sender TEXT NOT NULL, "
+            "disposition TEXT NOT NULL, epoch REAL NOT NULL, steps INTEGER NOT NULL, "
+            "last_interaction REAL NOT NULL)"
+        )
         for statement in phone_storage.SCHEMA:
             connection.execute(statement)
         for statement in sticker_storage.SCHEMA:

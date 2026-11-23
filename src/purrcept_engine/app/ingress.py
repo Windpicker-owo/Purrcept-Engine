@@ -18,6 +18,7 @@ from purrcept_engine.domain.inputs.models import (
 )
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite.store_inputs import PeerAdmission
 
 _logger = logging.getLogger("purrcept_engine.app.ingress")
 
@@ -44,7 +45,9 @@ class InputAdmissionService:
         self.state = state
         self.lifecycle = lifecycle
 
-    async def submit(self, submission: InputSubmission) -> Admission:
+    async def submit(
+        self, submission: InputSubmission, *, peer: PeerAdmission | None = None
+    ) -> Admission:
         """提交一条外部输入并返回包含 ``input_id`` 的受理凭证。
 
         Args:
@@ -63,16 +66,27 @@ class InputAdmissionService:
         observed = 0 if subject is None else subject.service.generation
         if len(self.state.input_tasks) >= self.state.config.execution.max_pending_inputs:
             raise StorageError("输入接管所有者已满。", code="input_capacity")
-        task = asyncio.create_task(self.admit_input(store, submission, observed))
+        if peer is None and self.state.config.room:
+            receiver, room = self.state.config.room
+            peer = room.external_peer(receiver, submission.source)
+        task = asyncio.create_task(self.admit_input(store, submission, observed, peer))
         self.state.input_tasks.add(task)
         task.add_done_callback(self.input_done)
         return await asyncio.shield(task)
 
     async def admit_input(
-        self, store: Store, submission: InputSubmission, observed: int
+        self,
+        store: Store,
+        submission: InputSubmission,
+        observed: int,
+        peer: PeerAdmission | None = None,
     ) -> Admission:
         """持久化输入记录，并在非重复输入时触发语音打断与主脑协调器通知。"""
-        admission = await store.admit(submission)
+        if self.state.config.room:
+            _, room = self.state.config.room
+            admission = await room.admit(store, submission, peer)
+        else:
+            admission = await store.admit(submission)
         subject = self.state.subject
         if not admission.duplicate:
             sender = submission.source.display_name or submission.source.sender_id or ""
@@ -87,7 +101,7 @@ class InputAdmissionService:
                 _preview_submission(submission),
                 extra={"input_id": admission.input_id, "source": submission.source.adapter_id},
             )
-        if subject is not None and not admission.duplicate:
+        if subject is not None and not admission.duplicate and peer is None:
             if submission.context.speech_started and self.state.audio_output is not None:
                 identity = "vad-audio-" + uuid4().hex
                 context = CallContext(

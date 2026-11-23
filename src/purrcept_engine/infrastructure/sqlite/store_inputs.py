@@ -4,6 +4,8 @@ import hashlib
 import json
 import logging
 import sqlite3
+from dataclasses import dataclass
+from time import time
 from uuid import uuid4
 
 import purrcept_engine.domain.evidence.models as evidence_models
@@ -44,6 +46,29 @@ _INPUT_COLUMNS = (
     "input_id, adapter_id, account_id, conversation_id, event_kind, native_event_id, "
     "sender_id, display_name, text, occurred_at, received_at, logical_bytes, context_json"
 )
+
+
+type PeerCheckpoint = tuple[float, int, float]
+
+
+@dataclass(frozen=True, slots=True)
+class PeerAdmission:
+    """接入层确认的同伴来源；室内投递另附发送端已提交的连续互动步数。"""
+
+    sender: str
+    max_steps: int | None = None
+    cooldown_seconds: float = 0
+    previous: PeerCheckpoint = (0, 0, 0)
+
+
+def _peer_checkpoint(connection: sqlite3.Connection) -> PeerCheckpoint:
+    """最后一条普通输入开启新一轮；同伴输入沿用其接管事务冻结的轮次。"""
+    row: PeerCheckpoint | None = connection.execute(
+        "SELECT coalesce(p.epoch,s.admitted_at),coalesce(p.steps,0),coalesce(p.last_interaction,0) "
+        "FROM (SELECT input_id FROM inputs ORDER BY rowid DESC LIMIT 1) i "
+        "JOIN input_processing s USING(input_id) LEFT JOIN peer_inputs p USING(input_id)"
+    ).fetchone()
+    return row or (0, 0, 0)
 
 
 def _input_context(value: object) -> InputContext:
@@ -108,13 +133,14 @@ def record_sleep_inputs(connection: sqlite3.Connection) -> RestState | None:
     rest = time_storage.get_rest(connection)
     if rest is None:
         return None
-    rows: list[tuple[str, str, str]] = connection.execute(
-        "SELECT p.input_id,i.adapter_id,i.context_json FROM pending_inputs p "
+    rows: list[tuple[str, str, str, str | None]] = connection.execute(
+        "SELECT p.input_id,i.adapter_id,i.context_json,peer.sender FROM pending_inputs p "
         "JOIN input_processing s USING(input_id) JOIN inputs i USING(input_id) "
+        "LEFT JOIN peer_inputs peer USING(input_id) "
         "WHERE s.stage IN ('attention','assessing','submitted','foreground','priority')"
     ).fetchall()
-    for identity, adapter_id, context_json in rows:
-        if _sleep_record_only(adapter_id, _input_context(context_json)):
+    for identity, adapter_id, context_json, sender in rows:
+        if sender is not None or _sleep_record_only(adapter_id, _input_context(context_json)):
             _record_sleep_input(connection, identity)
     return rest
 
@@ -143,6 +169,7 @@ def admit_in_transaction(
     max_inputs: int,
     max_input_bytes: int,
     logical_bytes: int,
+    peer: PeerAdmission | None = None,
 ) -> Admission:
     """在调用方当前短事务中原子保存输入原文、媒体、待办与证据快照。"""
     source = submission.source
@@ -179,19 +206,64 @@ def admit_in_transaction(
         if existing is not None:
             if as_text(existing[1]) != fingerprint:
                 raise StorageError("原生输入身份与已接管事实冲突。", code="source_conflict")
-            return Admission(as_text(existing[0]), duplicate=True)
+            identity = as_text(existing[0])
+            decision = (
+                connection.execute(
+                    "SELECT disposition FROM peer_inputs WHERE input_id=?", (identity,)
+                ).fetchone()
+                if peer
+                else None
+            )
+            return Admission(identity, True, decision[0] if decision else "accepted")
 
     rest = record_sleep_inputs(connection)
     record_only = rest is not None and _sleep_record_only(source.adapter_id, submission.context)
-    usage: tuple[object, ...] = connection.execute(
+    disposition = "accepted"
+    epoch, steps, last = 0.0, 0, 0.0
+    if peer is not None:
+        epoch, steps, last = _peer_checkpoint(connection)
+        if peer.max_steps is not None:
+            # 较新的非同伴输入或冷却开始新轮次。同一轮次取更高步数及最近投递时间。
+            epoch, steps, last = max((epoch, steps, last), peer.previous)
+            now = time()
+            if last and now - last >= peer.cooldown_seconds:
+                epoch, steps = now, 0
+            if rest is None:
+                disposition = "wake" if steps < peer.max_steps else "observe"
+                steps = min(steps + 1, peer.max_steps)
+                last = now
+        else:
+            disposition = "observe"
+        if rest is not None:
+            disposition, record_only = "sleeping", True
+    usage: tuple[int, int] = connection.execute(
         "SELECT count(*), coalesce(sum(i.logical_bytes), 0) "
         "FROM pending_inputs p JOIN inputs i ON i.input_id = p.input_id"
     ).fetchone()
-    if logical_bytes > max_input_bytes or (
-        not record_only
-        and (as_int(usage[0]) >= max_inputs or as_int(usage[1]) + logical_bytes > max_input_bytes)
-    ):
-        raise StorageError("未处置输入的接管额度已满。", code="input_capacity")
+    count, used = usage
+    if not record_only and (count >= max_inputs or used + logical_bytes > max_input_bytes):
+        # 为新刺激腾出名额；更早的同伴观察仍可按原文和证据身份查询。
+        observations = connection.execute(
+            "SELECT p.input_id,i.logical_bytes FROM pending_inputs p JOIN peer_inputs peer "
+            "USING(input_id) JOIN input_processing s USING(input_id) JOIN inputs i USING(input_id) "
+            "WHERE s.stage='submitted' AND peer.disposition='observe' ORDER BY p.sequence"
+        )
+        for old_id, size in observations:
+            connection.execute("DELETE FROM pending_inputs WHERE input_id=?", (old_id,))
+            connection.execute(
+                "UPDATE input_processing SET stage='processed',version=version+1 WHERE input_id=?",
+                (old_id,),
+            )
+            count, used = count - 1, used - size
+            if count < max_inputs and used + logical_bytes <= max_input_bytes:
+                break
+        else:
+            if disposition == "observe":
+                record_only = True
+            else:
+                raise StorageError("未处置输入的接管额度已满。", code="input_capacity")
+    if logical_bytes > max_input_bytes:
+        raise StorageError("单条输入超过逻辑负载额度。", code="input_capacity")
 
     input_id = uuid4().hex
     connection.execute(
@@ -219,18 +291,29 @@ def admit_in_transaction(
             "VALUES (?, ?, ?, ?, ?)",
             (input_id, ordinal, media_id, asset.media_type, asset.name),
         )
-    connection.execute("INSERT INTO pending_inputs (input_id) VALUES (?)", (input_id,))
-    subject_storage.register_input(
-        connection,
-        input_id,
-        minimum_wake=(
-            submission.context.minimum_wake
-            or submission.context.interrupt_generation
-            or submission.context.speech_started
-        ),
-    )
-    if record_only:
+    stage: InputStage
+    if peer is not None:
+        connection.execute(
+            "INSERT INTO peer_inputs VALUES(?,?,?,?,?,?)",
+            (input_id, peer.sender, disposition, epoch, steps, last),
+        )
+        stage = "foreground" if disposition == "wake" else "submitted"
+        reason = "peer.external" if peer.max_steps is None else "peer." + disposition
+    else:
+        ctx = submission.context
+        minimum_wake = ctx.minimum_wake or ctx.interrupt_generation or ctx.speech_started
+        stage = "priority" if minimum_wake else "attention"
+        reason = "trusted.minimum_wake" if minimum_wake else "admitted"
+    if not record_only:
+        connection.execute("INSERT INTO pending_inputs (input_id) VALUES (?)", (input_id,))
+    elif peer is not None:
+        stage = "processed"
+    subject_storage.register_input(connection, input_id, stage, reason)
+    if record_only and peer is None:
         _record_sleep_input(connection, input_id)
+    evidence_source: dict[str, object] = {"source": source, "context": submission.context}
+    if peer is not None:
+        evidence_source["peer"] = {"sender": peer.sender, "disposition": disposition}
     evidence_storage.put_evidence_in_transaction(
         connection,
         evidence_models.EvidenceSnapshot(
@@ -238,7 +321,7 @@ def admit_in_transaction(
             version=1,
             kind="input",
             text=submission.text,
-            source_json=serialization.encode({"source": source, "context": submission.context}),
+            source_json=serialization.encode(evidence_source),
             occurred_at=submission.occurred_at.timestamp(),
             media=tuple(
                 MediaReference(media_id, asset.media_type, len(asset.content), asset.name)
@@ -246,7 +329,7 @@ def admit_in_transaction(
             ),
         ),
     )
-    return Admission(input_id, duplicate=False)
+    return Admission(input_id, False, disposition)
 
 
 class InputStoreMixin(StoreBase):
@@ -264,7 +347,13 @@ class InputStoreMixin(StoreBase):
             logical_bytes=input_logical_bytes(submission),
         )
 
-    async def admit(self, submission: InputSubmission) -> Admission:
+    async def peer_checkpoint(self) -> PeerCheckpoint:
+        """取得最近一次已落库的同伴步数或非同伴输入重置时间。"""
+        return await self._submit(_peer_checkpoint)
+
+    async def admit(
+        self, submission: InputSubmission, *, peer: PeerAdmission | None = None
+    ) -> Admission:
         """原子接管输入，原生重复事件返回首次确认。"""
         if not isinstance(submission, InputSubmission):
             raise ValueError("submission 必须是 InputSubmission。")
@@ -272,7 +361,7 @@ class InputStoreMixin(StoreBase):
         if logical_bytes > self._max_input_bytes:
             raise StorageError("单条输入超过逻辑负载额度。", code="input_capacity")
         admission = await self._submit(
-            lambda connection: self._admit(connection, submission, logical_bytes),
+            lambda connection: self._admit(connection, submission, logical_bytes, peer),
             logical_bytes=logical_bytes,
             writing=True,
         )
@@ -577,7 +666,11 @@ class InputStoreMixin(StoreBase):
         )
 
     def _admit(
-        self, connection: sqlite3.Connection, submission: InputSubmission, logical_bytes: int
+        self,
+        connection: sqlite3.Connection,
+        submission: InputSubmission,
+        logical_bytes: int,
+        peer: PeerAdmission | None = None,
     ) -> Admission:
         self._queue.check_writing()
         connection.execute("BEGIN IMMEDIATE")
@@ -588,6 +681,7 @@ class InputStoreMixin(StoreBase):
                 max_inputs=self._max_inputs,
                 max_input_bytes=self._max_input_bytes,
                 logical_bytes=logical_bytes,
+                peer=peer,
             )
             connection.commit()
             return admission

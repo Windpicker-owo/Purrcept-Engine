@@ -66,22 +66,20 @@ SCHEMA = (
 )
 
 
-def register_input(connection: sqlite3.Connection, input_id: str, *, minimum_wake: bool) -> None:
+def register_input(
+    connection: sqlite3.Connection, input_id: str, stage: InputStage, reason: str
+) -> None:
     """由输入接管事务登记唯一待处理身份，不另开或提交事务。
 
     Args:
         connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
         input_id: 正式接管返回的输入身份，用于关联原文与后续处理。
-        minimum_wake: 直接唤起所建立的最低 WAKE 事实或对应升级判断资格。
+        stage: 接管事务确定的初始调度阶段。
+        reason: 可查询的初始准入原因。
     """
     connection.execute(
         "INSERT INTO input_processing(input_id,version,stage,reason,admitted_at) VALUES(?,1,?,?,?)",
-        (
-            input_id,
-            "priority" if minimum_wake else "attention",
-            "trusted.minimum_wake" if minimum_wake else "admitted",
-            time.time(),
-        ),
+        (input_id, stage, reason, time.time()),
     )
 
 

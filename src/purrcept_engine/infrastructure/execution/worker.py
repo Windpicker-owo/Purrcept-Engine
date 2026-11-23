@@ -337,6 +337,15 @@ class _WorkerClient:
         """
         return frozenset(self._bindings)
 
+    @property
+    def peer_names(self) -> set[str]:
+        """只导出冻结绑定里由宿主登记的同住同伴。"""
+        return {
+            path[1]
+            for path, binding in self._bindings.items()
+            if len(path) == 3 and path[0] == "world" and binding.target_id == "peer:" + path[1]
+        }
+
     def start(self) -> None:
         """握手与源码复检完成后启动唯一接收者，不在初始化中隐式借用 FD。"""
         self._receiver.start()
@@ -625,6 +634,7 @@ def _safe_modules(client: _WorkerClient) -> dict[str, ModuleType]:
     world_module = ModuleType("world")
     world_module.__dict__.update(
         {
+            **{name: _NamespaceProxy(client, ("world", name)) for name in client.peer_names},
             "me": _NamespaceProxy(client, ("me",)),
             "world": _NamespaceProxy(client, ("world",)),
             "capability": client.call_capability,

@@ -350,7 +350,9 @@ class SubjectService:
             else:
                 self.attention_backends.discard(backend)
         while self.commits:
-            await asyncio.gather(*tuple(self.commits), return_exceptions=True)
+            # 工作器已退出。wait 会把事件循环交给先登记的 commit_done，
+            # 即使提交已经完成，也能先回收身份并保留真实异常。
+            await asyncio.wait(tuple(self.commits))
         if self.failure_error is not None and all(
             error is not self.failure_error for error in errors
         ):

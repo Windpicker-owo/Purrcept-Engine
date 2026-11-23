@@ -305,6 +305,7 @@ class Admission:
 
     input_id: str
     duplicate: bool
+    disposition: str = "accepted"
 
 
 @dataclass(frozen=True, slots=True)

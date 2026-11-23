@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import re
+import keyword
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from purrcept_engine.app.cohabitation import PeerRoom
 from purrcept_engine.app.config import (
     EngineConfig,
     WebSettings,
@@ -15,16 +16,25 @@ from purrcept_engine.app.config import (
     load_config,
     read_config_toml,
 )
+from purrcept_engine.domain.execution.validation import ActionSourceError, validate_source
 from purrcept_engine.errors import ConfigError
 
 
 class _SubjectFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
     config: str = Field(min_length=1)
+    accounts: dict[str, str] = Field(default_factory=dict)
+
+
+class _AntiLoop(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    max_steps: int = Field(default=4, ge=0)
+    cooldown_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
 
 
 class _Root(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    anti_loop: _AntiLoop = Field(default_factory=_AntiLoop)
     subjects: dict[str, _SubjectFile] = Field(min_length=1)
     web: WebSettings = Field(default_factory=WebSettings)
     shared_media_dirs: list[str] = Field(default_factory=list)
@@ -164,18 +174,45 @@ def load_process_config(path: Path) -> ProcessConfig:
     configs: dict[str, EngineConfig] = {}
     paths: dict[str, Path] = {}
     shared = tuple((base / item).resolve() for item in root.shared_media_dirs)
+    accounts: dict[tuple[str, str], str] = {}
     for key, entry in root.subjects.items():
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
-            raise ConfigError(f"主体 ID 只能包含英文字母、数字、下划线和连字符：{key}")
+        if (
+            not key.isascii()
+            or not key.isidentifier()
+            or key.startswith("_")
+            or keyword.iskeyword(key)
+            or key in {"world", "me", "capability", "RemoteCapabilityError"}
+        ):
+            raise ConfigError(f"主体 ID 必须是公开的 Python 标识符且不能使用保留名：{key}")
+        try:
+            validate_source(f"from world import {key}\nawait world.{key}.status()")
+        except ActionSourceError as error:
+            raise ConfigError(f"主体 ID 与行动沙箱保留名冲突：{key}") from error
+        for channel, account in entry.accounts.items():
+            if not channel.isidentifier() or not account.strip() or account != account.strip():
+                raise ConfigError(f"主体 {key} 的通道或账号身份无效：{channel}")
+            other = accounts.get((channel, account))
+            if other is not None:
+                raise ConfigError(f"主体 {key} 与 {other} 的 {channel} 账号重复：{account}")
+            accounts[channel, account] = key
         child = paths[key] = (base / entry.config).resolve()
         try:
             config = load_config(child).model_copy(update={"web": root.web})
         except ConfigError as error:
             raise ConfigError(f"主体 {key}（{child}）：{error}") from error
-        config.bind_manifest(
-            base, (child.parent, config.host.data_dir, *notebook_roots(config).values(), *shared)
-        )
         configs[key] = config
+    room = PeerRoom(
+        {key: cfg.subject.character.name or key for key, cfg in configs.items()},
+        accounts,
+        root.anti_loop.max_steps,
+        root.anti_loop.cooldown_seconds,
+    )
+    for key, config in configs.items():
+        config.bind_manifest(
+            base,
+            (paths[key].parent, config.host.data_dir, *notebook_roots(config).values(), *shared),
+            (key, room) if len(configs) > 1 else None,
+        )
     result = ProcessConfig(paths, configs, root.web, shared)
     result.check_resources(configs)
     return result

@@ -1752,3 +1752,22 @@ async def test_generation_attention_preserves_native_audio_with_builtin_estimate
         await value.coordinator.close()
         await value.execution.close()
         await value.store.close()
+
+
+async def test_close_waits_for_already_finished_commit_callback(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = rig.coordinator
+    close_session = service.session.close
+    settled: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+
+    async def finish_session() -> None:
+        await close_session()
+        # 提交已结案，负责回收的回调刚入事件循环队列，尚未执行。
+        service.commits.add(settled)
+        settled.add_done_callback(service.commit_done)
+        settled.set_result(None)
+
+    monkeypatch.setattr(service.session, "close", finish_session)
+    await service.close()
+    assert not service.commits and service.failure is None

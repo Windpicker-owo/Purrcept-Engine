@@ -34,6 +34,7 @@ from pydantic import (
     model_validator,
 )
 
+from purrcept_engine.app.cohabitation import PeerRoom
 from purrcept_engine.domain.execution.settings import ExecutionSettings
 from purrcept_engine.domain.model_requests.contents import ContentKind, validate_supported_contents
 from purrcept_engine.errors import ConfigError
@@ -499,8 +500,20 @@ class EngineConfig(_Settings):
     _manifest_dir: Path | None = PrivateAttr(default=None)
     _media_roots: tuple[Path, ...] | None = PrivateAttr(default=None)
 
-    def bind_manifest(self, directory: Path, media_roots: tuple[Path, ...]) -> None:
-        """登记本地主体配置以外的插件搜索目录和允许读取的媒体根。"""
+    _room: tuple[str, PeerRoom] | None = PrivateAttr(default=None)
+
+    @property
+    def room(self) -> tuple[str, PeerRoom] | None:
+        return self._room
+
+    def bind_manifest(
+        self,
+        directory: Path,
+        media_roots: tuple[Path, ...],
+        room: tuple[str, PeerRoom] | None = None,
+    ) -> None:
+        """绑定根清单的插件搜索目录、媒体读取范围与同住同伴。"""
+        self._room = room
         self._manifest_dir = directory
         self._media_roots = media_roots
 
@@ -637,6 +650,7 @@ class EngineConfig(_Settings):
         resolved._plugin_base_dir = plugin_base_dir
         resolved._manifest_dir = self._manifest_dir
         resolved._media_roots = self._media_roots
+        resolved._room = self._room
         return resolved
 
     @property

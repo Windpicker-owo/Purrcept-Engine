@@ -13,6 +13,7 @@ from purrcept_engine.domain.inputs.models import InputSource, InputSubmission, M
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite.schema import initialize
 from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite.store_inputs import PeerAdmission
 
 _TIME = datetime(2026, 10, 12, 8, 0, tzinfo=UTC)
 
@@ -495,10 +496,7 @@ async def test_internal_thread_error_reaches_all_waiters_and_closes_connection(
     entered = threading.Event()
     release = threading.Event()
 
-    def broken_admit(
-        store: Store, connection: sqlite3.Connection, item: InputSubmission, logical_bytes: int
-    ) -> object:
-        del store, connection, item, logical_bytes
+    def broken_admit(*args: object, **kwargs: object) -> object:
         entered.set()
         assert release.wait(5)
         raise RuntimeError("synthetic internal failure")
@@ -518,3 +516,25 @@ async def test_internal_thread_error_reaches_all_waiters_and_closes_connection(
     with pytest.raises(StorageError) as failed:
         await store.admit(submission("later"))
     assert failed.value.code == "store_closed"
+
+
+async def test_peer_observations_release_capacity_and_keep_original_evidence(
+    tmp_path: Path,
+) -> None:
+    store = await Store.open(tmp_path / "state.sqlite3", max_inputs=1)
+    try:
+        peer = PeerAdmission("kuri")
+        first = await store.admit(submission("peer"), peer=peer)
+        duplicate = await store.admit(submission("peer"), peer=peer)
+        assert duplicate.duplicate and duplicate.disposition == first.disposition == "observe"
+        human = await store.admit(submission("human"))
+        assert [record.input_id for record in await store.pending()] == [human.input_id]
+        second = await store.admit(submission("peer-2"), peer=peer)
+        for receipt in (first, second):
+            record = await store.get_input(receipt.input_id)
+            evidence = await store.evidence.get_evidence(receipt.input_id)
+            assert record and record.state == "processed" and record.text == "原文"
+            assert evidence and evidence.text == record.text
+        assert [record.input_id for record in await store.pending()] == [human.input_id]
+    finally:
+        await store.close()

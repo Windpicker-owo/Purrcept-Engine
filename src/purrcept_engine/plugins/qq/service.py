@@ -236,6 +236,8 @@ class QQService:
             self.gap(payload, "invalid_source_identity")
             return
         self._account, self._account_generation = account, generation
+        if post_type == "message" and account == sender:
+            return
         chat = "group" if group else "private"
         target = group or sender
         message = project_message(payload, chat=chat, target_id=target)

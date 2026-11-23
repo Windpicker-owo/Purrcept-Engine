@@ -88,11 +88,18 @@ class EngineState:
                 if importlib.util.find_spec(module) is None:
                     raise ConfigError(f"web.enabled: 缺少依赖 {module}，请安装web extra。")
         self.config = config
+        peers = ()
+        if config.room:
+            sender, room = config.room
+            peers = tuple(
+                (f"peer:{key}", room.blueprint(sender, key)) for key in room.names if key != sender
+            )
         self.prepared = prepare_plugins(
             config.plugins,
             base_dir=config.plugin_base_dir,
             manifest_dir=config.manifest_dir,
             media_roots=config.media_roots,
+            peers=peers,
             factories={} if plugin_factories is None else plugin_factories,
             console_output=console_output if config.console else None,
         )

@@ -4,7 +4,10 @@ import asyncio
 import json
 import logging
 import signal
+import sqlite3
+import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +16,7 @@ import pytest
 from purrcept_core.models import Message, ModelResponse
 from test_host_subject import Backend, wait_processed
 from test_images import pixels
+from test_qq_transport import Connector, Socket
 from test_web import Host
 
 from purrcept_engine import EngineHost, InputSource, InputSubmission
@@ -20,11 +24,14 @@ from purrcept_engine.app import cli
 from purrcept_engine.app.config import EngineConfig, load_config
 from purrcept_engine.app.manifest import load_process_config
 from purrcept_engine.app.web import create_app
+from purrcept_engine.domain.inputs.models import InputContext, InputRecord
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.audio.wav import encode_wav
 from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.infrastructure.logging import CliLogging, subject_logging
-from purrcept_engine.values import JsonObject
+from purrcept_engine.infrastructure.sqlite import store_inputs
+from purrcept_engine.plugins.qq.plugin import factory_with_connector
+from purrcept_engine.values import JsonObject, decode_object
 
 _CHILD = """# 保留角色的配置注释
 [host]
@@ -399,3 +406,275 @@ async def test_cli_routes_input_after_one_start_fails(
         assert hosts["kuri"].query().phase == "closed"
     finally:
         lock.release()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "class",
+        "two-cats",
+        "2cats",
+        "_secret",
+        "me",
+        "world",
+        "capability",
+        "RemoteCapabilityError",
+        "format",
+    ],
+)
+def test_room_rejects_unusable_names(manifest: Path, name: str) -> None:
+    manifest.write_text(
+        manifest.read_text("utf-8").replace("subjects.kuri", f"subjects.{name}"), encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="主体 ID"):
+        load_process_config(manifest)
+
+
+def test_room_requires_unambiguous_channel_identity(manifest: Path) -> None:
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write(
+            '\n[subjects.miao.accounts]\nqq = "100"\n[subjects.kuri.accounts]\nqq = "100"\n'
+        )
+    with pytest.raises(ConfigError, match="账号重复"):
+        load_process_config(manifest)
+
+
+def _offline_host(config: EngineConfig) -> EngineHost:
+    return EngineHost(
+        config,
+        generation_backends={"main": Backend((ModelResponse(Message.assistant("已收到")),) * 16)},
+    )
+
+
+async def test_real_worker_peer_exports_receipts_and_rest(manifest: Path) -> None:
+    process = load_process_config(manifest)
+    a, b = (_offline_host(config) for config in process.subjects.values())
+    try:
+        await asyncio.gather(a.start(), b.start())
+        action = await a.execute(
+            "from world import kuri, world\n"
+            "state = await kuri.status()\n"
+            "said = await kuri.whisper(text='早安')\n"
+            "done = await world.kuri.interact(action='递茶', note='小心烫')\n"
+            "return [state, said, done]"
+        )
+        assert action.state == "completed", action.error
+        assert [c.path for c in action.calls] == [
+            "world.kuri.status",
+            "world.kuri.whisper",
+            "world.kuri.interact",
+        ]
+        assert all(c.state == "confirmed" for c in action.calls)
+        assert action.result_json
+        status, whisper, interact = json.loads(action.result_json)
+        assert status == {
+            "subject_id": "kuri",
+            "display_name": "kuri",
+            "online": True,
+            "phase": "running",
+            "sleeping": False,
+        }
+        for receipt, call, content in zip(
+            (whisper, interact), action.calls[1:], ("早安", "递茶：小心烫"), strict=True
+        ):
+            assert receipt["delivered"] and receipt["disposition"] == "wake"
+            record = await b.query_input(receipt["input_id"])
+            assert record and record.text == content
+            assert record.source.sender_id == "miao" and record.source.display_name == "miao"
+            assert record.source.native_event_id == call.call_id
+            await wait_processed(b, record.input_id)
+        for code in ("from world import miao", "from world import kuri\nreturn kuri.notebook"):
+            denied = await a.execute(code)
+            assert denied.state == "failed" and not denied.calls
+        assert (
+            await b.invoke("me.bed.rest", {"expected_duration_minutes": 20})
+        ).state == "completed"
+        sleeping = await a.execute(
+            "from world import kuri\nreturn [await kuri.status(), await kuri.whisper(text='晚安')]"
+        )
+        assert sleeping.result_json, sleeping.error
+        status, receipt = json.loads(sleeping.result_json)
+        assert status["sleeping"] and receipt["sleeping"] and receipt["disposition"] == "sleeping"
+        stored = await b.query_input(receipt["input_id"])
+        assert stored and stored.text == "晚安" and stored.state == "processed"
+        assert await b.is_resting()
+        await b.close()
+        offline = await a.execute("from world import kuri\nreturn await kuri.status()")
+        assert offline.result_json and json.loads(offline.result_json)["phase"] == "closed"
+        failed = await a.invoke("world.kuri.interact", {"action": "拍肩"})
+        assert failed.calls[0].error_type == "peer_offline"
+        assert (
+            "world.kuri.status"
+            not in EngineHost(load_config(process.paths["miao"])).catalog.bindings
+        )
+    finally:
+        await asyncio.gather(a.close(), b.close())
+
+
+async def _whisper(sender: EngineHost, target: str) -> tuple[str, str]:
+    action = await sender.invoke(f"world.{target}.whisper", {"text": "接着说"})
+    call = action.calls[0]
+    assert call.state == "confirmed" and call.result_json, call
+    receipt = decode_object(call.result_json.encode())
+    identity, decision = receipt["input_id"], receipt["disposition"]
+    assert isinstance(identity, str) and isinstance(decision, str)
+    return identity, decision
+
+
+async def test_peer_budget_ping_pong_restart_human_and_cooldown(
+    manifest: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write("\n[anti_loop]\nmax_steps = 2\ncooldown_seconds = 600\n")
+    process = load_process_config(manifest)
+    a, b = (_offline_host(config) for config in process.subjects.values())
+    try:
+        await asyncio.gather(a.start(), b.start())
+        for sender, target, receiver in ((a, "kuri", b), (b, "miao", a)):
+            identity, decision = await _whisper(sender, target)
+            assert decision == "wake"
+            await wait_processed(receiver, identity)
+        for sender, target, receiver in ((a, "kuri", b), (b, "miao", a)):
+            identity, decision = await _whisper(sender, target)
+            assert decision == "observe"
+            state = await receiver.query_processing(identity)
+            assert state and state.stage == "submitted"
+    finally:
+        await asyncio.gather(a.close(), b.close())
+
+    # 重读清单、重建两个宿主，确认限额并非内存中的临时计数器。
+    process = load_process_config(manifest)
+    a, b = (_offline_host(config) for config in process.subjects.values())
+    try:
+        await asyncio.gather(a.start(), b.start())
+        assert (await _whisper(a, "kuri"))[1] == "observe"
+        now = datetime.now(UTC)
+        await a.submit(
+            InputSubmission(
+                InputSource("console", "local", "chat", "text"),
+                "打断一下",
+                now,
+                now,
+                context=InputContext(minimum_wake=True),
+            )
+        )
+        assert (await _whisper(a, "kuri"))[1] == "wake"
+        assert (await _whisper(b, "miao"))[1] == "wake"
+        assert (await _whisper(a, "kuri"))[1] == "observe"
+        monkeypatch.setattr(store_inputs, "time", lambda: time.time() + 601)
+        assert (await _whisper(b, "miao"))[1] == "wake"
+    finally:
+        await asyncio.gather(a.close(), b.close())
+
+
+async def test_qq_peer_observation_survives_mentions_and_private_messages(manifest: Path) -> None:
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write(
+            '\n[subjects.miao.accounts]\nqq = "100"\n[subjects.kuri.accounts]\nqq = "200"\n'
+        )
+    with (manifest.parent / "miao/subject.toml").open("a", encoding="utf-8") as stream:
+        stream.write(
+            '\n[[plugins]]\ninstance_id="myqq"\nentry="qq"\n[plugins.config]\nmode="direct"\n'
+        )
+    process = load_process_config(manifest)
+    backend = Backend((ModelResponse(Message.assistant("已收到")),) * 8)
+    socket = Socket()
+    connector = Connector((socket,))
+    host = EngineHost(
+        process.subjects["miao"],
+        generation_backends={"main": backend},
+        plugin_factories={"qq": factory_with_connector(connector)},
+    )
+
+    async def wait_native(source: InputSource) -> InputRecord:
+        async with asyncio.timeout(5):
+            while True:
+                record = await host.query_native_input(source)
+                if record is not None:
+                    return record
+                await asyncio.sleep(0.01)
+
+    def push(chat: str, account: int, identity: int, content: str) -> InputSource:
+        payload: JsonObject = {
+            "post_type": "message",
+            "message_type": chat,
+            "self_id": 100,
+            "user_id": account,
+            "message_id": identity,
+            "time": 1700000000,
+            "message": [
+                {"type": "at", "data": {"qq": "100"}},
+                {"type": "text", "data": {"text": content}},
+            ],
+        }
+        if chat == "group":
+            payload["group_id"] = 123
+        socket.incoming.put_nowait(json.dumps(payload))
+        return InputSource(
+            "myqq",
+            "100",
+            "group:123" if chat == "group" else f"private:{account}",
+            "qq.message.received",
+            str(identity),
+        )
+
+    try:
+        await host.start()
+        await asyncio.wait_for(connector.connected.wait(), 5)
+        own = push("group", 100, 1, "自己的回声")
+        observed: list[str] = []
+        for index, chat in enumerate(("group", "private"), 2):
+            source = push(chat, 200, index, "一起看雨" + chat)
+            record = await wait_native(source)
+            observed.append(record.input_id)
+            state = await host.query_processing(record.input_id)
+            assert state and state.stage == "submitted" and state.reason == "peer.external"
+            assert record.context.minimum_wake and "一起看雨" in record.text
+            push(chat, 200, index, "一起看雨" + chat)
+        assert await host.query_native_input(own) is None
+        assert not backend.requests
+        human = push("group", 300, 4, "人来了")
+        record = await wait_native(human)
+        await wait_processed(host, record.input_id)
+        presented = "\n".join(m.text for req in backend.requests for m in req.messages)
+        assert all(line in presented for line in ("一起看雨group", "一起看雨private", "人来了"))
+        with closing(
+            sqlite3.connect(process.subjects["miao"].host.data_dir / "engine.sqlite3")
+        ) as db:
+            for identity in observed:
+                assert db.execute(
+                    "SELECT sender,disposition FROM peer_inputs WHERE input_id=?", (identity,)
+                ).fetchone() == ("kuri", "observe")
+                evidence = db.execute(
+                    "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=?", (identity,)
+                ).fetchone()
+                assert evidence
+                snapshot = json.loads(evidence[0])
+                assert "一起看雨" in snapshot["text"]
+                assert json.loads(snapshot["source_json"])["peer"] == {
+                    "sender": "kuri",
+                    "disposition": "observe",
+                }
+    finally:
+        await host.close()
+
+
+async def test_three_hosts_share_concurrent_peer_budget(manifest: Path) -> None:
+    directory = manifest.parent / "mochi"
+    directory.mkdir()
+    with (directory / "subject.toml").open("w", encoding="utf-8") as stream:
+        stream.write(_CHILD.replace("角色", "小团子"))
+    with manifest.open("a", encoding="utf-8") as stream:
+        stream.write('\n[subjects.mochi]\nconfig="mochi/subject.toml"\n[anti_loop]\nmax_steps=1\n')
+    a, b, c = (_offline_host(cfg) for cfg in load_process_config(manifest).subjects.values())
+    try:
+        await asyncio.gather(a.start(), b.start(), c.start())
+        deliveries = await asyncio.gather(_whisper(a, "kuri"), _whisper(a, "mochi"))
+        assert sorted(result[1] for result in deliveries) == ["observe", "wake"]
+        now = datetime.now(UTC)
+        await c.submit(
+            InputSubmission(InputSource("console", "local", "chat", "text"), "新话题", now, now)
+        )
+        assert (await _whisper(a, "kuri"))[1] == "wake"
+    finally:
+        await asyncio.gather(a.close(), b.close(), c.close())

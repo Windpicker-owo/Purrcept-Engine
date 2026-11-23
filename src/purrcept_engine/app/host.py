@@ -36,6 +36,7 @@ from purrcept_engine.domain.model_requests.models import RequestRecord
 from purrcept_engine.domain.notebook.embedding import EmbeddingProvider, Reranker
 from purrcept_engine.domain.subject.models import InputProcessing
 from purrcept_engine.errors import HostStateError
+from purrcept_engine.infrastructure.sqlite.store_inputs import PeerAdmission, PeerCheckpoint
 from purrcept_engine.plugin_system.contracts import PluginFactory
 from purrcept_engine.plugin_system.panels import PairingOperation, PreviewFrame
 from purrcept_engine.values import JsonObject
@@ -132,7 +133,29 @@ class EngineHost:
             重复调用观察同一次启动。失败时仍由宿主持有已取得资源的收尾责任；
             外围连接状态以快照为准。
         """
-        return await self._lifecycle.start()
+        if self.config.room:
+            key, room = self.config.room
+            current = room.hosts.get(key)
+            if current is None or current.query().phase in {"closed", "failed"}:
+                room.hosts[key] = self
+        snapshot = await self._lifecycle.start()
+        if self.config.room and snapshot.phase == "running":
+            key, room = self.config.room
+            room.checkpoint = max(await self.peer_checkpoint(), room.checkpoint)
+            room.hosts[key] = self
+        return snapshot
+
+    async def is_resting(self) -> bool:
+        """读取本主体当前的床上休息状态。"""
+        return await self._lifecycle.running_store().time.get_rest() is not None
+
+    async def peer_checkpoint(self) -> PeerCheckpoint:
+        """读取本主体最近一次接管的连续同伴互动步数。"""
+        return await self._lifecycle.running_store().peer_checkpoint()
+
+    async def receive_peer(self, submission: InputSubmission, peer: PeerAdmission) -> Admission:
+        """将已登记的室内互动交接给本宿主的输入接管任务。"""
+        return await self._inputs.submit(submission, peer=peer)
 
     async def submit(self, submission: InputSubmission) -> Admission:
         """向引擎正式提交外部输入，取得可查询的接管凭证。

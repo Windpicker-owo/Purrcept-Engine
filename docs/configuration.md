@@ -60,13 +60,46 @@ config = "subjects/kuri/purrcept.toml"
 ```
 
 - 在根清单目录执行 `purrcept-engine check` 或 `purrcept-engine run`。同一进程内，每个主体各自持有数据库、手账、插件实例和模型会话。一个主体休息或停止后，其余主体仍可接收消息。
-- 主体 ID 支持英文字母、数字、下划线和连字符。根清单的 `[web]` 管理整个进程的面板监听。子配置沿用单主体格式，各自支持环境变量插值；根清单不能同时声明 `[subject]`。
+- 主体 ID 以英文字母开头，后续可用英文字母、数字和下划线。Python 关键字、沙箱保留属性及 `me`、`world`、`capability`、`RemoteCapabilityError` 均不能用作主体 ID。已有清单若使用连字符，须先改名，例如把 `little-cat` 改成 `little_cat`。根清单的 `[web]` 管理整个进程的面板监听。子配置沿用单主体格式，各自支持环境变量插值；根清单不能同时声明 `[subject]`。
 - 子配置路径和公共媒体目录相对根清单解析。数据、手账和插件相对路径以各自的子配置目录为基准。`local/包名:factory` 优先查找子配置旁的 `plugins/包名`，缺少该包时再查找根清单旁的同名包。
 - 启动和后台保存子配置时均会检查路径和监听地址。不同主体的配置目录、`host.data_dir`、Notebook 根目录及已知内置插件的私有写入路径必须互不重叠，包括规范化后相同或彼此包含。显式公共媒体目录也须与私有路径分开。Web、Phone 与反向 QQ 监听应使用不同端口或互不冲突的绑定地址。
 - 多主体清单中的 `me.view_image` 和 `me.listen_audio` 可读取本主体配置目录、数据目录、手账根目录及 `shared_media_dirs` 内的本地文件。检查按文件实际路径进行。
 - 终端输入 `@kuri 你好` 即可定向发送，目标需在子配置中开启 `console`。主体输出带 ID，文件日志分别保存在各自数据目录的 `logs/`。数据库维护可用 `purrcept-engine db-stats kuri` 选择主体。
 - 面板顶部可切换主体。`GET /api/subjects` 返回登记顺序、主体阶段及默认 ID。如需调试指定主体，可访问 `/api/subjects/kuri/chat`、`/api/subjects/kuri/config` 或 `/api/subjects/kuri/notebooks`。后台配置保存仅写入所选子文件，保留最近五份配置备份，重启后生效。
 - 已有单主体配置可继续原样使用，内部 ID 为 `default`，终端仍可直接输入消息，本地媒体仍沿用原读取范围。旧 `/api/...` 路径在多主体下优先指向名为 `default` 的主体，否则指向清单的首个主体。
+
+### 同住同伴与输入准入
+
+清单中有两个以上主体时，每个主体的行动目录都会列出其他同伴。以 jerrymiao 的行动为例：
+
+```python
+from world import kuri
+
+state = await kuri.status()
+if state.online and not state.sleeping:
+    await kuri.whisper(text="要喝茶吗？")
+    await kuri.interact(action="递茶", note="杯子有点烫")
+```
+
+`status()` 返回主体 ID、展示名、宿主阶段、在线和睡眠状态。离线时睡眠状态为 `None`。两种互动都走普通行动审计，返回接收方的 `input_id` 和准入决定。正文附带发送者 ID 和展示名。清醒时 `wake` 表示已取得前台处理资格，`observe` 表示已记录并等候下一次唤醒。睡眠中返回 `sleeping`，只记历史。目标离线时调用失败。
+
+在根清单登记真实外部账号，并按需调整室内互动上限。账号使用带引号的字符串；同一通道的同一个账号只能归一个主体。
+
+```toml
+[subjects.jerrymiao.accounts]
+qq = "10001"
+
+[subjects.kuri.accounts]
+qq = "20002"
+
+[anti_loop]
+max_steps = 4
+cooldown_seconds = 300
+```
+
+- QQ 群里另一位已登记同伴的普通发言、@ 本主体的消息及其私聊均直接记为观察。入站仍沿用 QQ 的群组和账号过滤设置。自己的发送回声跳过，未登记的发送者沿用普通输入规则。
+- 发出一次室内悄悄话或动作计一步，两人轮流说话也共用步数。前四步可唤醒清醒的接收方，从第五步开始只观察。设置 `max_steps = 0` 可将全部室内互动记为观察。非同伴新输入或距离上次室内互动达到冷却秒数后重新计步；外部同伴发言和重放的原生消息均不会重置上限。
+- 原文、媒体、证据和准入决定保存在接收方自己的 SQLite。重新启动会从库中恢复步数。待处理的观察可随下一次人类发言、闹钟或空闲唤醒进入前台；收件箱达到容量时优先释放旧同伴观察的待办名额，原文及证据继续保留。
 
 ## 2. 最小单模型配置示例
 

@@ -48,6 +48,7 @@ def prepare_plugins(
     base_dir: Path,
     manifest_dir: Path | None = None,
     media_roots: tuple[Path, ...] | None = None,
+    peers: tuple[tuple[str, PluginBlueprint], ...] = (),
     factories: Mapping[str, PluginFactory],
     console_output: Callable[[str], None] | None = None,
 ) -> PreparedPlugins:
@@ -72,6 +73,9 @@ def prepare_plugins(
     """
     if not base_dir.is_absolute():
         raise ConfigError("插件路径解析必须提供绝对基准目录。")
+    peer_ids = {identity for identity, _ in peers}
+    if any(item.enabled and item.instance_id in peer_ids for item in settings):
+        raise ConfigError("插件实例身份与已登记同伴冲突。")
     if any(item.enabled and item.instance_id == "image" for item in settings):
         raise ConfigError("plugins: image实例身份已由主体默认看图能力占用。")
     if any(item.enabled and item.instance_id == "audio_file" for item in settings):
@@ -90,6 +94,7 @@ def prepare_plugins(
         ("image", images_blueprint(base_dir, media_roots=media_roots)),
         ("audio_file", audio_files_blueprint(base_dir, media_roots=media_roots)),
         ("stickers", stickers_blueprint()),
+        *peers,
     ]
     for _, blueprint in blueprints:
         objects.extend(blueprint.objects)
