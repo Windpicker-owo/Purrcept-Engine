@@ -63,16 +63,14 @@ return result
 
 - `command` 是非空 PowerShell 脚本，最多 8000 个字符；可调用已安装的外部程序。
 - 每次使用独立、隐藏、非交互、无 profile 的系统 Windows PowerShell。标准输入为 EOF，
-  不支持交互提示或持久终端会话；不要通过它启动需要在回执结束后继续驻留的后台进程。
+  不支持交互提示或持久终端会话；需要跨越单次工具调用的长时任务请显式传入 `background=True`。
 - `cwd` 默认主配置目录，相对路径也沿主配置目录解析；必须是已有目录。上次命令修改的
-  shell 变量或工作目录不会带入下次调用。同一电脑的命令串行执行。
-- `timeout_seconds` 默认 30 秒，范围 0.1–300 秒，仍受行动剩余期限约束；能力自身最多
-  等待 310 秒，默认行动总期限为 180 秒。命令超时、显式断开或插件关闭会回收本次进程树。
-- `max_output_bytes` 是 stdout、stderr **各自**保留的前缀字节数，默认 32768，范围
-  256–65536。达到上限后继续排空并丢弃多余字节，避免堵塞。文本按 UTF-8 解码，
-  无效字节和截断处的不完整字符使用替换字符；输出不另存完整文件。
+  shell 变量或工作目录不会带入下次调用。同一电脑的同步命令串行执行。
+- 前台模式（`background=False`）：`timeout_seconds` 默认 30 秒，范围 0.1–300 秒，仍受行动剩余期限约束；能力自身最多
+  等待 310 秒，默认行动总期限为 180 秒。`max_output_bytes` 是 stdout、stderr **各自**保留的前缀字节数，默认 32768，范围
+  256–65536。命令超时、显式断开或插件关闭会回收本次进程树。
 
-回执包含 `started`、`cwd`、`exit_code`、`stdout`、`stderr`、两个 `*_truncated` 标记、
+回执（前台模式）包含 `started`、`cwd`、`exit_code`、`stdout`、`stderr`、两个 `*_truncated` 标记、
 `timed_out` 和 `interrupted`。退出码零为 `confirmed`，非零为 `failed`；PowerShell
 错误默认停止并返回 1，外部程序沿用最后一个原生命令退出码，也可用 `exit` 明确指定。
 启动失败返回 `failed` 和 `started=false`。超时或断开返回 `unknown`，保留已有输出；
@@ -80,5 +78,45 @@ return result
 宿主总期限先到时，执行服务可能先记录未知回执，再独立保存实际清理后的结果。
 取消调用方的等待不会撤销已经开始的命令，也不会自动重试。
 
-此版本为已启用的电脑插件新增命令权限；原有配置无需增加字段。部署时应按上述
+### 托管后台命令（下载、构建等长时任务）
+
+传入 `background=True` 可在独立 Windows Job 中异步启动命令并立即返回 `task_id`，不阻塞后续行动或对话；
+可搭配以下参数：
+
+- `label`：可选任务可读名称（仅 `background=True` 可用）。
+- `max_runtime_seconds`：后台任务最长运行秒数（1–86400 秒，`null` 表示不限时）。
+- `notify_on_exit`：默认 `true`；任务自然完成、非零退出或超时终止时，会向主脑投递一次唤醒输入通知（附末尾输出摘要）。
+
+```python
+from world import me
+
+await me.computer.connect()
+started = await me.computer.command(
+    command="curl.exe -L -o model.bin https://example.com/model.bin",
+    background=True,
+    label="下载模型文件",
+    max_runtime_seconds=3600,
+)
+# 查询列表、读取末尾进度或按偏移增量续读、或随时停止整棵进程树
+tasks = await me.computer.command_task(operation="list")
+progress = await me.computer.command_task(
+    operation="read",
+    task_id=started["task_id"],
+    tail_bytes=8192,
+)
+# 增量续读：传入上一次回执的 next_stdout_offset / next_stderr_offset
+more = await me.computer.command_task(
+    operation="read",
+    task_id=started["task_id"],
+    stdout_offset=progress["next_stdout_offset"],
+)
+# 终止任务及其所有子孙进程
+await me.computer.command_task(operation="stop", task_id=started["task_id"])
+```
+
+- 后台任务 `stdout` / `stderr` 各自保留有界滚动缓冲（默认 256 KiB），持续排空输出，不会堵住子进程，也避免内存无限膨胀；若消费速度落后导致早先字节滑出缓冲，`stdout_dropped_bytes` / `stderr_dropped_bytes` 会精确汇报已滑出字节数。
+- 对支持 `\r` 原地刷新进度条的下载/构建工具（如 `curl`、`pip`、`aria2c`、`yt-dlp`），任务摘要与上下文注入会自动提取最新一条 `last_output_line`。
+- 调用 `me.computer.disconnect()` 或关闭 Engine 时，会通过 Windows Job 自动终止全部仍在运行的后台进程树（状态记为 `interrupted`，不再发送完成唤醒输入）；断开后仍可通过 `command_task(operation="list"|"read")` 查阅记录，重新 `connect()` 后可继续启动新任务。
+
+此版本为已启用的电脑插件支持前台与后台托管命令权限；原有配置无需增加字段。部署时应按上述
 宿主账号权限理解电脑插件的授权范围。

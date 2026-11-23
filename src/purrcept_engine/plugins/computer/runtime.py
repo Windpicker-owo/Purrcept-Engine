@@ -35,7 +35,12 @@ from purrcept_engine.plugin_system import (
     MediaAsset,
     MediaReference,
 )
-from purrcept_engine.plugins.computer.command import CommandParameters, CommandRunner
+from purrcept_engine.plugins.computer.command import (
+    BackgroundTaskNotification,
+    CommandParameters,
+    CommandRunner,
+    CommandTaskParameters,
+)
 from purrcept_engine.plugins.computer.driver import ComputerDriver
 from purrcept_engine.plugins.computer.models import (
     ChangeDetector,
@@ -43,7 +48,7 @@ from purrcept_engine.plugins.computer.models import (
     ComputerFrame,
     ObservationPolicy,
 )
-from purrcept_engine.values import JsonObject, encode_json
+from purrcept_engine.values import JsonObject, JsonValue, encode_json
 
 _LOG = logging.getLogger(__name__)
 
@@ -153,7 +158,11 @@ class ComputerRuntime:
         self._inputs, self._evidence = inputs, evidence
         self.policy, self._preferences = policy, preferences
         self._screenshot_dir = screenshot_dir.absolute()
-        self._commands = CommandRunner(command_base_dir)
+        self._commands = CommandRunner(
+            command_base_dir,
+            on_background_exit=self._notify_background_command_exit,
+            monotonic=monotonic,
+        )
         self._clock = monotonic
         self._driver: ComputerDriver | None = None
         self._connection: str | None = None
@@ -196,14 +205,14 @@ class ComputerRuntime:
         return self._driver
 
     async def command(self, parameters: CommandParameters, deadline: float) -> CallOutcome:
-        """在已连接电脑上运行一次宿主 PowerShell 命令。
+        """在已连接电脑上运行一次宿主 PowerShell 命令（同步等待或 background=True 后台启动）。
 
         Args:
-            parameters: 脚本、工作目录、超时和输出预算。
+            parameters: 脚本、工作目录、超时/后台参数和输出预算。
             deadline: 执行服务提供的绝对单调截止时间。
 
         Returns:
-            命令的实际退出、输出或部分未知事实；不会重试或回滚外部效果。
+            前景模式返回退出码与输出；后台模式立即返回 task_id，实际执行中可随时读取与停止。
 
         Raises:
             ComputerError: 电脑尚未连接或已经断开。
@@ -212,7 +221,104 @@ class ComputerRuntime:
         self._require_driver()
         if self._stopping:
             raise HostStateError("电脑已停止接管新命令。")
-        return await self._commands.run(parameters, deadline)
+        return await self._commands.run(parameters, deadline, connection_id=self._connection)
+
+    async def command_task(self, parameters: CommandTaskParameters, deadline: float) -> CallOutcome:
+        """列出后台命令任务、按末尾或偏移读取输出，或终止运行中的后台进程树。
+
+        Note:
+            允许在电脑断开后继续查询历史或中断记录，仅在插件正式关闭后拒绝。
+        """
+        if self._close_task is not None:
+            raise HostStateError("电脑插件正在关闭。")
+        return await self._commands.manage_task(parameters, deadline)
+
+    async def _notify_background_command_exit(self, event: BackgroundTaskNotification) -> None:
+        """后台命令自然结束或超时时投递正式输入唤醒主脑查看结果。"""
+        if self._stopping or self._close_task is not None:
+            return
+        task_name = event.label or event.command_preview
+        if event.status == "completed":
+            headline = f"后台命令已完成（task_id={event.task_id}，任务：{task_name}，退出码：0）。"
+        elif event.status == "timed_out":
+            headline = (
+                f"后台命令因达到最长运行时限已终止（task_id={event.task_id}，任务：{task_name}）。"
+            )
+        else:
+            headline = (
+                f"后台命令执行失败（task_id={event.task_id}，任务：{task_name}，"
+                f"退出码：{event.exit_code}）。"
+            )
+        payload: JsonObject = {
+            "task_id": event.task_id,
+            "status": event.status,
+            "exit_code": event.exit_code,
+            "cwd": event.cwd,
+            "elapsed_seconds": round(event.elapsed_seconds, 2),
+            "stdout_bytes": event.stdout_bytes,
+            "stderr_bytes": event.stderr_bytes,
+            "stdout_truncated": event.stdout_truncated,
+            "stderr_truncated": event.stderr_truncated,
+        }
+        if event.label is not None:
+            payload["label"] = event.label
+        if event.stdout:
+            payload["stdout_tail"] = event.stdout
+        if event.stderr:
+            payload["stderr_tail"] = event.stderr
+        if event.error is not None:
+            payload["error"] = event.error
+
+        body = (
+            f"宿主后台命令状态通知；不是用户发言。\n{headline}\n"
+            f'如需查看更多输出，可调用 me.computer.command_task(operation="read", '
+            f'task_id="{event.task_id}")。\n' + encode_json(payload).decode("utf-8")
+        )
+        now = datetime.now(UTC)
+        details: JsonObject = {
+            "task_id": event.task_id,
+            "status": event.status,
+            "exit_code": event.exit_code,
+        }
+        if event.label is not None:
+            details["label"] = event.label
+        submission = InputSubmission(
+            InputSource(
+                self.instance_id,
+                "host",
+                event.connection_id or "host",
+                "computer.command_task",
+                f"{event.task_id}:{event.status}",
+            ),
+            body,
+            now,
+            now,
+            context=InputContext(
+                details_json=encode_json(details).decode("utf-8"),
+                minimum_wake=True,
+            ),
+        )
+        try:
+            await self._own(self._inputs.submit(submission))
+        except HostStateError as error:
+            if self._stopping or self._close_task is not None:
+                _LOG.info("宿主正在关闭，忽略后台命令结束通知：%s", event.task_id)
+                return
+            message = f"{type(error).__name__}: {error}"
+            self._commands.record_notify_error(event.task_id, message)
+            _LOG.error(
+                "提交后台命令结束通知失败。",
+                exc_info=(type(error), error, error.__traceback__),
+                extra={"plugin_id": self.instance_id, "task_id": event.task_id},
+            )
+        except Exception as error:
+            message = f"{type(error).__name__}: {error}"
+            self._commands.record_notify_error(event.task_id, message)
+            _LOG.error(
+                "提交后台命令结束通知失败。",
+                exc_info=(type(error), error, error.__traceback__),
+                extra={"plugin_id": self.instance_id, "task_id": event.task_id},
+            )
 
     async def connect(self) -> JsonObject:
         """并发连接只创建一个驱动，未完成断开不构造第二份资源。
@@ -559,13 +665,15 @@ class ComputerRuntime:
         return self._latest
 
     def snapshot(self) -> JsonObject:
-        """展示真实预览身份、接管/处理等待和错误，不带编码像素或解释字段。
+        """展示真实预览身份、接管/处理等待、后台命令与错误，不带编码像素或解释字段。
 
         Returns:
             业务对象，按实际结果提供 connected、connection_id、observing、generation、policy、
-            foreground、captured_at、original_size、delivered_size、input_id 等 字段。
+            foreground、captured_at、original_size、delivered_size、input_id、
+            background_commands 等字段。
         """
         frame = self._latest
+        background_commands: list[JsonValue] = list(self._commands.snapshot_tasks())
         return {
             "connected": bool(self._connection) and self._driver is not None and self._driver.alive,
             "connection_id": self._connection,
@@ -581,6 +689,7 @@ class ComputerRuntime:
             "input_id": self._inflight,
             "candidate": self._candidate is not None,
             "error": self._error,
+            "background_commands": background_commands,
         }
 
     def receipt(self) -> JsonObject:
@@ -595,14 +704,16 @@ class ComputerRuntime:
             result["captured_at"] = frame.captured_at
         if self._error is not None:
             result["error"] = self._error
+        if (running := self._commands.running_count()) > 0:
+            result["running_background_commands"] = running
         return result
 
     async def prepare_request(self) -> JsonObject:
-        """给主体连接、观察及最新窗口语境，不把驱动参数和进程句柄当作认知材料。
+        """给主体连接、观察、最新窗口与运行中后台命令语境。
 
         Returns:
             业务对象，按实际结果提供 connected、observing、last_window_title、captured_at、
-            pending_input_id、error 字段。
+            pending_input_id、error 及（存在后台命令时的）background_commands 字段。
 
         Note:
             截图仍由正式输入交付；标题和采集时间只说明最后观察到什么窗口，不
@@ -610,7 +721,7 @@ class ComputerRuntime:
         """
         state = self.snapshot()
         frame = self._latest
-        return {
+        result: JsonObject = {
             "connected": state["connected"],
             "observing": self._observing,
             "last_window_title": None if frame is None else frame.foreground.title,
@@ -618,6 +729,9 @@ class ComputerRuntime:
             "pending_input_id": self._inflight,
             "error": self._error,
         }
+        if context_tasks := self._commands.context_tasks():
+            result["background_commands"] = list(context_tasks)
+        return result
 
     async def stop_inputs(self) -> None:
         """撤新采样，不撤销实际接管提交，观察者取消仍等待同一收尾。"""

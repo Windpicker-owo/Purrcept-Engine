@@ -10,12 +10,22 @@ from typing import Protocol
 
 import pytest
 from pydantic import ValidationError
-from test_computer import OfflineDriver
+from test_computer import Inputs, OfflineDriver
 
 from purrcept_engine import EngineConfig, EngineHost
+from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.domain.inputs.models import InputSource
+from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system import CapabilityInputError
-from purrcept_engine.plugins.computer.command import CommandParameters, CommandRunner
+from purrcept_engine.plugins.computer.command import (
+    BackgroundTaskNotification,
+    CommandParameters,
+    CommandRunner,
+    CommandTaskParameters,
+)
+from purrcept_engine.plugins.computer.models import ObservationPolicy
 from purrcept_engine.plugins.computer.plugin import make_factory
+from purrcept_engine.plugins.computer.runtime import ComputerRuntime
 from purrcept_engine.values import decode_object
 
 
@@ -331,3 +341,483 @@ async def test_disconnect_interrupts_running_command_and_reconnect_allows_new_ca
         await host.close()
         if running is not None:
             await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"command": "echo ok", "label": "前台不允许"},
+        {"command": "echo ok", "max_runtime_seconds": 10},
+        {"command": "echo ok", "background": True, "max_runtime_seconds": 0.5},
+        {"command": "echo ok", "background": True, "max_runtime_seconds": 86401},
+        {"command": "echo ok", "background": True, "label": "   "},
+    ],
+)
+def test_background_command_parameters_reject_invalid_fields(
+    payload: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        CommandParameters.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"operation": "read"},
+        {"operation": "stop"},
+        {"operation": "list", "task_id": "abc"},
+        {"operation": "list", "wait_seconds": 1},
+        {"operation": "list", "stdout_offset": 0},
+        {"operation": "stop", "task_id": "abc", "stderr_offset": 0},
+        {"operation": "stop", "task_id": "abc", "wait_seconds": 1},
+        {"operation": "read", "task_id": "abc", "tail_bytes": 128},
+        {"operation": "read", "task_id": "abc", "wait_seconds": 61},
+    ],
+)
+def test_command_task_parameters_reject_invalid_fields(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        CommandTaskParameters.model_validate(payload)
+
+
+async def test_background_rolling_buffer_tail_and_incremental_utf8_offsets(
+    tmp_path: Path,
+) -> None:
+    runner = CommandRunner(tmp_path, stream_buffer_bytes=1600)
+    try:
+        deadline = asyncio.get_running_loop().time() + 20
+        script = (
+            "[Console]::Out.Write(('中文日志行0123456789' * 140)); "
+            '[Console]::Out.Write("`r下载进度 42%`r下载进度 100%")'
+        )
+        launched = await runner.run(
+            CommandParameters(command=script, background=True, label="大输出任务"),
+            deadline,
+        )
+        assert launched.state == "confirmed" and isinstance(launched.value, dict)
+        task_id = launched.value["task_id"]
+        assert isinstance(task_id, str)
+        assert launched.value["background"] is True and launched.value["status"] == "running"
+
+        # 等待自然结束后先从偏移 0 分页续读，验证滑出字节统计与多字节 UTF-8 边界无乱码。
+        first = await runner.manage_task(
+            CommandTaskParameters(
+                operation="read", task_id=task_id, stdout_offset=0, tail_bytes=300, wait_seconds=10
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(first.value, dict) and first.value["status"] == "completed"
+        assert first.value["exit_code"] == 0
+        assert int(str(first.value["stdout_dropped_bytes"])) > 0
+        assert first.value["stdout_has_more"] is True
+        chunks = [str(first.value["stdout"])]
+        next_offset = int(str(first.value["next_stdout_offset"]))
+        has_more = True
+        while has_more:
+            page = await runner.manage_task(
+                CommandTaskParameters(
+                    operation="read", task_id=task_id, stdout_offset=next_offset, tail_bytes=300
+                ),
+                asyncio.get_running_loop().time() + 10,
+            )
+            assert isinstance(page.value, dict)
+            chunks.append(str(page.value["stdout"]))
+            next_offset = int(str(page.value["next_stdout_offset"]))
+            has_more = bool(page.value["stdout_has_more"])
+        combined = "".join(chunks)
+        assert "\ufffd" not in combined and "下载进度 100%" in combined
+
+        tail = await runner.manage_task(
+            CommandTaskParameters(operation="read", task_id=task_id, tail_bytes=256),
+            asyncio.get_running_loop().time() + 10,
+        )
+        assert isinstance(tail.value, dict)
+        assert "\ufffd" not in str(tail.value["stdout"])
+        assert "下载进度 100%" in str(tail.value["stdout"])
+        assert tail.value["last_output_line"] == "下载进度 100%"
+
+        with pytest.raises(CapabilityInputError):
+            await runner.manage_task(
+                CommandTaskParameters(operation="read", task_id="missing-task"),
+                asyncio.get_running_loop().time() + 10,
+            )
+    finally:
+        await runner.stop()
+
+
+async def test_background_read_wait_seconds_returns_on_exit_or_running_timeout(
+    tmp_path: Path,
+) -> None:
+    runner = CommandRunner(tmp_path)
+    try:
+        short = await runner.run(
+            CommandParameters(
+                command="Start-Sleep -Milliseconds 150; Write-Output 短任务完成",
+                background=True,
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(short.value, dict)
+        short_id = str(short.value["task_id"])
+        waited = await runner.manage_task(
+            CommandTaskParameters(operation="read", task_id=short_id, wait_seconds=10),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(waited.value, dict)
+        assert waited.value["status"] == "completed" and waited.value["exit_code"] == 0
+        assert "短任务完成" in str(waited.value["stdout"])
+
+        long_task = await runner.run(
+            CommandParameters(command="Write-Output 正在下载; Start-Sleep 20", background=True),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(long_task.value, dict)
+        long_id = str(long_task.value["task_id"])
+        partial = await runner.manage_task(
+            CommandTaskParameters(operation="read", task_id=long_id, wait_seconds=0.35),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(partial.value, dict)
+        assert partial.value["status"] == "running" and partial.value["exit_code"] is None
+    finally:
+        await runner.stop()
+
+
+async def test_background_max_runtime_seconds_terminates_and_notifies(tmp_path: Path) -> None:
+    events: list[BackgroundTaskNotification] = []
+
+    async def on_exit(event: BackgroundTaskNotification) -> None:
+        events.append(event)
+
+    runner = CommandRunner(tmp_path, on_background_exit=on_exit)
+    try:
+        launched = await runner.run(
+            CommandParameters(
+                command="Set-Content before.txt 1; [Console]::Out.Write('ticking'); Start-Sleep 20",
+                background=True,
+                max_runtime_seconds=1.0,
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(launched.value, dict)
+        task_id = str(launched.value["task_id"])
+        read_outcome = await runner.manage_task(
+            CommandTaskParameters(operation="read", task_id=task_id, wait_seconds=10),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(read_outcome.value, dict)
+        assert read_outcome.value["status"] == "timed_out"
+        assert read_outcome.value["exit_code"] is None
+        assert "ticking" in str(read_outcome.value["stdout"])
+        assert (tmp_path / "before.txt").exists()
+
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0.02)
+        assert len(events) == 1
+        assert events[0].task_id == task_id and events[0].status == "timed_out"
+        assert events[0].exit_code is None
+    finally:
+        await runner.stop()
+
+
+async def test_background_stop_reclaims_descendants_without_exit_notification(
+    tmp_path: Path,
+) -> None:
+    events: list[BackgroundTaskNotification] = []
+
+    async def on_exit(event: BackgroundTaskNotification) -> None:
+        events.append(event)
+
+    runner = CommandRunner(tmp_path, on_background_exit=on_exit)
+    child_script = base64.b64encode("Start-Sleep 30".encode("utf-16-le")).decode("ascii")
+    script = (
+        "$p = Start-Process -WindowStyle Hidden -PassThru -FilePath "
+        "($env:SystemRoot + '/System32/WindowsPowerShell/v1.0/powershell.exe') "
+        f"-ArgumentList '-NoProfile -NonInteractive -EncodedCommand {child_script}'; "
+        "Set-Content -LiteralPath 'bg_child.pid' -Value $p.Id; Start-Sleep 30"
+    )
+    api, handle = _probe(), None
+    try:
+        launched = await runner.run(
+            CommandParameters(command=script, background=True, label="含孙进程任务"),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(launched.value, dict)
+        task_id = str(launched.value["task_id"])
+        await _wait_file(tmp_path / "bg_child.pid")
+        pid = int((tmp_path / "bg_child.pid").read_text().strip())
+        handle = api.OpenProcess(0x00100000 | 0x1000, False, pid)
+        assert handle is not None and api.WaitForSingleObject(handle, 0) == 258
+
+        stopped = await runner.manage_task(
+            CommandTaskParameters(operation="stop", task_id=task_id),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(stopped.value, dict)
+        assert stopped.value["already_finished"] is False
+        assert stopped.value["status"] == "stopped"
+        assert stopped.value["exit_code"] is None
+        assert api.WaitForSingleObject(handle, 0) == 0
+
+        repeated = await runner.manage_task(
+            CommandTaskParameters(operation="stop", task_id=task_id),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(repeated.value, dict)
+        assert repeated.value["already_finished"] is True
+        assert repeated.value["status"] == "stopped"
+        await asyncio.sleep(0.05)
+        assert events == []
+    finally:
+        await runner.stop()
+        if handle is not None:
+            assert api.CloseHandle(handle)
+
+
+async def test_background_concurrency_limit_and_history_pruning(tmp_path: Path) -> None:
+    runner = CommandRunner(tmp_path, max_background_tasks=2, max_finished_history=2)
+    try:
+        first = await runner.run(
+            CommandParameters(command="Start-Sleep 20", background=True, label="常驻1"),
+            asyncio.get_running_loop().time() + 15,
+        )
+        second = await runner.run(
+            CommandParameters(command="Start-Sleep 20", background=True, label="常驻2"),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(first.value, dict) and isinstance(second.value, dict)
+        first_id = str(first.value["task_id"])
+        second_id = str(second.value["task_id"])
+
+        with pytest.raises(CapabilityInputError):
+            await runner.run(
+                CommandParameters(command="echo over-limit", background=True),
+                asyncio.get_running_loop().time() + 15,
+            )
+
+        # 停掉一个常驻任务，仅保留 second_id 运行，连续完成 3 个短任务验证历史只保留最新 2 条。
+        await runner.manage_task(
+            CommandTaskParameters(operation="stop", task_id=first_id),
+            asyncio.get_running_loop().time() + 10,
+        )
+        finished_ids: list[str] = []
+        for index in range(3):
+            item = await runner.run(
+                CommandParameters(
+                    command=f"Write-Output fin-{index}", background=True, label=f"短任务{index}"
+                ),
+                asyncio.get_running_loop().time() + 15,
+            )
+            assert isinstance(item.value, dict)
+            tid = str(item.value["task_id"])
+            finished_ids.append(tid)
+            await runner.manage_task(
+                CommandTaskParameters(operation="read", task_id=tid, wait_seconds=10),
+                asyncio.get_running_loop().time() + 15,
+            )
+
+        listed = await runner.manage_task(
+            CommandTaskParameters(operation="list"), asyncio.get_running_loop().time() + 10
+        )
+        assert isinstance(listed.value, dict)
+        assert listed.value["running_count"] == 1
+        tasks = listed.value["tasks"]
+        assert isinstance(tasks, list)
+        kept_ids = {str(entry["task_id"]) for entry in tasks if isinstance(entry, dict)}
+        # 已结束任务（first_id 与 finished_ids[0..2]）上限为 2，只保留 newest [1],[2]；
+        # 运行中的 second_id 绝不能被淘汰。
+        assert second_id in kept_ids
+        assert finished_ids[1] in kept_ids and finished_ids[2] in kept_ids
+        assert first_id not in kept_ids and finished_ids[0] not in kept_ids
+    finally:
+        await runner.stop()
+
+
+async def test_runtime_background_context_and_wakeup_submission(tmp_path: Path) -> None:
+    database = await Store.open(tmp_path / "bg.sqlite3")
+    driver = OfflineDriver()
+    runtime = ComputerRuntime(
+        "computer",
+        lambda: driver,
+        Inputs(database),
+        EvidenceAccess(database.evidence, 8000),
+        ObservationPolicy(),
+        tmp_path / "preferences.json",
+        screenshot_dir=tmp_path / ".purrcept" / "computer-screenshots",
+        command_base_dir=tmp_path,
+    )
+    try:
+        await runtime.connect()
+        running_res = await runtime.command(
+            CommandParameters(
+                command="Write-Output 构建中; Start-Sleep 20", background=True, label="编译"
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(running_res.value, dict)
+        running_id = str(running_res.value["task_id"])
+
+        context = await runtime.prepare_request()
+        bg_ctx = context.get("background_commands")
+        assert isinstance(bg_ctx, list) and len(bg_ctx) == 1
+        assert isinstance(bg_ctx[0], dict) and bg_ctx[0]["task_id"] == running_id
+        assert bg_ctx[0]["label"] == "编译" and bg_ctx[0]["status"] == "running"
+
+        await runtime.command_task(
+            CommandTaskParameters(operation="stop", task_id=running_id),
+            asyncio.get_running_loop().time() + 10,
+        )
+        quiet = await runtime.command(
+            CommandParameters(
+                command="Write-Output quiet-exit", background=True, notify_on_exit=False
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(quiet.value, dict)
+        await runtime.command_task(
+            CommandTaskParameters(
+                operation="read", task_id=str(quiet.value["task_id"]), wait_seconds=10
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        await asyncio.sleep(0.05)
+        assert not await database.pending()
+
+        notify = await runtime.command(
+            CommandParameters(
+                command="Write-Output hello-notify",
+                background=True,
+                label="下载完成通知",
+                notify_on_exit=True,
+            ),
+            asyncio.get_running_loop().time() + 15,
+        )
+        assert isinstance(notify.value, dict)
+        notify_id = str(notify.value["task_id"])
+        for _ in range(150):
+            pending = await database.pending()
+            if pending:
+                break
+            await asyncio.sleep(0.02)
+        pending = await database.pending()
+        assert len(pending) == 1
+        assert pending[0].source.event_kind == "computer.command_task"
+        assert pending[0].source.native_event_id == f"{notify_id}:completed"
+        assert pending[0].context.minimum_wake is True
+        assert "下载完成通知" in pending[0].text and "hello-notify" in pending[0].text
+    finally:
+        await runtime.close()
+        await database.close()
+
+
+async def test_host_e2e_background_parallel_foreground_notification_and_disconnect(
+    tmp_path: Path,
+) -> None:
+    host = _host(tmp_path)
+    await host.start()
+    child_script = base64.b64encode("Start-Sleep 30".encode("utf-16-le")).decode("ascii")
+    long_script = (
+        "$p = Start-Process -WindowStyle Hidden -PassThru -FilePath "
+        "($env:SystemRoot + '/System32/WindowsPowerShell/v1.0/powershell.exe') "
+        f"-ArgumentList '-NoProfile -NonInteractive -EncodedCommand {child_script}'; "
+        "Set-Content -LiteralPath 'e2e_child.pid' -Value $p.Id; Start-Sleep 30"
+    )
+    api, handle = _probe(), None
+    try:
+        conn_act = await host.execute("from world import me\nreturn await me.computer.connect()")
+        assert conn_act.result_json is not None
+        conn_receipt = decode_object(conn_act.result_json.encode())
+        assert conn_receipt["connected"] is True
+
+        panel = await host.query_panel()
+        devices = panel.get("devices")
+        assert isinstance(devices, list)
+        comp_dev = next(
+            d for d in devices if isinstance(d, dict) and d.get("instance_id") == "computer"
+        )
+        comp_snap = comp_dev["state"]
+        assert isinstance(comp_snap, dict)
+        connection_id = comp_snap["connection_id"]
+        assert isinstance(connection_id, str)
+
+        # 启动长时后台任务与短时通知任务，并验证同步前台 command 不被阻塞。
+        launch_act = await host.execute(
+            "from world import me\nreturn await me.computer.command("
+            f'command={long_script!r}, background=True, label="长时下载")'
+        )
+        assert launch_act.state == "completed" and launch_act.result_json is not None
+        bg_info = decode_object(launch_act.result_json.encode())
+        long_id = str(bg_info["task_id"])
+        assert bg_info["status"] == "running"
+
+        fg_act = await host.execute(
+            "from world import me\nreturn await me.computer.command("
+            'command="Write-Output 前台即时完成", timeout_seconds=5)'
+        )
+        assert fg_act.state == "completed" and fg_act.result_json is not None
+        assert "前台即时完成" in str(decode_object(fg_act.result_json.encode())["stdout"])
+
+        short_act = await host.execute(
+            "from world import me\n"
+            't = await me.computer.command(command="Write-Output 自然完成", background=True)\n'
+            'await me.computer.command_task(operation="read", '
+            'task_id=t["task_id"], wait_seconds=10)\n'
+            "return t"
+        )
+        assert short_act.state == "completed" and short_act.result_json is not None
+        short_id = str(decode_object(short_act.result_json.encode())["task_id"])
+
+        notified = None
+        source = InputSource(
+            "computer", "host", connection_id, "computer.command_task", f"{short_id}:completed"
+        )
+        for _ in range(100):
+            notified = await host.query_native_input(source)
+            if notified is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert notified is not None and notified.context.minimum_wake is True
+
+        await _wait_file(tmp_path / "e2e_child.pid")
+        pid = int((tmp_path / "e2e_child.pid").read_text().strip())
+        handle = api.OpenProcess(0x00100000 | 0x1000, False, pid)
+        assert handle is not None and api.WaitForSingleObject(handle, 0) == 258
+
+        await host.execute("from world import me\nawait me.computer.disconnect()")
+        assert api.WaitForSingleObject(handle, 0) == 0
+
+        # 断开后仍可查询被中断任务状态，且不投递 interrupted 唤醒通知。
+        after_disc = await host.execute(
+            "from world import me\nreturn await me.computer.command_task("
+            f'operation="read", task_id="{long_id}")'
+        )
+        assert after_disc.state == "completed" and after_disc.result_json is not None
+        assert decode_object(after_disc.result_json.encode())["status"] == "interrupted"
+        assert (
+            await host.query_native_input(
+                InputSource(
+                    "computer",
+                    "host",
+                    connection_id,
+                    "computer.command_task",
+                    f"{long_id}:interrupted",
+                )
+            )
+            is None
+        )
+
+        # 重连后仍可继续启动新后台任务。
+        relaunch = await host.execute(
+            "from world import me\nawait me.computer.connect()\n"
+            't = await me.computer.command(command="Write-Output 重连成功", background=True)\n'
+            'return await me.computer.command_task(operation="read", '
+            'task_id=t["task_id"], wait_seconds=10)'
+        )
+        assert relaunch.state == "completed" and relaunch.result_json is not None
+        re_data = decode_object(relaunch.result_json.encode())
+        assert re_data["status"] == "completed" and "重连成功" in str(re_data["stdout"])
+    finally:
+        await host.close()
+        if handle is not None:
+            assert api.CloseHandle(handle)

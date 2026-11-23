@@ -1,4 +1,4 @@
-"""电脑纯配置与七项稳定模型能力，真实驱动只由显式connect创建。
+"""电脑纯配置与八项稳定模型能力，真实驱动只由显式connect创建。
 
 电脑是主体下的设备父节点，浏览器作为独立子应用由自己的工厂装配。react
 及旧宿主租约/内部配置入口不进入目录。测试通过make_factory注入离线驱动，
@@ -31,7 +31,10 @@ from purrcept_engine.plugin_system import (
     PreviewFrame,
     typed_factory,
 )
-from purrcept_engine.plugins.computer.command import CommandParameters
+from purrcept_engine.plugins.computer.command import (
+    CommandParameters,
+    CommandTaskParameters,
+)
 from purrcept_engine.plugins.computer.driver import ComputerDriver, ProcessDriver
 from purrcept_engine.plugins.computer.models import ComputerError, Target
 from purrcept_engine.plugins.computer.runtime import ComputerRuntime, load_policy
@@ -111,7 +114,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             _Empty,
             20.0,
             f"await {path}.disconnect()",
-            "停止感知并终止本插件在途命令的进程树，不关闭其他电脑应用。",
+            "停止感知并终止本插件在途命令及全部后台托管命令的进程树，不关闭其他电脑应用。",
             control=True,
         )
         foreground = CapabilityDeclaration(
@@ -151,15 +154,33 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             instance_id + ":computer.command",
             object_id,
             "command",
-            "以 Engine 当前账号在已连接宿主电脑运行非交互 PowerShell 命令。",
+            "在已连接宿主电脑运行非交互 PowerShell 命令（支持前景或 background=True 后台托管）。",
             CommandParameters,
             310.0,
             f'await {path}.command(command="Get-ChildItem", timeout_seconds=30)',
             "具备当前账号的真实文件、程序和网络权限，继承宿主环境。"
             "cwd 默认主配置目录，相对路径也沿该目录解析；每次调用使用独立 shell。"
-            "返回 exit_code、stdout、stderr 和截断标记；非零退出为失败。"
-            "超时或断开终止本次进程树，保留已取得输出，先前效果不会回滚；未知结果不得自动重试。",
+            "同步模式返回 exit_code、stdout、stderr 和截断标记；非零退出为失败，"
+            "超时或断开终止进程树并返回 unknown。"
+            "传入 background=True 可托管运行下载、构建等长时任务并立即返回 task_id，配合 label、"
+            "max_runtime_seconds（1–86400 秒）与 notify_on_exit（结束后自动唤醒主脑），再由 "
+            f"{path}.command_task 列出、读取输出或终止任务。",
             concurrency="target_serial",
+        )
+        command_task = CapabilityDeclaration(
+            instance_id + ":computer.command_task",
+            object_id,
+            "command_task",
+            "列出、查看输出进度或终止宿主后台托管命令任务。",
+            CommandTaskParameters,
+            70.0,
+            f'await {path}.command_task(operation="read", task_id="...", tail_bytes=8192)',
+            'operation="list" 返回全部运行中与近期已结束后台任务摘要；'
+            'operation="read" 必填 task_id，默认返回末尾 tail_bytes（并附 next_stdout_offset/'
+            "next_stderr_offset），传 stdout_offset/stderr_offset 可增量续读，传 wait_seconds"
+            "（0–60）可短暂等待完成再返回；"
+            'operation="stop" 必填 task_id，立即终止整棵后台进程树并回收资源。',
+            concurrency="parallel",
         )
 
         async def build(ports: PluginPorts) -> PluginRuntime:
@@ -231,6 +252,15 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                 except ComputerError as error:
                     raise CapabilityInputError(str(error)) from error
 
+            async def run_command_task(
+                parameters: CommandTaskParameters, context: CallContext
+            ) -> CallOutcome:
+                """管理后台托管命令的查询、增量/末尾读输出及终止操作。"""
+                try:
+                    return await computer.command_task(parameters, context.deadline)
+                except ComputerError as error:
+                    raise CapabilityInputError(str(error)) from error
+
             def revision() -> str:
                 """返回当前已取得业务状态的版本标记，供面板观察变化。"""
                 state = computer.snapshot()
@@ -254,6 +284,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     FunctionCapability(screenshot, run_screenshot),
                     FunctionCapability(observe, run_observe),
                     FunctionCapability(command, run_command),
+                    FunctionCapability(command_task, run_command_task),
                 ),
                 stop_inputs=computer.stop_inputs,
                 close=computer.close,
@@ -288,7 +319,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     object_id, settings.computer_id, settings.label.strip(), "subject"
                 ),
             ),
-            (status, connect, disconnect, foreground, screenshot, observe, command),
+            (status, connect, disconnect, foreground, screenshot, observe, command, command_task),
             build,
             required_modules=("PIL",),
         )

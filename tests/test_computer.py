@@ -760,6 +760,7 @@ async def test_actual_host_worker_persists_native_screenshot_receipt(
             "me.computer.screenshot",
             "me.computer.observe",
             "me.computer.command",
+            "me.computer.command_task",
         }
     finally:
         if sending is not None:
