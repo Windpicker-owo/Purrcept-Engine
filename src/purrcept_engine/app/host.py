@@ -267,7 +267,7 @@ class EngineHost:
 
         Returns:
             已保存的行动记录，包含逐次真实调用及结果历史；unknown 不证明效果未发生。
-           
+
 
         Raises:
             HostStateError: 权威库尚未取得或宿主已完全关闭。
@@ -350,6 +350,8 @@ class EngineHost:
         goal: str | None = None,
         additional_seconds: float | None = None,
         reason: str | None = None,
+        instructions: str | None = None,
+        capabilities: list[str] | None = None,
     ) -> ActivityCommand:
         """提交明确活动控制，返回受理与实际确认记录。
 
@@ -383,6 +385,8 @@ class EngineHost:
             goal=goal,
             additional_seconds=additional_seconds,
             reason=reason,
+            instructions=instructions,
+            capabilities=capabilities,
         )
 
     async def query_activity(self, activity_id: str) -> ActivityRecord | None:

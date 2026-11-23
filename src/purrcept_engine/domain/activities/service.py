@@ -272,6 +272,8 @@ class ActivityService:
         goal: str | None = None,
         additional_seconds: float | None = None,
         reason: str | None = None,
+        instructions: str | None = None,
+        capabilities: list[str] | None = None,
         expected_version: int | None = None,
     ) -> ActivityCommand:
         """用可信身份接管有效参数组合，先返回受理，不等驱动真实完成。
@@ -309,6 +311,8 @@ class ActivityService:
             goal,
             additional_seconds,
             reason,
+            instructions,
+            capabilities,
         )
         if expected_version is not None:
             if (
@@ -351,6 +355,8 @@ class ActivityService:
         goal: str | None = None,
         additional_seconds: float | None = None,
         reason: str | None = None,
+        instructions: str | None = None,
+        capabilities: list[str] | None = None,
     ) -> ActivityCommand | ActivityRecovery:
         """受理主脑活动控制，必要时先返回只读恢复核对材料。
 
@@ -383,7 +389,15 @@ class ActivityService:
         """
         self._available()
         request = validate_request(
-            command_id, command, activity_id, definition, goal, additional_seconds, reason
+            command_id,
+            command,
+            activity_id,
+            definition,
+            goal,
+            additional_seconds,
+            reason,
+            instructions,
+            capabilities,
         )
         request = replace(
             request,
@@ -528,6 +542,7 @@ class ActivityService:
                     previous.goal,
                     previous.additional_seconds,
                     previous.reason,
+                    previous.options_json,
                 )
                 if identity != (
                     request.command,
@@ -536,6 +551,7 @@ class ActivityService:
                     request.goal,
                     request.additional_seconds,
                     request.reason,
+                    request.options_json,
                 ):
                     raise ActivityError("命令身份对应不同参数。", code="activity_conflict")
                 return previous
@@ -572,6 +588,7 @@ class ActivityService:
                     None,
                     now,
                     now,
+                    options_json=request.options_json,
                 )
                 expected_version = None
                 prior_state: ActivityState = "starting"
@@ -611,6 +628,10 @@ class ActivityService:
                 expected_version = current.version
                 prior_state = current.state
                 record = self._control_record(current, request, now)
+            if request.options_json != "{}":
+                spec = self._definitions.get(record.definition)
+                if spec is None or not spec.accepts_options:
+                    raise ActivityError("此活动定义不支持委托选项。", code="activity_arguments")
             status: Literal["admitted", "confirmed"] = (
                 "confirmed" if request.command == "extend" else "admitted"
             )
@@ -629,6 +650,7 @@ class ActivityService:
                 record.version,
                 status,
                 now,
+                options_json=request.options_json,
                 confirmed_at=now if status == "confirmed" else None,
                 actual_state=record.state if status == "confirmed" else None,
                 applied=True if status == "confirmed" else None,

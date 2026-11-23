@@ -189,7 +189,7 @@ async def test_format16_preserves_business_facts_and_separates_analysis_responsi
     reopened = await Store.open(path)
     await reopened.close()
     with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (17,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (18,)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         tables = {
             row[0]

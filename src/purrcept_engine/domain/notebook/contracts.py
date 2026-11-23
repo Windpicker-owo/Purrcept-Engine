@@ -10,7 +10,8 @@ import re
 from collections.abc import Mapping
 from typing import Annotated, Protocol
 
-from purrcept_core.models import Message, ModelResponse, SystemInstruction
+from purrcept_core.models import Message, ModelResponse, SystemInstruction, ToolSpec
+from purrcept_core.models.tools import ToolSet
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
@@ -164,9 +165,14 @@ class NotebookStore(Protocol):
 class BackgroundModel(Protocol):
     """应用借出的单用途模型调用资源，Notebook 持有调用任务和整批预算。
 
-    实现执行完整容量检查、请求证据记录及唯一传输重试。模型没有世界工具；
+    实现执行完整容量检查、请求证据记录及唯一传输重试。工具声明随本次请求传入；
     输入和响应只使用 Core 值。调用结束前插件必须保留所有权，应用最后关闭客户端。
     """
+
+    @property
+    def supports_images(self) -> bool:
+        """本模型是否接收原生图像。"""
+        ...
 
     async def generate(
         self,
@@ -176,6 +182,7 @@ class BackgroundModel(Protocol):
         batch_id: str,
         sources: tuple[str, ...],
         budget: RequestBudget,
+        tools: ToolSet | tuple[ToolSpec, ...] | None = None,
     ) -> ModelResponse:
         """按同一批次截止生成结构化提案，超容或证据故障时不派发。"""
         ...

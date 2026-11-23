@@ -276,7 +276,7 @@ def test_source_indexes_install_atomically_on_existing_format17(
             row[0]
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")
         }
-        assert connection.execute("PRAGMA user_version").fetchone() == (17,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (18,)
         assert evidence.get_evidence(connection, "retained") == original
 
 

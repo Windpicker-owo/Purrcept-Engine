@@ -266,8 +266,10 @@ class ActivityDefinition:
         definition: 新活动使用的已装配定义名。
         factory: 应用按定义创建专业驱动的工厂，不在声明阶段启动工作。
         single_instance: 是否限制同一定义同时只有一个未结束活动。
+        accepts_options: 驱动是否读取委托指令与能力名单。
     """
 
     definition: str
     factory: Callable[[ActivityPort], ActivityDriver]
     single_instance: bool = False
+    accepts_options: bool = False

@@ -131,6 +131,59 @@ entry = "bed"
 
 内置插件的带注释配置示例见 [default.toml](../src/purrcept_engine/app/default.toml)，也可运行 `uv run purrcept-engine plugins <插件名>` 查看。外部 B 站插件的本地清单与替换适配器见 [B 站插件](bilibili.md)。
 
+### 后台子代理
+
+已有 `[models.oc-deepseek-flash]` 生成模型的配置可直接追加下面的片段。重新启动宿主后，
+WebUI 的活动面板可查看和控制委托，`purrcept-engine plugins subagent` 可查看字段说明。
+
+```toml
+[[plugins]]
+instance_id = "subagent"
+entry = "subagent"
+[plugins.config]
+model = "oc-deepseek-flash"
+```
+
+`me.activity` 的能力说明列出当前定义，名称由实例名和工种名组成。
+
+| 定义 | 可用能力 |
+| --- | --- |
+| `subagent.research` | 已装配的浏览器调研、B 站、梗百科、笔记查询、看图和时钟读取 |
+| `subagent.draft` | 在调研基础上增加笔记 write、edit、append、mkdir，写入目标须在 `memory/` 之外 |
+| `subagent.custom` | 省略现场名单时默认只读调研，传入名单时按实际路径选择工具，空列表表示纯模型任务 |
+
+```python
+task = await me.activity(command="start", definition="subagent.custom",
+                         goal="核对已有笔记中的发布日期", instructions="列出文档路径和原句",
+                         capabilities=["me.notebook.search", "me.notebook.read"])
+await me.activity(command="adjust", activity_id=task.command.activity_id,
+                  instructions="只核对最终公告", capabilities=["me.notebook.read"])
+```
+
+省略的调整字段沿用原值。每个活动默认累计最多 12 轮模型调用，每一步最多等待 45 秒，可在
+`[plugins.config]` 设置 `max_steps` 和 `step_timeout_seconds`。暂停、调整、恢复和延长
+活动时间都沿用已经消耗的轮数。子代理模型声明支持图像时，工具回执中的图片可作为原生内容
+交给模型。文本模型收到媒体引用。
+
+可紧跟插件配置追加下例，注册 `subagent.factcheck`。同样的写法也可覆盖预设的模型或
+补充指令。预设 research 和 draft 的能力上限固定，自定义工种默认按 research 选工具。
+
+```toml
+[plugins.config.profiles.factcheck]
+model = "oc-deepseek-flash"
+extra_instructions = "逐条给出可核验来源，并标出互相矛盾的说法。"
+capabilities = ["me.computer.browser.search", "me.computer.browser.read", "me.notebook.read"]
+```
+
+现场名单只使用完整能力路径。配置了 profile 的 `capabilities` 后，它也是现场请求的上限。
+插件级 `denied_capabilities` 可用通配符追加禁区。递归活动、消息发送、QQ 空间、声音、
+身体与床等固定禁区始终生效。宿主命令、Codex 和手机手势等能力还需管理员在
+`allowed_high_risk_capabilities` 中逐项列出实际路径。放行宿主命令会授予该命令本身的宿主权限。
+
+前台收到结论、轮数以及 `evidence_ref` 和 `evidence_version`，可按该版本用
+`read_evidence` 展开逐步参数、回执摘要与行动身份。重启后首次恢复只核对，前台看到核对
+材料后再作恢复或结束决定。已经登记派发但缺少结果的步骤会标为待核对。
+
 ### OpenAI 生图与编辑
 
 启用 Computer 插件，并在运行 Engine 的环境中提供 `OPENAI_API_KEY`。

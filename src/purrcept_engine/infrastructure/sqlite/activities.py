@@ -69,13 +69,15 @@ SCHEMA = (
     "needs_reconciliation INTEGER NOT NULL CHECK(needs_reconciliation IN (0,1)), "
     "last_command_id TEXT NOT NULL, work_json TEXT NOT NULL, progress_json TEXT, "
     "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
-    "control_version INTEGER NOT NULL CHECK(control_version > 0))",
+    "control_version INTEGER NOT NULL CHECK(control_version > 0), "
+    "options_json TEXT NOT NULL DEFAULT '{}')",
     "CREATE TABLE activity_commands (command_id TEXT PRIMARY KEY, "
     "activity_id TEXT NOT NULL REFERENCES activities(activity_id), command TEXT NOT NULL, "
     "definition TEXT, goal TEXT, additional_seconds REAL, reason TEXT, cause TEXT NOT NULL, "
     "prior_state TEXT NOT NULL, run_generation INTEGER NOT NULL, version INTEGER NOT NULL, "
     "status TEXT NOT NULL, admitted_at REAL NOT NULL, accepted_at REAL, confirmed_at REAL, "
-    "actual_state TEXT, applied INTEGER CHECK(applied IN (0,1)), error_type TEXT, error TEXT)",
+    "actual_state TEXT, applied INTEGER CHECK(applied IN (0,1)), error_type TEXT, error TEXT, "
+    "options_json TEXT NOT NULL DEFAULT '{}')",
     "CREATE TABLE activity_feedback (feedback_id TEXT PRIMARY KEY, "
     "activity_id TEXT NOT NULL REFERENCES activities(activity_id), command_id TEXT, "
     "run_generation INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL, "
@@ -90,12 +92,13 @@ SCHEMA = (
 _ACTIVITY_COLUMNS = (
     "activity_id, definition, goal, state, version, run_generation, granted_seconds, "
     "used_seconds, checkpoint_at, clock_running, timing_incomplete, needs_reconciliation, "
-    "last_command_id, work_json, progress_json, created_at, updated_at, control_version"
+    "last_command_id, work_json, progress_json, created_at, updated_at, control_version, "
+    "options_json"
 )
 _COMMAND_COLUMNS = (
     "command_id, activity_id, command, definition, goal, additional_seconds, reason, cause, "
     "prior_state, run_generation, version, status, admitted_at, accepted_at, confirmed_at, "
-    "actual_state, applied, error_type, error"
+    "actual_state, applied, error_type, error, options_json"
 )
 _FEEDBACK_COLUMNS = (
     "feedback_id, activity_id, command_id, run_generation, version, kind, payload_json, "
@@ -162,6 +165,7 @@ def _activity(row: Sequence[object]) -> ActivityRecord:
         _number(row[15]),
         _number(row[16]),
         _integer(row[17]),
+        _json(row[18]),
     )
     if (
         record.version == 0
@@ -200,6 +204,7 @@ def _command(row: Sequence[object]) -> ActivityCommand:
         None if row[16] is None else _boolean(row[16]),
         _optional_text(row[17]),
         _optional_text(row[18]),
+        _json(row[19]),
     )
 
 
@@ -309,6 +314,7 @@ def _command_identity(command: ActivityCommand) -> tuple[object, ...]:
         command.run_generation,
         command.version,
         command.admitted_at,
+        command.options_json,
     )
 
 
@@ -340,6 +346,9 @@ def commit_activity(
         Store 应将此函数放入控制提交队列，使暂停不受普通 Provider 等待者阻塞。
     """
     validate_json(record.work_json)
+    validate_json(record.options_json, arguments=True)
+    if command is not None:
+        validate_json(command.options_json, arguments=True)
     validate_json(record.progress_json)
     if record.version != (1 if expected_version is None else expected_version + 1):
         raise StorageError("活动提交版本不连续。", code="activity_conflict")
@@ -369,7 +378,7 @@ def commit_activity(
         )
         connection.execute(
             f"INSERT INTO activities ({_ACTIVITY_COLUMNS}) "
-            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             f"ON CONFLICT(activity_id) DO UPDATE SET {assignments}",
             (
                 record.activity_id,
@@ -390,6 +399,7 @@ def commit_activity(
                 record.created_at,
                 record.updated_at,
                 record.control_version,
+                record.options_json,
             ),
         )
         if command is not None:
@@ -400,7 +410,8 @@ def commit_activity(
                 if previous != command:
                     raise StorageError("活动已确认命令不能改写。", code="activity_conflict")
             connection.execute(
-                "INSERT INTO activity_commands VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                f"INSERT INTO activity_commands ({_COMMAND_COLUMNS}) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(command_id) DO UPDATE SET status=excluded.status, "
                 "accepted_at=excluded.accepted_at, confirmed_at=excluded.confirmed_at, "
                 "actual_state=excluded.actual_state, applied=excluded.applied, "
@@ -425,6 +436,7 @@ def commit_activity(
                     None if command.applied is None else int(command.applied),
                     command.error_type,
                     command.error,
+                    command.options_json,
                 ),
             )
         if feedback is not None:

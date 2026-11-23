@@ -14,6 +14,7 @@ from pathlib import Path
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.infrastructure.sqlite import archive
+from purrcept_engine.infrastructure.sqlite.schema import FORMAT_VERSION
 from purrcept_engine.values import JsonObject
 
 
@@ -55,7 +56,7 @@ def maintain(
             checked = check_database(connection)
             if command == "db-check":
                 return checked
-            if connection.execute("PRAGMA user_version").fetchone() != (17,):
+            if connection.execute("PRAGMA user_version").fetchone() != (FORMAT_VERSION,):
                 raise StorageError(
                     "请先用当前 Engine 升级数据库格式，再运行维护。", code="unsupported_format"
                 )

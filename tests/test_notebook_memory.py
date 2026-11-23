@@ -20,7 +20,9 @@ from purrcept_core.models import (
     ModelRequest,
     ModelResponse,
     SystemInstruction,
+    ToolSpec,
 )
+from purrcept_core.models.tools import ToolSet
 
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
 from purrcept_engine.app.evidence import EvidenceAccess
@@ -52,6 +54,8 @@ class Model:
         self.entered = asyncio.Event()
         self.release: asyncio.Event | None = None
 
+    supports_images = False
+
     async def generate(
         self,
         instructions: tuple[SystemInstruction, ...],
@@ -60,6 +64,7 @@ class Model:
         batch_id: str,
         sources: tuple[str, ...],
         budget: RequestBudget,
+        tools: ToolSet | tuple[ToolSpec, ...] | None = None,
     ) -> ModelResponse:
         """只引用本次真实交付页，测试可暂停以制造前台并发写入。"""
         budget.claim()

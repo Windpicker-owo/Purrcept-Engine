@@ -16,7 +16,9 @@ from purrcept_core.models import (
     ModelResponse,
     ModelSettings,
     SystemInstruction,
+    ToolSpec,
 )
+from purrcept_core.models.tools import ToolSet
 
 from purrcept_engine.app.config import EngineConfig, GenerationModelSettings
 from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
@@ -60,6 +62,7 @@ class PluginModel:
         self.store, self.backend, self.settings = store, backend, settings
         self.config, self.owner, self.can_start = config, owner, can_start
         self.retry = retry
+        self.supports_images = "image" in settings.supports_contents
 
     async def generate(
         self,
@@ -69,12 +72,14 @@ class PluginModel:
         batch_id: str,
         sources: tuple[str, ...],
         budget: RequestBudget,
+        tools: ToolSet | tuple[ToolSpec, ...] | None = None,
     ) -> ModelResponse:
         """检查完整请求后记录全部尝试；关闭包装等待其权威提交实际归还。"""
         budget.check()
         request = ModelRequest(
             messages,
             instructions=instructions,
+            tools=tools.specs if isinstance(tools, ToolSet) else tools or (),
             settings=ModelSettings(max_output_tokens=self.settings.max_output_tokens),
         )
 

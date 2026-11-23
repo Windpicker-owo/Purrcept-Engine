@@ -19,7 +19,7 @@ from purrcept_engine.infrastructure.sqlite import subject as subject_storage
 from purrcept_engine.infrastructure.sqlite import time as time_storage
 from purrcept_engine.infrastructure.sqlite.rows import as_int
 
-_FORMAT_VERSION = 17
+FORMAT_VERSION = 18
 
 
 _APPLICATION_ID = 0x50555245
@@ -68,7 +68,7 @@ _SCHEMA = (
 
 
 def initialize(connection: sqlite3.Connection) -> None:
-    """初始化空库或原子升级格式16；普通重开不执行全库检查。
+    """初始化空库或原子升级格式16、17；普通重开不执行全库检查。
 
     Args:
         connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
@@ -77,7 +77,7 @@ def initialize(connection: sqlite3.Connection) -> None:
         StorageError: 权威记录缺失、版本不一致、载荷无效或提交条件不成立。
 
     Note:
-        格式17旧库首次重开时补齐派生查询索引，后续只检查存在性。
+        格式17的活动和命令新增可选委托参数，保留旧记录。
         索引、恢复和升级共用事务；未知格式或后置检查失败保留原库。
     """
     connection.execute("PRAGMA foreign_keys = ON")
@@ -98,7 +98,7 @@ def initialize(connection: sqlite3.Connection) -> None:
             connection.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
         elif version == 16 and identity == _APPLICATION_ID:
             _migrate_notebook(connection)
-        elif version != _FORMAT_VERSION or identity != _APPLICATION_ID:
+        elif version not in (17, FORMAT_VERSION) or identity != _APPLICATION_ID:
             raise StorageError("数据库不是支持的 Engine 格式。", code="unsupported_format")
 
         # 原文反查必须先定位来源再核验正文；不能在每次前台刷新或每条续页时
@@ -112,7 +112,7 @@ def initialize(connection: sqlite3.Connection) -> None:
         for statement in sticker_storage.SCHEMA:
             connection.execute(statement)
 
-        if version != _FORMAT_VERSION:
+        if version != FORMAT_VERSION:
             check: tuple[object, ...] = connection.execute("PRAGMA quick_check").fetchone()
             if check != ("ok",):
                 raise StorageError("权威数据库完整性检查失败。", code="invalid_record")
@@ -143,8 +143,14 @@ def initialize(connection: sqlite3.Connection) -> None:
             "SELECT sequence,plugin_id,identity,fact,occurred_at,payload_json FROM audio_facts "
             "LIMIT 0"
         )
+        # 旧库在同一启动事务内补齐委托参数，保留原命令、回执与工作检查点。
+        if version in (16, 17):
+            for table in ("activities", "activity_commands"):
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN options_json TEXT NOT NULL DEFAULT '{{}}'"
+                )
         activity_storage.activity_records(connection)
-        connection.execute(f"PRAGMA user_version = {_FORMAT_VERSION}")
+        connection.execute(f"PRAGMA user_version = {FORMAT_VERSION}")
 
 
 _INPUT_COLUMNS = (

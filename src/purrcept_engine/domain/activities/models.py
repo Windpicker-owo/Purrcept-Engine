@@ -60,6 +60,7 @@ class ActivityRecord:
         created_at: 记录首次建立的 Unix 时间戳（秒）。
         updated_at: 此记录最近一次实际变更的 Unix 时间戳（秒）。
         control_version: 当前控制状态的版本，驱动确认须关联对应命令。
+        options_json: start 和后续 adjust 合并后的委托指令与能力名单。
 
     Note:
         实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
@@ -91,6 +92,7 @@ class ActivityRecord:
     created_at: float
     updated_at: float
     control_version: int = 1
+    options_json: str = "{}"
 
     @property
     def remaining_seconds(self) -> float:
@@ -115,6 +117,7 @@ class ActivityCommand:
         additional_seconds: 本次明确增加的活动预算秒数。
         reason: 供后续核对的明确处置原因。
         cause: 本次控制的可信来源，区别于模型提供的原因文字。
+        options_json: 此次命令实际提交的选项，参与命令身份去重。
         prior_state: 命令接管前已提交的活动状态。
         run_generation: 活动当前运行代次；旧代次只能留下历史事实。
         version: 目标记录的确切版本，区别于可变的当前版本。
@@ -155,6 +158,7 @@ class ActivityCommand:
     applied: bool | None = None
     error_type: str | None = None
     error: str | None = None
+    options_json: str = "{}"
 
 
 @dataclass(frozen=True, slots=True)

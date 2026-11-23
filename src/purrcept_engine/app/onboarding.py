@@ -34,6 +34,29 @@ class PluginGuideEntry:
 
 PLUGIN_GUIDES: tuple[PluginGuideEntry, ...] = (
     PluginGuideEntry(
+        entry="subagent",
+        title="后台子代理",
+        capability_prefix="me.activity",
+        extra=None,
+        summary="将调研、草稿或现场专业委托作为活动运行，完成后交回结论和证据。",
+        toml_snippet='''[[plugins]]
+instance_id = "subagent"
+entry = "subagent"
+[plugins.config]
+model = "oc-deepseek-flash"''',
+        key_fields=(
+            ("model", "引用已声明的生成模型，默认 oc-deepseek-flash"),
+            (
+                "profiles.<名称>",
+                "可选 model、extra_instructions、capabilities；新名称默认继承 research",
+            ),
+            ("max_steps / step_timeout_seconds", "每项活动累计模型轮数与单步秒数，默认 12 / 45"),
+            ("extra_instructions", "所有工种共用的补充规则"),
+            ("denied_capabilities", "在固定禁区外追加禁用路径，可使用通配符"),
+            ("allowed_high_risk_capabilities", "管理员逐项放行的高风险能力完整路径"),
+        ),
+    ),
+    PluginGuideEntry(
         entry="notebook",
         title="随身笔记与长期记忆 (Notebook)",
         capability_prefix="me.notebook.*",

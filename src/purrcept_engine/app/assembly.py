@@ -18,7 +18,7 @@ from types import ModuleType
 
 from pydantic import ValidationError
 
-from purrcept_engine.app.activity import ACTIVITY_DECLARATION
+from purrcept_engine.app.activity import activity_declaration
 from purrcept_engine.app.config import PluginSettings
 from purrcept_engine.app.console import console_blueprint
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
@@ -29,6 +29,7 @@ from purrcept_engine.plugins.images import images_blueprint
 from purrcept_engine.plugins.stickers import stickers_blueprint
 
 _BUILTIN_ENTRIES = {
+    "subagent": "purrcept_engine.plugins.subagent:factory",
     "phone": "purrcept_engine.plugins.phone.plugin:factory",
     "notebook": "purrcept_engine.plugins.notebook:factory",
     "clock": "purrcept_engine.plugins.time:factory",
@@ -140,8 +141,9 @@ def prepare_plugins(
         obj.object_id == "phone" for obj in objects
     ):
         objects.append(ObjectDeclaration("phone", "phone", "手机应用", "subject"))
+    names = tuple(item.definition for _, blueprint in blueprints for item in blueprint.activities)
     capabilities = (
-        ACTIVITY_DECLARATION,
+        activity_declaration(names),
         *tuple(capability for _, blueprint in blueprints for capability in blueprint.capabilities),
     )
     catalog = Catalog(tuple(objects), capabilities)

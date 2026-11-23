@@ -182,6 +182,7 @@ class EngineAssembly:
                 phone=store.phone(instance_id),
                 subject_name=self.state.config.subject.character.name,
                 stickers=store.stickers,
+                catalog=self.state.prepared.catalog,
             )
             self.stage(f"plugin_build:{instance_id}")
             self.state.plugins[instance_id] = await blueprint.build(ports)
@@ -240,7 +241,9 @@ class EngineAssembly:
         )
         await self.state.activities.start()
         implementations = (
-            activity_capability(self.state.activities),
+            activity_capability(
+                self.state.activities, tuple(item.definition for item in definitions)
+            ),
             *tuple(
                 capability
                 for runtime in self.state.plugins.values()

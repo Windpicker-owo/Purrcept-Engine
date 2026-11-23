@@ -18,7 +18,11 @@ from pydantic import BaseModel
 from purrcept_engine.domain.activities.contracts import ActivityDefinition
 from purrcept_engine.domain.audio.ports import AudioPort
 from purrcept_engine.domain.evidence.models import EvidencePage, EvidenceSnapshot
-from purrcept_engine.domain.execution.catalog import CapabilityDeclaration, ObjectDeclaration
+from purrcept_engine.domain.execution.catalog import (
+    CapabilityDeclaration,
+    Catalog,
+    ObjectDeclaration,
+)
 from purrcept_engine.domain.execution.models import CallRecord
 from purrcept_engine.domain.execution.providers import (
     CallContext,
@@ -268,6 +272,7 @@ class PluginPorts:
         phone: 按插件身份绑定的可靠手机消息账本，不借出 SQL。
         subject_name: 供外部设备显示的当前角色名字，不包含角色卡正文或模型配置。
         stickers: 宿主共享贴纸库；通道只借用，不创建各自的索引或负责关闭。
+        catalog: 已装配能力的只读路径、说明与参数声明。
 
     Note:
         实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
@@ -294,6 +299,7 @@ class PluginPorts:
     phone: PhoneStore | None = None
     subject_name: str | None = None
     stickers: StickerLibrary | None = None
+    catalog: Catalog | None = None
 
 
 @dataclass(frozen=True, slots=True)

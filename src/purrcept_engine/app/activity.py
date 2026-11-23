@@ -5,6 +5,8 @@ resume/end 只交付只读核对，收到材料后的新行动才可明确决定
 不取得该资格。返回受理及当前事实，不把专业驱动受理等同于已经运行。
 """
 
+from dataclasses import replace
+
 from pydantic import BaseModel, ConfigDict
 
 from purrcept_engine.domain.activities.contracts import ActivityError, ActivityRecovery
@@ -32,6 +34,8 @@ class _ActivityParameters(BaseModel):
     goal: str | None = None
     additional_seconds: float | None = None
     reason: str | None = None
+    instructions: str | None = None
+    capabilities: list[str] | None = None
 
 
 ACTIVITY_DECLARATION = CapabilityDeclaration(
@@ -43,7 +47,8 @@ ACTIVITY_DECLARATION = CapabilityDeclaration(
     10.0,
     'await me.activity(command="start", definition="已登记定义", goal="局部目标")',
     usage=(
-        "start 使用 definition/goal；其余控制引用 activity_id，受理与真实确认分别查询。"
+        "start 使用 definition/goal，start 和 adjust 可传 instructions 与 capabilities；"
+        "其余控制引用 activity_id，受理与真实确认分别查询。"
         "重启待核对活动首次 resume/end 只返回 reconciliation、decision_required=true、"
         "command=null；收到完整核对材料后，用新的行动明确 resume 或 end。"
         "未知停止状态不能 resume，明确 end 仍需驱动实际确认。"
@@ -52,7 +57,17 @@ ACTIVITY_DECLARATION = CapabilityDeclaration(
 )
 
 
-def activity_capability(service: ActivityService) -> CapabilityImplementation:
+def activity_declaration(names: tuple[str, ...]) -> CapabilityDeclaration[_ActivityParameters]:
+    """在冻结目录中列出实际可启动的定义。"""
+    return replace(
+        ACTIVITY_DECLARATION,
+        usage=ACTIVITY_DECLARATION.usage + " 已登记定义：" + ("、".join(names) or "无"),
+    )
+
+
+def activity_capability(
+    service: ActivityService, names: tuple[str, ...] = ()
+) -> CapabilityImplementation:
     """把同一实际服务绑定到目录声明，内部/权威错误保留原型。
 
     Args:
@@ -75,6 +90,8 @@ def activity_capability(service: ActivityService) -> CapabilityImplementation:
                 goal=parameters.goal,
                 additional_seconds=parameters.additional_seconds,
                 reason=parameters.reason,
+                instructions=parameters.instructions,
+                capabilities=parameters.capabilities,
             )
         except ActivityError as error:
             if error.__cause__ is not None:
@@ -108,4 +125,4 @@ def activity_capability(service: ActivityService) -> CapabilityImplementation:
         )
         return CallOutcome("confirmed", result)
 
-    return FunctionCapability(ACTIVITY_DECLARATION, invoke)
+    return FunctionCapability(activity_declaration(names), invoke)

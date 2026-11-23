@@ -65,6 +65,7 @@ class ActivityRequest:
     recovery_version: int | None = None
     action_id: str | None = None
     presented_call_ids: frozenset[str] = frozenset()
+    options_json: str = "{}"
 
 
 @dataclass(frozen=True, slots=True)

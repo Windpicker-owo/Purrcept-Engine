@@ -18,6 +18,7 @@ from purrcept_engine.domain.activities.models import (
 )
 from purrcept_engine.domain.activities.state import ActivityRequest
 from purrcept_engine.domain.activities.validation import positive_seconds, validate_text
+from purrcept_engine.values import decode_object, encode_json
 
 
 def validate_request(
@@ -28,6 +29,8 @@ def validate_request(
     goal: str | None,
     additional_seconds: float | None,
     reason: str | None,
+    instructions: str | None = None,
+    capabilities: list[str] | None = None,
 ) -> ActivityRequest:
     """校验活动控制的命令种类与字段组合，构造明确请求。
 
@@ -53,9 +56,20 @@ def validate_request(
     validate_text(command_id, "command_id")
     if command not in ("start", "pause", "resume", "end", "adjust", "extend"):
         raise ActivityError("活动命令无效。", code="activity_arguments")
+    options: dict[str, object] = {}
+    if instructions is not None:
+        options["instructions"] = validate_text(instructions, "instructions")
+    if capabilities is not None:
+        if not isinstance(capabilities, list):
+            raise ActivityError("capabilities 须为能力路径列表。", code="activity_arguments")
+        options["capabilities"] = [validate_text(path, "capabilities") for path in capabilities]
+    if options and command not in ("start", "adjust"):
+        raise ActivityError("只有 start/adjust 接受委托选项。", code="activity_arguments")
     if command == "start":
         if activity_id is not None or additional_seconds is not None or reason is not None:
-            raise ActivityError("start 只接受 definition 与 goal。", code="activity_arguments")
+            raise ActivityError(
+                "start 不接受 activity_id、追加额度或原因。", code="activity_arguments"
+            )
         validate_text(definition, "definition")
         validate_text(goal, "goal")
     else:
@@ -63,9 +77,12 @@ def validate_request(
         if definition is not None:
             raise ActivityError("后续命令不接受 definition。", code="activity_arguments")
         if command == "adjust":
-            validate_text(goal, "goal")
+            if goal is not None or not options:
+                validate_text(goal, "goal")
             if additional_seconds is not None or reason is not None:
-                raise ActivityError("adjust 只接受新 goal。", code="activity_arguments")
+                raise ActivityError(
+                    "adjust 只接受 goal、instructions 和 capabilities。", code="activity_arguments"
+                )
         elif command == "extend":
             if goal is not None:
                 raise ActivityError("extend 不接受 goal。", code="activity_arguments")
@@ -74,7 +91,14 @@ def validate_request(
         elif goal is not None or additional_seconds is not None or reason is not None:
             raise ActivityError("该控制只接受 activity_id。", code="activity_arguments")
     return ActivityRequest(
-        command_id, command, activity_id, definition, goal, additional_seconds, reason
+        command_id,
+        command,
+        activity_id,
+        definition,
+        goal,
+        additional_seconds,
+        reason,
+        options_json=encode_json(options).decode(),
     )
 
 
@@ -163,5 +187,13 @@ def control_record(
         run_generation=current.run_generation + (1 if request.command == "resume" else 0),
         last_command_id=request.command_id,
         goal=request.goal if request.goal is not None else current.goal,
+        options_json=encode_json(
+            {
+                **decode_object(current.options_json.encode()),
+                **decode_object(request.options_json.encode()),
+            }
+        ).decode()
+        if request.options_json != "{}"
+        else current.options_json,
         updated_at=now,
     )

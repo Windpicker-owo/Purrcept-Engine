@@ -28,6 +28,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable, Generator, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -282,6 +283,9 @@ def _file_api() -> _Kernel32:
     return api
 
 
+_DRAFT_ONLY = ContextVar("notebook_draft_only", default=False)
+
+
 def _parts(raw: str) -> tuple[str, ...]:
     """保留相对路径习惯，拒绝逃逸、Windows 设备名和备用数据流。"""
     text = raw.strip().replace("\\", "/")
@@ -385,6 +389,8 @@ class _Files:
         target = self.root.joinpath(*parts).resolve(strict=False)
         if not target.is_relative_to(self.root):
             raise NotebookError("笔记路径或链接逃出根目录。", code="path_escape")
+        if _DRAFT_ONLY.get() and target.is_relative_to((self.root / "memory").resolve()):
+            raise NotebookError("草稿不能修改 memory/ 整理区。", code="protected_memory")
         return target
 
     def relative(self, target: Path) -> str:
@@ -418,6 +424,8 @@ class _Files:
         actual = Path(os.path.normpath(value))
         if not actual.is_relative_to(self.root):
             raise NotebookError("实际打开的文件不在笔记根内。", code="path_escape")
+        if _DRAFT_ONLY.get() and actual.is_relative_to((self.root / "memory").resolve()):
+            raise NotebookError("草稿不能修改 memory/ 整理区。", code="protected_memory")
         return actual
 
     @contextmanager
@@ -1769,6 +1777,12 @@ class _Parameters(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+class _DraftParameters(_Parameters):
+    """draft_only 将本次写入限制在 memory/ 之外，包含链接解析后的实际位置。"""
+
+    draft_only: bool = False
+
+
 class _Tree(_Parameters):
     path: str = ""
 
@@ -1780,7 +1794,7 @@ class _Read(_Parameters):
     max_chars: int | None = Field(default=None, gt=0)
 
 
-class _Append(_Parameters):
+class _Append(_DraftParameters):
     content: str = Field(min_length=1, pattern=r"\S")
     path: str = ""
     timestamp: bool = True
@@ -1792,13 +1806,13 @@ class _Search(_Parameters):
     limit: int = Field(default=12, ge=1, le=100)
 
 
-class _Write(_Parameters):
+class _Write(_DraftParameters):
     path: str
     content: str
     expected_version: str | None = None
 
 
-class _Edit(_Parameters):
+class _Edit(_DraftParameters):
     """局部编辑的封闭参数；版本必填，禁止用空片段隐式选择插入位置。"""
 
     path: str
@@ -1808,7 +1822,11 @@ class _Edit(_Parameters):
     replace_all: bool = False
 
 
-class _Mkdir(_Parameters):
+class _FileInfo(_Parameters):
+    path: str
+
+
+class _Mkdir(_DraftParameters):
     path: str
 
 
@@ -1817,13 +1835,13 @@ class _SaveFile(_Parameters):
     path: str = Field(min_length=1)
 
 
-class _Move(_Parameters):
+class _Move(_DraftParameters):
     src: str
     dest: str
     expected_version: str | None = None
 
 
-class _Delete(_Parameters):
+class _Delete(_DraftParameters):
     path: str
     expected_version: str | None = None
 
@@ -1892,7 +1910,7 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
     )
     file_info = declaration(
         "file_info",
-        _Mkdir,
+        _FileInfo,
         "查看已保存文件的实际路径、大小和 SHA256 版本，不读取正文。",
         'await me.notebook.file_info(path="attachments/qq/report.pdf")',
         "返回 version 用于 move/delete 的 expected_version；普通笔记正文仍用 read。",
@@ -1969,8 +1987,11 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
         )
         await notebook.start()
 
-        async def outcome(operation: Awaitable[JsonObject]) -> CallOutcome:
+        async def outcome(
+            operation: Awaitable[JsonObject], *, draft_only: bool = False
+        ) -> CallOutcome:
             """只翻译明确文件业务拒绝；存储和程序错误仍交回真实执行边界。"""
+            token = _DRAFT_ONLY.set(draft_only)
             try:
                 return CallOutcome("confirmed", await operation)
             except NotebookRegistrationError as error:
@@ -1986,12 +2007,17 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
                 )
             except NotebookError as error:
                 return CallOutcome("failed", {"code": error.code}, type(error).__name__, str(error))
+            finally:
+                _DRAFT_ONLY.reset(token)
 
         async def run_append(parameters: _Append, context: CallContext) -> CallOutcome:
             """以插件持有的文件事务追加随笔并登记整理待办。"""
             del context
             return await outcome(
-                notebook.append(parameters.content, parameters.path, timestamp=parameters.timestamp)
+                notebook.append(
+                    parameters.content, parameters.path, timestamp=parameters.timestamp
+                ),
+                draft_only=parameters.draft_only,
             )
 
         async def run_search(parameters: _Search, context: CallContext) -> CallOutcome:
@@ -2011,7 +2037,7 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
             del context
             return await outcome(notebook.save_file(parameters.url, parameters.path))
 
-        async def run_file_info(parameters: _Mkdir, context: CallContext) -> CallOutcome:
+        async def run_file_info(parameters: _FileInfo, context: CallContext) -> CallOutcome:
             """取得可用于版本核验和 QQ 发送的文件元信息。"""
             del context
             return await outcome(notebook.file_info(parameters.path))
@@ -2036,13 +2062,14 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
                     parameters.path,
                     parameters.content,
                     expected_version=parameters.expected_version,
-                )
+                ),
+                draft_only=parameters.draft_only,
             )
 
         async def run_mkdir(parameters: _Mkdir, context: CallContext) -> CallOutcome:
             """在受限根目录内创建明确指定的笔记目录。"""
             del context
-            return await outcome(notebook.mkdir(parameters.path))
+            return await outcome(notebook.mkdir(parameters.path), draft_only=parameters.draft_only)
 
         async def run_edit(parameters: _Edit, context: CallContext) -> CallOutcome:
             """局部替换与完整写入共用同一所有者、版本核验及未知发布回执。"""
@@ -2054,7 +2081,8 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
                     parameters.new_text,
                     expected_version=parameters.expected_version,
                     replace_all=parameters.replace_all,
-                )
+                ),
+                draft_only=parameters.draft_only,
             )
 
         async def run_move(parameters: _Move, context: CallContext) -> CallOutcome:
@@ -2063,14 +2091,16 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
             return await outcome(
                 notebook.move(
                     parameters.src, parameters.dest, expected_version=parameters.expected_version
-                )
+                ),
+                draft_only=parameters.draft_only,
             )
 
         async def run_delete(parameters: _Delete, context: CallContext) -> CallOutcome:
             """核对版本后删除明确指定的笔记对象。"""
             del context
             return await outcome(
-                notebook.delete(parameters.path, expected_version=parameters.expected_version)
+                notebook.delete(parameters.path, expected_version=parameters.expected_version),
+                draft_only=parameters.draft_only,
             )
 
         return PluginRuntime(
