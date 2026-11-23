@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, cast
 
 from purrcept_engine.plugins.browser.driver import (
@@ -55,6 +55,7 @@ class _DocumentSession(Protocol):
 
 
 _LOG = logging.getLogger(__name__)
+_DOCUMENT_BACKLOG = 256
 _ROLES = (
     "button",
     "link",
@@ -68,6 +69,101 @@ _ROLES = (
     "slider",
     "switch",
 )
+
+
+class _DocumentGuard:
+    """在一个页面的 CDP 会话内校验文档，把判定结果按到达顺序交还浏览器。"""
+
+    def __init__(
+        self, session: _DocumentSession, policy: NavigationPolicy, timeout_seconds: float
+    ) -> None:
+        self.session = session
+        self.policy = policy
+        self.timeout_seconds = timeout_seconds
+        self.pending = asyncio.Queue[tuple[str, bool]](_DOCUMENT_BACKLOG)
+        self.error: BaseException | None = None
+        self.worker: asyncio.Task[None] | None = None
+        self.stopped = False
+        self.ready = False
+        self.sending = False
+
+    async def start(self) -> None:
+        self.session.on("Fetch.requestPaused", self._paused)
+        self.session.on("close", lambda _: self.fail(BrowserError("文档保护 CDP 会话已断开。")))
+        self.worker = asyncio.create_task(self._send_decisions(), name="browser-document-guard")
+        await self.session.send("Network.setBypassServiceWorker", {"bypass": True})
+        await self.session.send(
+            "Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]}
+        )
+        self.ready = self.error is None
+
+    def fail(self, error: BaseException) -> None:
+        if not self.stopped and self.error is None:
+            self.error = error
+            self.ready = False
+            _LOG.error(
+                "浏览器文档请求保护失败。", exc_info=(type(error), error, error.__traceback__)
+            )
+
+    def _paused(self, event: dict[str, object]) -> None:
+        if self.stopped or self.error is not None:
+            return
+        request_id, request = event.get("requestId"), event.get("request")
+        if not isinstance(request_id, str) or not isinstance(request, dict):
+            self.fail(BrowserError("CDP文档请求事件形状无效。"))
+            return
+        url = cast(dict[str, object], request).get("url")
+        if not isinstance(url, str):
+            self.fail(BrowserError("CDP文档请求缺少URL。"))
+            return
+        try:
+            self.policy(url)
+            allowed = True
+        except ValueError:
+            allowed = False
+        except Exception as error:
+            self.fail(error)
+            return
+        try:
+            self.pending.put_nowait((request_id, allowed))
+        except asyncio.QueueFull:
+            self.fail(BrowserError(f"待处理文档请求超过 {_DOCUMENT_BACKLOG} 项。"))
+
+    async def _send_decisions(self) -> None:
+        from patchright.async_api import Error
+
+        while self.error is None:
+            request_id, allowed = await self.pending.get()
+            try:
+                if self.error is not None:
+                    return
+                self.sending = True
+                async with asyncio.timeout(self.timeout_seconds):
+                    if allowed:
+                        await self.session.send("Fetch.continueRequest", {"requestId": request_id})
+                    else:
+                        await self.session.send(
+                            "Fetch.failRequest",
+                            {"requestId": request_id, "errorReason": "BlockedByClient"},
+                        )
+            except Error as error:
+                # 导航被取代或 iframe 已移除时，Chromium 可能已撤销这个暂停编号。
+                if str(error).rsplit(": ", 1)[-1].rstrip(".") == "Invalid InterceptionId":
+                    _LOG.debug("文档请求在保护应答前已撤销。", exc_info=True)
+                else:
+                    self.fail(error)
+            except Exception as error:
+                self.fail(error)
+            finally:
+                self.sending = False
+                self.pending.task_done()
+
+    async def stop(self) -> None:
+        self.stopped = True
+        self.ready = False
+        if self.worker is not None:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
 
 
 class PatchrightDriver:
@@ -84,12 +180,11 @@ class PatchrightDriver:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
-        self._cdp: _DocumentSession | None = None
+        self._guard: _DocumentGuard | None = None
         self._policy: NavigationPolicy | None = None
         self._handles: dict[str, Locator] = {}
-        self._navigation: set[asyncio.Task[None]] = set()
-        self._navigation_error: BaseException | None = None
         self._popup_blocked = False
+        self._error_page_pending = False
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -134,7 +229,6 @@ class PatchrightDriver:
             )
         pages = self._context.pages
         self._page = pages[0] if pages else await self._context.new_page()
-        self._page.on("framenavigated", self._invalidate_handles)
 
     def _invalidate_handles(self, _frame: object) -> None:
         """实际文档跳转也失效快照，不仅依赖模型调用open。"""
@@ -153,56 +247,51 @@ class PatchrightDriver:
             上下文路由拒绝衍生或归属未知的新页面。
         """
         context = self._context
-        if context is None:
+        if context is None or self._page is None:
             raise BrowserError("浏览器尚未取得上下文。")
         self._policy = policy
-        self._cdp = cast(_DocumentSession, await context.new_cdp_session(self._require_page()))
-        self._cdp.on("Fetch.requestPaused", self._schedule_navigation)
-        await self._cdp.send("Network.setBypassServiceWorker", {"bypass": True})
-        await self._cdp.send(
-            "Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": "Request"}]}
-        )
         await context.route("**/*", self._guard_other_pages)
+        await self._protect_page(context, self._page, policy)
 
-    def _schedule_navigation(self, event: dict[str, object]) -> None:
-        """SDK回调任务拥有收尾和失败状态；未知错误不能继续放行导航。"""
-        if self._close_task is not None:
-            return
-        # CDP已暂停这些文档。过载时保持拒绝资格，不能无限建任务或放行导航。
-        if len(self._navigation) >= 64:
-            self._navigation_error = BrowserError("并发文档请求保护超过64项，须关闭当前会话。")
-            return
-        task = asyncio.create_task(self._check_navigation(event), name="browser-document-guard")
-        self._navigation.add(task)
-        task.add_done_callback(self._navigation_done)
-
-    def _navigation_done(self, task: asyncio.Task[None]) -> None:
-        self._navigation.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            self._navigation_error = error
-            _LOG.error(
-                "浏览器文档请求保护失败。", exc_info=(type(error), error, error.__traceback__)
-            )
-
-    async def _check_navigation(self, event: dict[str, object]) -> None:
-        """真实SDK事件边界仅取需要的URL和requestId，不记录Cookie/授权头。"""
-        session, policy = self._cdp, self._policy
-        request_id, request = event.get("requestId"), event.get("request")
-        if session is None or policy is None:
-            raise BrowserError("文档保护尚未安装。")
-        if not isinstance(request_id, str) or not isinstance(request, dict):
-            raise BrowserError("CDP文档请求事件形状无效。")
-        url: object = cast(dict[str, object], request).get("url")
-        if not isinstance(url, str):
-            raise BrowserError("CDP文档请求缺少URL。")
+    async def _protect_page(
+        self, context: BrowserContext, page: Page, policy: NavigationPolicy
+    ) -> None:
+        guard = _DocumentGuard(
+            cast(_DocumentSession, await context.new_cdp_session(page)),
+            policy,
+            self.settings.navigation_timeout_seconds,
+        )
+        self._guard = guard
+        page.on("framenavigated", self._invalidate_handles)
+        page.on("crash", lambda _: guard.fail(BrowserError("浏览器页面已崩溃。")))
         try:
-            policy(url)
-        except ValueError:
-            await session.send(
-                "Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
-            )
+            await guard.start()
+        except BaseException as error:
+            guard.fail(error)
+            raise
+
+    async def _restore_page(self, *, replace: bool = False) -> None:
+        """在下一次导航或状态查询前替换故障页，保留原上下文和站点策略。"""
+        context, page, guard = self._context, self._page, self._guard
+        if context is None or page is None or self._policy is None or self._close_task is not None:
+            raise BrowserError("浏览器页面尚未就绪或已关闭。")
+        if guard is not None and guard.ready and not page.is_closed() and not replace:
             return
-        await session.send("Fetch.continueRequest", {"requestId": request_id})
+        # 先创建空页保留上下文。旧页关闭前保留其 Fetch 拦截，暂停的文档随旧页丢弃。
+        replacement = await context.new_page()
+        try:
+            if guard is not None:
+                await guard.stop()
+            if not page.is_closed():
+                await page.close()
+        except BaseException:
+            await replacement.close()
+            raise
+        self._page, self._guard = replacement, None
+        self._handles.clear()
+        self._popup_blocked = False
+        self._error_page_pending = False
+        await self._protect_page(context, replacement, self._policy)
 
     async def _guard_other_pages(self, route: Route) -> None:
         """SDK拥有的路由对象，popup不能绕过当前页的CDP保护。"""
@@ -218,7 +307,11 @@ class PatchrightDriver:
                 self._popup_blocked = True
                 await route.abort("blockedbyclient")
                 return
-            if page is not self._page:
+            if page is self._page:
+                if self._guard is None or not self._guard.ready:
+                    await route.abort("blockedbyclient")
+                    return
+            else:
                 opener = await page.opener()
                 while opener is not None:
                     if opener is self._page:
@@ -229,13 +322,20 @@ class PatchrightDriver:
         await route.continue_()
 
     def _require_page(self) -> Page:
-        if self._navigation_error is not None:
-            raise BrowserError("实际文档导航保护已失败。") from self._navigation_error
-        if self._page is None or self._close_task is not None:
+        if self._guard is not None and (error := self._guard.error) is not None:
+            reason = str(error) or type(error).__name__
+            raise BrowserError(f"实际文档导航保护已失败：{reason}") from error
+        if (
+            self._page is None
+            or self._guard is None
+            or not self._guard.ready
+            or self._close_task is not None
+        ):
             raise BrowserError("浏览器页面尚未就绪或已关闭。")
         return self._page
 
     def _handle(self, handle: str) -> Locator:
+        self._require_page()
         result = self._handles.get(handle)
         if result is None:
             raise BrowserInputError("snapshot句柄已失效，请重新取得snapshot。")
@@ -256,11 +356,19 @@ class PatchrightDriver:
         """
         from patchright.async_api import Error
 
+        await self._restore_page(replace=self._error_page_pending)
         self._handles.clear()
         self._popup_blocked = False
-        response = await self._require_page().goto(
-            url, wait_until="domcontentloaded", timeout=timeout_seconds * 1000
-        )
+        try:
+            response = await self._require_page().goto(
+                url, wait_until="domcontentloaded", timeout=timeout_seconds * 1000
+            )
+        except Error as error:
+            # 主文档被拦后 goto 先报错，Chromium 随后提交错误页，可能打断下一次 goto。
+            if error.message.partition(" at ")[0].endswith("net::ERR_BLOCKED_BY_CLIENT"):
+                self._error_page_pending = True
+            self._require_page()
+            raise
         try:
             return await self._view(None if response is None else response.status)
         except Error as error:
@@ -280,6 +388,7 @@ class PatchrightDriver:
         Returns:
             此次操作实际取得的页面 URL、标题与可用的状态信息。
         """
+        await self._restore_page()
         return await self._view()
 
     async def html(self) -> str:
@@ -501,24 +610,25 @@ class PatchrightDriver:
     async def _close(self) -> None:
         """失败保留对应引用，仍继续后续清理，避免半关闭被当作可重建资源。"""
         failures: list[BaseException] = []
-        callbacks: list[tuple[Callable[[], Awaitable[None]], Callable[[], None]]] = []
-        context, session = self._context, self._cdp
-        if context is not None and session is not None:
-            callbacks.append(
-                (lambda: context.unroute("**/*", self._guard_other_pages), lambda: None)
-            )
-        if session is not None:
-            callbacks.append((session.detach, lambda: setattr(self, "_cdp", None)))
-        for operation, confirmed in callbacks:
+        context, guard, page = self._context, self._guard, self._page
+        if guard is not None:
+            # 尚有暂停请求时，先关闭目标页；直接 detach 会解除 Chromium 的暂停。
+            discard_page = not guard.ready or guard.sending or not guard.pending.empty()
+            await guard.stop()
             try:
-                await operation()
-                confirmed()
+                if page is not None and not page.is_closed():
+                    if discard_page:
+                        await page.close()
+                    else:
+                        await guard.session.detach()
+                self._guard = None
             except BaseException as error:
                 failures.append(error)
-        tasks = tuple(self._navigation)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if context is not None and self._policy is not None:
+            try:
+                await context.unroute("**/*", self._guard_other_pages)
+            except BaseException as error:
+                failures.append(error)
         if self._browser is not None:
             try:
                 await self._browser.close()

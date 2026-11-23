@@ -15,12 +15,15 @@ import pytest
 from patchright import async_api
 from patchright.async_api import Error, Route
 
+from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserError,
     BrowserInputError,
 )
 from purrcept_engine.plugins.browser.patchright import PatchrightDriver
+from purrcept_engine.plugins.browser.session import BrowserSession
 from purrcept_engine.plugins.browser.settings import BrowserSettings
 from purrcept_engine.values import JsonObject
 
@@ -30,25 +33,37 @@ class DocumentSession:
 
     def __init__(self) -> None:
         self.callback: Callable[[dict[str, object]], None] | None = None
+        self.on_close: Callable[[dict[str, object]], None] | None = None
         self.sent: list[tuple[str, JsonObject | None]] = []
         self.changed = asyncio.Event()
+        self.sending = asyncio.Event()
         self.release = asyncio.Event()
         self.block = False
         self.detached = False
+        self.send_error: Error | None = None
 
     def on(self, event: str, callback: Callable[[dict[str, object]], None]) -> None:
-        assert event == "Fetch.requestPaused"
-        self.callback = callback
+        if event == "close":
+            self.on_close = callback
+        else:
+            assert event == "Fetch.requestPaused"
+            self.callback = callback
 
     async def send(self, method: str, params: JsonObject | None = None) -> object:
         if self.block:
+            self.sending.set()
             await self.release.wait()
         self.sent.append((method, params))
         self.changed.set()
+        if self.send_error is not None:
+            error, self.send_error = self.send_error, None
+            raise error
         return {}
 
     async def detach(self) -> None:
         self.detached = True
+        if self.on_close is not None:
+            self.on_close({})
 
     async def event(self, request_id: str, url: str) -> None:
         assert self.callback is not None
@@ -112,11 +127,27 @@ class Page:
         self.parent = opener
         self.title_error = False
         self.closed = False
+        self.session = DocumentSession()
+        self.on_goto: Callable[[], None] | None = None
+        self.visits: list[str] = []
         self.navigated: Callable[[object], None] | None = None
 
     def on(self, event: str, callback: Callable[[object], None]) -> None:
+        if event == "crash":
+            return
         assert event == "framenavigated"
         self.navigated = callback
+
+    async def goto(self, url: str, **options: object) -> None:
+        assert options["wait_until"] == "domcontentloaded"
+        self.visits.append(url)
+        if self.on_goto is not None:
+            self.on_goto()
+        self.url = url
+
+    async def close(self) -> None:
+        self.closed = True
+        await self.session.detach()
 
     def is_closed(self) -> bool:
         return self.closed
@@ -173,17 +204,26 @@ class Context:
 
     def __init__(self) -> None:
         self.pages = [Page()]
-        self.session = DocumentSession()
         self.guard: Callable[[Route], Awaitable[None]] | None = None
         self.unrouted = False
         self.closed = False
 
+    @property
+    def session(self) -> DocumentSession:
+        return self.pages[-1].session
+
+    async def new_page(self) -> Page:
+        page = Page()
+        page.url = "about:blank"
+        self.pages.append(page)
+        return page
+
     async def new_cdp_session(self, page: Page) -> DocumentSession:
-        assert page is self.pages[0]
-        return self.session
+        assert page in self.pages
+        return page.session
 
     async def route(self, pattern: str, callback: Callable[[Route], Awaitable[None]]) -> None:
-        assert pattern == "**/*"
+        assert pattern == "**/*" and self.guard is None
         self.guard = callback
 
     async def unroute(self, pattern: str, callback: Callable[[Route], Awaitable[None]]) -> None:
@@ -385,7 +425,7 @@ async def test_enter_failure_preserves_confirmed_text_and_unknown_submission(
 
 
 @pytest.mark.asyncio
-async def test_bounded_document_guard_overload_fails_closed_and_releases_tasks(
+async def test_document_burst_checks_every_request_without_poisoning_page(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -393,13 +433,212 @@ async def test_bounded_document_guard_overload_fails_closed_and_releases_tasks(
     await driver.start()
     try:
         await driver.set_navigation_policy(policy)
-        context.session.block = True
         callback = context.session.callback
         assert callback is not None
-        for offset in range(65):
-            callback({"requestId": str(offset), "request": {"url": "https://allowed.example/doc"}})
-        with pytest.raises(BrowserError, match="保护已失败"):
-            await driver.view()
+        context.session.block = True
+        for offset in range(80):
+            host = "blocked" if offset % 2 else "allowed"
+            callback({"requestId": str(offset), "request": {"url": f"https://{host}.example/doc"}})
+        context.session.release.set()
+        await context.session.event("last", "https://allowed.example/doc")
+        for offset, (method, params) in enumerate(context.session.sent[2:-1]):
+            assert method == ("Fetch.failRequest" if offset % 2 else "Fetch.continueRequest")
+            assert params is not None and params["requestId"] == str(offset)
+        assert len(context.session.sent) == 83
+        assert (await driver.view()).url == context.pages[0].url
+        assert len(context.pages) == 1
     finally:
         await driver.close()
     assert context.session.detached and context.closed
+
+
+@pytest.mark.parametrize("host", ["allowed", "blocked"])
+async def test_withdrawn_request_does_not_invalidate_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, host: str
+) -> None:
+    driver, context, _ = setup(monkeypatch, tmp_path)
+    await driver.start()
+    try:
+        await driver.set_navigation_policy(policy)
+        session = context.session
+        session.send_error = Error("Protocol error: Invalid InterceptionId.")
+        await session.event("gone", f"https://{host}.example/frame")
+        await session.event("next", "https://blocked.example/frame")
+        assert session.sent[-1] == (
+            "Fetch.failRequest",
+            {"requestId": "next", "errorReason": "BlockedByClient"},
+        )
+        assert (await driver.view()).url == context.pages[0].url
+        assert len(context.pages) == 1
+    finally:
+        await driver.close()
+
+
+async def test_navigation_timeout_keeps_current_guard_and_does_not_replay(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    driver, context, _ = setup(monkeypatch, tmp_path)
+    await driver.start()
+    try:
+        await driver.set_navigation_policy(policy)
+        page = context.pages[0]
+
+        def timed_out() -> None:
+            raise async_api.TimeoutError("navigation timed out")
+
+        page.on_goto = timed_out
+        with pytest.raises(async_api.TimeoutError, match="navigation timed out"):
+            await driver.open("https://allowed.example/slow", timeout_seconds=1)
+        assert (await driver.view()).url == "https://allowed.example/start"
+        page.on_goto = None
+        url = "https://allowed.example/next"
+        assert (await driver.open(url, timeout_seconds=1)).url == url
+        assert page.visits == ["https://allowed.example/slow", url]
+        assert len(context.pages) == 1
+    finally:
+        await driver.close()
+
+
+async def test_rejected_main_document_cannot_interrupt_next_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    driver, context, _ = setup(monkeypatch, tmp_path)
+    await driver.start()
+    try:
+        await driver.set_navigation_policy(policy)
+        old = context.pages[0]
+        url = "https://allowed.example/redirect"
+
+        def blocked() -> None:
+            raise Error(f"Page.goto: net::ERR_BLOCKED_BY_CLIENT at {url}")
+
+        old.on_goto = blocked
+        with pytest.raises(Error, match="ERR_BLOCKED_BY_CLIENT"):
+            await driver.open(url, timeout_seconds=1)
+        assert (await driver.view()).url == old.url
+        next_url = "https://allowed.example/after"
+        assert (await driver.open(next_url, timeout_seconds=1)).url == next_url
+        assert old.visits == [url] and old.closed
+        assert context.pages[-1].visits == [next_url]
+    finally:
+        await driver.close()
+
+
+async def test_shutdown_closes_page_with_unconfirmed_document_denial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    driver, context, _ = setup(monkeypatch, tmp_path)
+    await driver.start()
+    session = context.session
+    try:
+        await driver.set_navigation_policy(policy)
+        detach = session.detach
+
+        async def detach_after_page_close() -> None:
+            assert context.pages[0].closed
+            await detach()
+
+        monkeypatch.setattr(session, "detach", detach_after_page_close)
+        session.block = True
+        assert session.callback is not None
+        session.callback({"requestId": "blocked", "request": {"url": "https://blocked.example/"}})
+        await asyncio.wait_for(session.sending.wait(), 1)
+    finally:
+        await driver.close()
+    assert session.detached and not session.release.is_set()
+    assert len(session.sent) == 2
+
+
+@pytest.mark.parametrize("first_call", ["open", "status", "search"])
+async def test_guard_failure_recovers_in_same_browser_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first_call: str
+) -> None:
+    driver, context, sdk = setup(monkeypatch, tmp_path)
+    settings = driver.settings.model_copy(update={"blocked_hosts": ("blocked.example",)})
+    store = await Store.open(tmp_path / "evidence.sqlite3")
+    browser = BrowserSession("browser", driver, settings, EvidenceAccess(store.evidence, 8000))
+    try:
+        await browser.start()
+        old = context.pages[0]
+        callback = old.session.callback
+        assert callback is not None
+
+        def overflow() -> None:
+            for offset in range(1024):
+                callback({"requestId": str(offset), "request": {"url": "https://blocked.example/"}})
+
+        old.on_goto = overflow
+        with pytest.raises(BrowserError, match="待处理文档请求超过"):
+            await browser.open("https://allowed.example/burst")
+        assert old.visits == ["https://allowed.example/burst"]
+        assert len(old.session.sent) == 2
+        if first_call == "status":
+            assert (await browser.status())["url"] == "about:blank"
+        elif first_call == "search":
+            assert (await browser.search("next"))["query"] == "next"
+        else:
+            url = "https://allowed.example/new"
+            assert (await browser.open(url))["url"] == url
+        assert old.closed and old.session.detached and len(context.pages) == 2
+        callback({})  # 已释放页面的迟到事件不能写入新页面。
+        await context.session.event("redirect", "https://blocked.example/path")
+        assert context.session.sent[-1] == (
+            "Fetch.failRequest",
+            {"requestId": "redirect", "errorReason": "BlockedByClient"},
+        )
+        url = "https://allowed.example/after"
+        assert (await browser.open(url))["url"] == url
+        assert (await browser.status())["url"] == url
+        assert sdk.chromium.calls == [driver.settings.cdp_url]
+    finally:
+        await browser.close()
+        await store.close()
+
+
+@pytest.mark.parametrize("failure", ["cdp_closed", "page_closed", "invalid_event", "ack_failed"])
+async def test_broken_guard_requires_successful_reinstall_before_navigation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str
+) -> None:
+    driver, context, _ = setup(monkeypatch, tmp_path)
+    await driver.start()
+    try:
+        await driver.set_navigation_policy(policy)
+        old = context.pages[0]
+        ref = (await driver.snapshot(interactive=True)).refs["e1"]
+        if failure == "cdp_closed":
+            await old.session.detach()
+        elif failure == "page_closed":
+            await old.close()
+        elif failure == "invalid_event":
+            assert old.session.callback is not None
+            old.session.callback({"requestId": "missing-url", "request": {}})
+        else:
+            old.session.send_error = Error("Protocol error: Internal error")
+            await old.session.event("blocked", "https://blocked.example/")
+
+        assert context.guard is not None
+        route = RouteSpy(old)
+        await context.guard(cast(Route, route))
+        assert route.calls == ["abort:blockedbyclient"]
+        new_page = context.new_page
+
+        async def unprotected_page() -> Page:
+            page = await new_page()
+            page.session.send_error = Error("offline guard installation failure")
+            return page
+
+        url = "https://allowed.example/next"
+        with monkeypatch.context() as patch:
+            patch.setattr(context, "new_page", unprotected_page)
+            with pytest.raises(Error, match="guard installation failure"):
+                await driver.open(url, timeout_seconds=1)
+            assert not context.pages[-1].visits
+
+        assert (await driver.open(url, timeout_seconds=1)).url == url
+        assert old.closed and context.pages[1].closed
+        assert context.pages[-1].visits == [url]
+        with pytest.raises(BrowserInputError, match="句柄已失效"):
+            await driver.click(ref)
+        assert context.session.sent[:2] == old.session.sent[:2]
+    finally:
+        await driver.close()
