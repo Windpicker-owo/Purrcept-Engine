@@ -300,6 +300,7 @@ class GenerationModelSettings(_ModelSettings):
     context_window: PositiveInt = 64000
     max_output_tokens: PositiveInt = 4096
     input_limit: PositiveInt | None = None
+    reasoning_effort: NonEmptyString | None = None
 
     @model_validator(mode="after")
     def _output_fits_window(self) -> Self:

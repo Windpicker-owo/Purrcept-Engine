@@ -593,7 +593,7 @@ def _apply_visual_update(
             entry["context_window"] = m.context_window
             entry["max_output_tokens"] = m.max_output_tokens
         else:
-            for extra_key in ("context_window", "max_output_tokens"):
+            for extra_key in ("context_window", "max_output_tokens", "reasoning_effort"):
                 if extra_key in entry:
                     del entry[extra_key]
             entry["input_limit"] = m.input_limit

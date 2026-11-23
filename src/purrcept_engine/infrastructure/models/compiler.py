@@ -1,9 +1,10 @@
-"""借用冻结 SDK 的纯编译接缝；不拥有请求预算、重试或客户端。"""
+"""共用生成参数并借用冻结 SDK 编译请求材料，不拥有请求预算、重试或客户端。"""
 
 from __future__ import annotations
 
 from purrcept_core.models import (
     DecisionRequest,
+    JsonValue,
     ModelRequest,
     ModelRequestError,
 )
@@ -39,12 +40,23 @@ _TRANSPORT_FIELDS = frozenset(
 )
 
 
-def compile_materials(request: ModelRequest | DecisionRequest, *, model: str) -> tuple[str, str]:
+def generation_default_options(reasoning_effort: str | None) -> dict[str, JsonValue]:
+    """让真实派发和纯编译使用相同的模型默认参数，缺省时交由服务商选择强度。"""
+    options: dict[str, JsonValue] = {"num_retries": 0, "max_retries": 0, "drop_params": False}
+    if reasoning_effort is not None:
+        options["reasoning_effort"] = reasoning_effort
+    return options
+
+
+def compile_materials(
+    request: ModelRequest | DecisionRequest, *, model: str, reasoning_effort: str | None = None
+) -> tuple[str, str]:
     """借用冻结 SDK 的纯编译器，记录真实顺序且不给编译器凭据。
 
     Args:
         request: 已按 Core 协议组装的完整生成或判断请求。
         model: 本次调用使用的显式模型名，不在领域层推断替代模型。
+        reasoning_effort: 生成模型的默认思考强度，单次请求的显式选项仍由 SDK 优先处理。
 
     Returns:
         公开请求材料的完整 JSON 与实际 SDK 编译器源码身份；传输秘密只保留排除字段名。
@@ -59,9 +71,7 @@ def compile_materials(request: ModelRequest | DecisionRequest, *, model: str) ->
         明确传输字段仅记录排除名称，不能将秘密写入原始请求证据。
     """
     if isinstance(request, ModelRequest):
-        config = LiteLLMConfig(
-            default_options={"num_retries": 0, "max_retries": 0, "drop_params": False}
-        )
+        config = LiteLLMConfig(default_options=generation_default_options(reasoning_effort))
         payload = compile_request(request, model=model, config=config)
     else:
         config = LiteLLMDecisionConfig(default_options={"num_retries": 0, "max_retries": 0})

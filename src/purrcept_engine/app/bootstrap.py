@@ -115,7 +115,9 @@ class EngineAssembly:
             if isinstance(settings, GenerationModelSettings):
                 backend = self.state.generation_backends.get(name)
                 if backend is None:
-                    resource = GenerationResource.create(settings)
+                    resource = GenerationResource.create(
+                        settings, reasoning_effort=settings.reasoning_effort
+                    )
                     self.state.models[name] = resource
                     backend = resource.backend
                 generation[name] = backend

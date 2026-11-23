@@ -91,6 +91,7 @@ def test_minimal_single_model_config_infers_defaults_and_local_no_auth(tmp_path:
     assert isinstance(main_model, GenerationModelSettings)
     assert main_model.context_window == 64000
     assert main_model.max_output_tokens == 4096
+    assert main_model.reasoning_effort is None
     assert main_model.api_key.get_secret_value() == "local-no-auth"
     assert config.subject.reflection == "main"
 
@@ -136,6 +137,7 @@ level = "${LOG_LEVEL:-debug}"
 model = "openai/deepseek-chat"
 api_base = "${CUSTOM_BASE:-https://api.deepseek.com/v1}"
 api_key = "${DEEPSEEK_API_KEY}"
+reasoning_effort = "${EFFORT:-high}"
 
 [subject]
 foreground = "main"
@@ -150,8 +152,11 @@ notes = "价格符号转义 $$100"
 
     loaded = load_config(toml_file, environ={"DEEPSEEK_API_KEY": "sk-live-test-key"})
     assert loaded.logging.level == "DEBUG"
-    assert loaded.models["main"].api_base == "https://api.deepseek.com/v1"
-    assert loaded.models["main"].api_key.get_secret_value() == "sk-live-test-key"
+    model = loaded.models["main"]
+    assert isinstance(model, GenerationModelSettings)
+    assert model.api_base == "https://api.deepseek.com/v1"
+    assert model.api_key.get_secret_value() == "sk-live-test-key"
+    assert model.reasoning_effort == "high"
     assert loaded.subject.character.notes == "价格符号转义 $100"
 
 
@@ -258,6 +263,8 @@ def test_frame_must_leave_room_for_protocol_envelope() -> None:
         {"capacity_rule": "removed-rule"},
         {"media_rule": "removed-rule"},
         {"temperature": 0.7},
+        {"reasoning_effort": " "},
+        {"reasoning_effort": 1},
     ],
 )
 def test_model_boundaries_reject_remote_empty_key_and_bad_urls(
@@ -276,8 +283,11 @@ def test_model_boundaries_reject_remote_empty_key_and_bad_urls(
         GenerationModelSettings.model_validate(values)
 
 
-def test_decision_configuration_rejects_generation_budget() -> None:
-    with pytest.raises(ValidationError, match="max_output_tokens"):
+@pytest.mark.parametrize(
+    "field, value", [("max_output_tokens", 4096), ("reasoning_effort", "high")]
+)
+def test_decision_configuration_rejects_generation_fields(field: str, value: object) -> None:
+    with pytest.raises(ValidationError, match=field):
         DecisionModelSettings.model_validate(
             {
                 "kind": "decision",
@@ -285,7 +295,7 @@ def test_decision_configuration_rejects_generation_budget() -> None:
                 "api_base": "http://127.0.0.1:4001/v1",
                 "api_key": "fixture-secret",
                 "input_limit": 8192,
-                "max_output_tokens": 4096,
+                field: value,
             }
         )
 

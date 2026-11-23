@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from functools import partial
 
 from purrcept_core.models import (
     Message,
@@ -76,6 +77,7 @@ class PluginModel:
     ) -> ModelResponse:
         """检查完整请求后记录全部尝试；关闭包装等待其权威提交实际归还。"""
         budget.check()
+        compiler = partial(compile_materials, reasoning_effort=self.settings.reasoning_effort)
         request = ModelRequest(
             messages,
             instructions=instructions,
@@ -84,7 +86,7 @@ class PluginModel:
         )
 
         def assess() -> None:
-            materials, _ = compile_materials(request, model=self.settings.model)
+            materials, _ = compiler(request, model=self.settings.model)
             payload = decode_object(materials.encode())["payload"]
             if not isinstance(payload, dict):
                 raise TypeError("模型编译缺少完整 payload。")
@@ -104,7 +106,7 @@ class PluginModel:
         wrapper = ModelGenerationBackend(
             self.backend,
             self.store,
-            compiler=compile_materials,
+            compiler=compiler,
             scope=RequestScope(self.owner, batch_id, material_refs=sources),
             budget=budget,
             policy=self.retry,

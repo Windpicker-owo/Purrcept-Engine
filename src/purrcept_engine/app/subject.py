@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 
 from purrcept_core.models import (
     ContentBlock,
@@ -131,6 +132,14 @@ async def build_subject(
     ):
         raise TypeError("已校验主体用途没有生成模型声明。")
 
+    # 预检和请求证据按配置名绑定参数。同一服务端模型 ID 可以对应不同强度。
+    foreground_compiler = partial(
+        compile_materials, reasoning_effort=foreground_settings.reasoning_effort
+    )
+    reflection_compiler = partial(
+        compile_materials, reasoning_effort=reflection_settings.reasoning_effort
+    )
+
     async def usage_for(name: str, owner: str) -> UsageMeter:
         """用明确用途、配置名、端点及模型隔离实际用量，不把凭据写入绑定。"""
         settings = config.models[name]
@@ -183,19 +192,19 @@ async def build_subject(
 
         return measure
 
-    capacity_key = hashlib.sha256(
-        encode(
-            {
-                "compiler": compiler_identity("generation"),
-                "model": reflection_settings.model,
-                "window": reflection_settings.context_window,
-                "output": reflection_settings.max_output_tokens,
-                "input_limit": reflection_settings.input_limit,
-                "contents": reflection_settings.supports_contents,
-                "context": config.context.model_dump(mode="json"),
-            }
-        ).encode()
-    ).hexdigest()
+    capacity_policy = {
+        "compiler": compiler_identity("generation"),
+        "model": reflection_settings.model,
+        "window": reflection_settings.context_window,
+        "output": reflection_settings.max_output_tokens,
+        "input_limit": reflection_settings.input_limit,
+        "contents": reflection_settings.supports_contents,
+        "context": config.context.model_dump(mode="json"),
+    }
+    # 字段进入请求容量估算。保留省略时的原策略身份，避免升级误解锁积压评审。
+    if reflection_settings.reasoning_effort is not None:
+        capacity_policy["reasoning_effort"] = reflection_settings.reasoning_effort
+    capacity_key = hashlib.sha256(encode(capacity_policy).encode()).hexdigest()
     await store.feedback.configure_capacity(capacity_key)
 
     ledger = store.evidence
@@ -206,6 +215,7 @@ async def build_subject(
     ) -> HistoryPreparation:
         """各维护用途独占在途状态，底层直接复用目标会话自身的模型配置与权威 CAS。"""
         summary_usage = await usage_for(name, "summary:" + owner)
+        compiler = partial(compile_materials, reasoning_effort=settings.reasoning_effort)
         return HistoryPreparation(
             store,
             HistoryMaintenance(
@@ -220,14 +230,14 @@ async def build_subject(
                 media_cleanup_threshold_bytes=config.context.media_cleanup_threshold_bytes,
                 diagnostic_bytes=diagnostic_bytes,
                 can_start=can_start,
-                compiler=compile_materials,
+                compiler=compiler,
             ),
             backend=generation[name],
             model=settings.model,
             assess=capacity_for(settings, enforce=False, usage=usage),
             context=config.context,
             usage=usage,
-            compiler=compile_materials,
+            compiler=compiler,
         )
 
     history = await history_for(
@@ -317,7 +327,7 @@ async def build_subject(
             wakeup_committed,
             "",
             lambda: False,
-            ToolDeliveryGate(compiler=compile_materials),
+            ToolDeliveryGate(compiler=foreground_compiler),
         ),
         check=can_start,
     ).tools
@@ -386,7 +396,7 @@ async def build_subject(
                 kind="generation",
                 expression=expression_sink is not None,
                 output_tokens=settings.max_output_tokens,
-                compiler=compile_materials,
+                compiler=partial(compile_materials, reasoning_effort=settings.reasoning_effort),
                 profile=attention_profile,
                 observe_usage=attention_usage.observe,
                 supports_contents=settings.supports_contents,
@@ -402,7 +412,7 @@ async def build_subject(
             foreground_settings.max_output_tokens,
             capacity_for(foreground_settings, enforce=True, usage=foreground_usage),
             config.subject.foreground_retry,
-            compiler=compile_materials,
+            compiler=foreground_compiler,
             supports_contents=foreground_settings.supports_contents,
             observe_usage=foreground_usage.observe,
         ),
@@ -439,7 +449,7 @@ async def build_subject(
             reflection_settings.max_output_tokens,
             capacity_for(reflection_settings, enforce=True, usage=behavior_usage),
             config.subject.reflection_retry,
-            compiler=compile_materials,
+            compiler=reflection_compiler,
             supports_contents=reflection_settings.supports_contents,
             observe_usage=behavior_usage.observe,
         ),

@@ -47,6 +47,9 @@ api_key = ""
 context_window = 64000
 max_output_tokens = 4096
 
+# 可选思考强度，取值由所用模型支持的档位决定。省略时使用服务商默认值。
+# reasoning_effort = "high"
+
 # 模型原生支持的多模态输入类型：默认 ["text"]，按服务端能力可加 "image"、"audio"
 supports_contents = ["text"]
 

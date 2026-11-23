@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import signal
 import time
 import tomllib
@@ -19,7 +20,7 @@ from purrcept_engine.app.admin_config import (
     save_config_file,
 )
 from purrcept_engine.app.admin_notebooks import list_notebooks_sync
-from purrcept_engine.app.config import load_config
+from purrcept_engine.app.config import DecisionModelSettings, GenerationModelSettings, load_config
 from purrcept_engine.app.panel import ControlRequest
 from purrcept_engine.app.web import WebServer, create_app
 from purrcept_engine.domain.controls.models import ControlRecord
@@ -289,8 +290,6 @@ def test_switch_model_provider_uses_new_credential_and_preserves_custom_gateway(
     tmp_path: Path, endpoint: str
 ) -> None:
     """已保存的旧表单也能从 OpenAI 切到 Gemini；自建网关仍按显式配置使用。"""
-    import hashlib
-
     config = tmp_path / "purrcept.toml"
     config.write_text(
         f'[models.main]\nmodel="openai/model"\napi_base="{endpoint}"\napi_key="old"\n'
@@ -312,6 +311,43 @@ def test_switch_model_provider_uses_new_credential_and_preserves_custom_gateway(
     model = load_config(config).models["main"]
     assert model.api_base == (None if "api.openai.com" in endpoint else endpoint)
     assert model.api_key.get_secret_value() == "new"
+
+
+@pytest.mark.parametrize("kind", ["generation", "decision"])
+def test_visual_save_preserves_reasoning_effort_for_generation(tmp_path: Path, kind: str) -> None:
+    """普通表单保存保留 TOML 中的强度，转换为专用判断时清理生成参数。"""
+    config = tmp_path / "purrcept.toml"
+    config.write_text(
+        '[models.main]\nmodel="openai/main"\napi_key="synthetic"\n'
+        '[models.gate]\nmodel="openai/gate"\napi_key="synthetic"\nreasoning_effort="high"\n'
+        '[subject]\nforeground="main"\nattention="gate"\n',
+        encoding="utf-8",
+    )
+    payload = VisualSave.model_validate(
+        {
+            "mode": "visual",
+            "revision": hashlib.sha256(config.read_bytes()).hexdigest(),
+            "general": {"data_dir": "data", "web_port": 8765},
+            "subject": {"foreground": "main", "attention": "gate"},
+            "models": [
+                {"name": "main", "model": "openai/main"},
+                {
+                    "name": "gate",
+                    "kind": kind,
+                    "model": "openai/gate" if kind == "generation" else "typesafe/gate",
+                    "api_key": "synthetic",
+                },
+            ],
+        }
+    )
+    save_config_file(config, payload, owner_data_dir=None)
+    gate = load_config(config).models["gate"]
+    if kind == "generation":
+        assert isinstance(gate, GenerationModelSettings)
+        assert gate.reasoning_effort == "high"
+    else:
+        assert isinstance(gate, DecisionModelSettings)
+        assert "reasoning_effort" not in config.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

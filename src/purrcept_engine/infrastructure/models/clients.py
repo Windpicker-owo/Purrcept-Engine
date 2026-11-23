@@ -90,11 +90,12 @@ class GenerationResource:
     关闭等待加入同一清理任务，不关闭 LiteLLM 全局缓存或其他宿主客户端。
     """
 
-    def __init__(self, settings: ModelConnection) -> None:
+    def __init__(self, settings: ModelConnection, *, reasoning_effort: str | None = None) -> None:
         """固定凭据、端点与客户端所有权。
 
         Args:
             settings: 当前组件已校验的配置或纯声明。
+            reasoning_effort: 此生成资源的默认思考强度，None 交由服务商选择。
 
         Note:
             不建立真实连接。
@@ -103,20 +104,24 @@ class GenerationResource:
         self._client: AsyncOpenAI | None = None
         self._native_handler: object | None = None
         self._settings = settings
+        self._reasoning_effort = reasoning_effort
         self._backend: LiteLLMBackend | None = None
         self._close_task: asyncio.Task[None] | None = None
 
     @classmethod
-    def create(cls, settings: ModelConnection) -> GenerationResource:
+    def create(
+        cls, settings: ModelConnection, *, reasoning_effort: str | None = None
+    ) -> GenerationResource:
         """从已校验配置建立一个独立所有者，不读取环境凭据或探测服务。
 
         Args:
             settings: 当前组件已校验的配置或纯声明。
+            reasoning_effort: 为此资源绑定的默认思考强度。
 
         Returns:
             宿主新取得的生成资源；注入的外部资源不由此重复取得。
         """
-        return cls(settings)
+        return cls(settings, reasoning_effort=reasoning_effort)
 
     @property
     def backend(self) -> GenerationResource:
@@ -146,10 +151,12 @@ class GenerationResource:
             # 使配置、资源装配和未使用资源的关闭不触发此第三方外部副作用。
             from purrcept_litellm import LiteLLMBackend
 
+            from purrcept_engine.infrastructure.models.compiler import generation_default_options
+
             self._backend = LiteLLMBackend(
                 api_key=self._settings.api_key.get_secret_value(),
                 api_base=self._settings.api_base,
-                default_options={"num_retries": 0, "max_retries": 0, "drop_params": False},
+                default_options=generation_default_options(self._reasoning_effort),
                 completion=self._complete,
             )
         return await self._backend.generate(request, model=model, emit=emit)

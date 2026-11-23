@@ -13,8 +13,9 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal, cast
 
@@ -515,8 +516,15 @@ async def test_sqlite_roundtrip_and_interruption_preserve_attempt_facts(tmp_path
     await wrapper.close()
 
 
+@pytest.mark.parametrize(
+    ("configured_effort", "request_effort", "expected_effort"),
+    [(None, None, None), ("high", None, "high"), ("high", "low", "low")],
+)
 async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
     monkeypatch: pytest.MonkeyPatch,
+    configured_effort: str | None,
+    request_effort: str | None,
+    expected_effort: str | None,
 ) -> None:
     """记录与真实 SDK 最终 HTTP 消息/schema 对比，不凭高层传参数断言等价。"""
     requests: list[httpx.Request] = []
@@ -560,9 +568,10 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
             "api_base": "https://generation.invalid/v1",
             "context_window": 10000,
             "max_output_tokens": 1000,
+            "reasoning_effort": configured_effort,
         }
     )
-    resource = GenerationResource.create(settings)
+    resource = GenerationResource.create(settings, reasoning_effort=settings.reasoning_effort)
     sink = _Sink()
     wrapper = ModelGenerationBackend(
         resource,
@@ -571,16 +580,25 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
         budget=_budget(),
         policy=RetrySettings(),
         diagnostic_bytes=4096,
-        compiler=compile_materials,
+        compiler=partial(compile_materials, reasoning_effort=settings.reasoning_effort),
     )
+    request = _request()
+    if request_effort is not None:
+        request = replace(
+            request, provider_options={"purrcept_litellm": {"reasoning_effort": request_effort}}
+        )
     try:
-        response = await wrapper.generate(_request(), model=settings.model)
+        response = await wrapper.generate(request, model=settings.model)
         assert response.text == "ok" and len(requests) == 1
         actual = cast(dict[str, object], json.loads(requests[0].content))
         assert sink.requests[0].materials_json is not None
         expected = cast(dict[str, object], json.loads(sink.requests[0].materials_json)["payload"])
         assert actual["messages"] == expected["messages"]
         assert actual["tools"] == expected["tools"]
+        if expected_effort is None:
+            assert "reasoning_effort" not in actual and "reasoning_effort" not in expected
+        else:
+            assert actual["reasoning_effort"] == expected["reasoning_effort"] == expected_effort
         assert "synthetic-secret-never-recorded" not in serialization.encode(sink.requests)
         assert sink.requests[0].compiler.startswith("purrcept_litellm/0.2.")
     finally:
