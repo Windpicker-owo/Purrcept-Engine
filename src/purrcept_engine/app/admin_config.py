@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -17,7 +18,8 @@ from typing import Literal, TypeGuard, cast
 
 import tomlkit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from tomlkit.items import AoT, Table
+from tomlkit.container import OutOfOrderTableProxy
+from tomlkit.items import AoT, Array, Comment, InlineTable, Item, Table, Trivia, Whitespace
 
 from purrcept_engine.app.config import EngineConfig
 from purrcept_engine.app.onboarding import PLUGIN_GUIDES
@@ -350,16 +352,182 @@ def read_config_view(config_path: Path | None) -> JsonObject:
     }
 
 
-def _populate_toml_dict(target: Table, source: JsonObject) -> None:
-    for key, val in source.items():
-        if val is None:
+def _take_plugin_tail(table: Table) -> list[Comment | Whitespace]:
+    """取出插件末尾的注释和空行，注释可能挂在最后一个配置子表中。"""
+    body = table.value.body
+    end = len(body)
+    while end and body[end - 1][0] is None:
+        end -= 1
+    tail = [item for _, item in body[end:] if isinstance(item, (Comment, Whitespace))]
+    del body[end:]
+    if end:
+        last = body[end - 1][1]
+        if isinstance(last, Table):
+            tail = _take_plugin_tail(last) + tail
+        elif isinstance(last, AoT) and last:
+            tail = _take_plugin_tail(last[-1]) + tail
+    return tail
+
+
+def _plugin_comments(item: Item, *, include_inline: bool = True) -> Iterator[Comment | Whitespace]:
+    """把即将移除的插件表或配置项中的注释保留为独立注释行。"""
+    if isinstance(item, Comment):
+        yield item
+    elif isinstance(item, Whitespace):
+        if "\n" in item.s:
+            yield item
+    else:
+        if include_inline and item.trivia.comment:
+            yield Comment(Trivia(indent=item.trivia.indent, comment=item.trivia.comment))
+        if isinstance(item, (Table, InlineTable)):
+            for _, child in item.value.body:
+                yield from _plugin_comments(child)
+        elif isinstance(item, AoT):
+            for child in item.body:
+                yield from _plugin_comments(child)
+        elif isinstance(item, Array):
+            # 数组迭代只返回值；语法项还包含数组行内的注释。
+            for child in item._iter_items():  # pyright: ignore[reportPrivateUsage]
+                if not isinstance(child, Whitespace):
+                    yield from _plugin_comments(child)
+
+
+def _update_plugin_config(
+    target: Table | InlineTable,
+    source: JsonObject,
+    comments: list[Comment | Whitespace],
+    *,
+    dotted: bool = False,
+) -> None:
+    """同步配置键，递归更新现有的标准表及内联表。"""
+    dotted_keys = {key.key for key, _ in target.value.body if key is not None and key.is_dotted()}
+    for key in dict.fromkeys((*cast(Mapping[str, object], target), *source)):
+        val = source.get(key)
+        existing = target.item(key) if key in target else None
+        if (
+            existing is not None
+            and val is not None
+            and json.dumps(_to_json_value(existing.unwrap()), sort_keys=True)
+            == json.dumps(val, sort_keys=True)
+        ):
             continue
+
+        inline = dotted or isinstance(target, InlineTable)
+        if isinstance(val, dict) and isinstance(existing, (Table, InlineTable)):
+            _update_plugin_config(existing, val, comments, dotted=key in dotted_keys)
+            if not (isinstance(existing, Table) and existing.is_super_table() and not existing):
+                continue
+            # 隐式表清空后没有表头，用内联表或显式表保留空对象。
+            inline = inline or key in dotted_keys
+
+        replacement: Item | None = None
         if isinstance(val, dict):
-            sub = tomlkit.table()
-            _populate_toml_dict(sub, val)
-            target[key] = sub
+            child = tomlkit.inline_table() if inline else tomlkit.table()
+            _update_plugin_config(child, val, comments)
+            replacement = child
+        elif val is not None:
+            # 点分键的值仍需写在当前表中，避免生成新的 [[表头]]。
+            replacement = tomlkit.item(val, _parent=tomlkit.inline_table() if dotted else target)
+
+        if isinstance(existing, OutOfOrderTableProxy):
+            # 逐项删除会改变代理里的分段索引，改为一次替换分散的表段并保留注释。
+            for item_key, item in target.value.body:
+                if item_key is not None and item_key.key == key:
+                    comments.extend(_plugin_comments(item))
+            del target[key]
+        elif isinstance(existing, Item):
+            loses_inline = (
+                replacement is None
+                or isinstance(existing, (Table, AoT))
+                or isinstance(replacement, (Table, AoT))
+            )
+            if loses_inline or isinstance(existing, Array):
+                comments.extend(_plugin_comments(existing, include_inline=loses_inline))
+
+        if replacement is None:
+            if key in target:
+                del target[key]
         else:
-            target[key] = val
+            target[key] = replacement
+
+
+def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> None:
+    """按表单顺序写入插件，复用现有表并保留插件间及最后的注释。"""
+    existing = doc.item("plugins") if "plugins" in doc else None
+    aot = existing if isinstance(existing, AoT) else tomlkit.aot()
+    old_tables = list(aot.body)
+    identities = [
+        (str(table.get("instance_id")), str(table.get("entry")))
+        for table in cast(list[Mapping[str, object]], old_tables)
+    ]
+    available = set(range(len(old_tables)))
+    matches: dict[int, int] = {}
+    # 先为整个表单匹配完整身份，再用 instance_id 匹配更改入口的实例。
+    for match_entry in (True, False):
+        for index, plugin in enumerate(plugins):
+            if index in matches:
+                continue
+            for old_index, (instance_id, entry) in enumerate(identities):
+                if (
+                    old_index in available
+                    and instance_id == plugin.instance_id
+                    and (not match_entry or entry == plugin.entry)
+                ):
+                    matches[index] = old_index
+                    available.remove(old_index)
+                    break
+
+    tails: dict[int, list[Comment | Whitespace]] = {}
+    end_comments: list[Comment | Whitespace] = []
+    # 被删除的段沿用前一个保留插件的位置，原来的尾部注释仍放在插件区末尾。
+    after = end_comments
+    for index, table in enumerate(old_tables):
+        tail = _take_plugin_tail(table)
+        if index in available:
+            after.extend(_plugin_comments(table))
+        else:
+            after = tails[index] = []
+        (end_comments if index == len(old_tables) - 1 else after).extend(tail)
+
+    del aot[:]
+    for index, plugin in enumerate(plugins):
+        old_index = matches.get(index)
+        table = old_tables[old_index] if old_index is not None else tomlkit.table()
+        values: JsonObject = {
+            "instance_id": plugin.instance_id,
+            "entry": plugin.entry,
+            "enabled": plugin.enabled,
+        }
+        if plugin.config or "config" in table:
+            values["config"] = plugin.config
+        config_comments: list[Comment | Whitespace] = []
+        _update_plugin_config(table, values, config_comments)
+
+        trailing = config_comments + (tails[old_index] if old_index is not None else [])
+        if index == len(plugins) - 1:
+            trailing.extend(end_comments)
+        if not table.as_string().endswith("\n"):
+            table.value.add(tomlkit.ws("\n"))
+        for item in trailing:
+            if isinstance(item, Comment) and not item.trivia.trail.endswith("\n"):
+                item.trivia.trail += "\n"
+            table.value.add(item)
+        if trailing and not trailing[-1].as_string().endswith("\n"):
+            table.value.add(tomlkit.ws("\n"))
+        aot.insert(len(aot), table)
+
+    if plugins:
+        if existing is not aot:
+            doc["plugins"] = aot
+    elif isinstance(existing, AoT) or (
+        isinstance(existing, Item) and is_obj_list(existing.unwrap())
+    ):
+        del doc["plugins"]
+        if any(isinstance(item, Comment) for item in end_comments):
+            if not doc.as_string().endswith("\n"):
+                doc.add(tomlkit.ws("\n"))
+            for item in end_comments:
+                doc.add(item)
 
 
 def _apply_visual_update(original_text: str, payload: VisualSave) -> str:
@@ -447,25 +615,7 @@ def _apply_visual_update(original_text: str, payload: VisualSave) -> str:
     char_tbl["speech_style"] = payload.subject.character.speech_style
     char_tbl["notes"] = payload.subject.character.notes
 
-    if payload.plugins:
-        aot = tomlkit.aot()
-        for p in payload.plugins:
-            pt = tomlkit.table()
-            pt["instance_id"] = p.instance_id
-            pt["entry"] = p.entry
-            pt["enabled"] = p.enabled
-            if p.config:
-                ct = tomlkit.table()
-                _populate_toml_dict(ct, p.config)
-                pt["config"] = ct
-            aot.insert(len(aot), pt)
-        if "plugins" in doc:
-            del doc["plugins"]
-        doc["plugins"] = aot
-    elif "plugins" in doc:
-        existing_plugins = doc.item("plugins")
-        if isinstance(existing_plugins, AoT) or is_obj_list(existing_plugins.unwrap()):
-            del doc["plugins"]
+    _update_plugins(doc, payload.plugins)
 
     return tomlkit.dumps(doc)
 

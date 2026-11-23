@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import signal
 import time
+import tomllib
 from pathlib import Path
 
 import httpx
 import pytest
 
 from purrcept_engine.app import cli
-from purrcept_engine.app.admin_config import VisualSave, save_config_file
+from purrcept_engine.app.admin_config import (
+    PluginPayload,
+    VisualSave,
+    read_config_view,
+    save_config_file,
+)
 from purrcept_engine.app.admin_notebooks import list_notebooks_sync
 from purrcept_engine.app.config import load_config
 from purrcept_engine.app.panel import ControlRequest
@@ -306,6 +312,124 @@ def test_switch_model_provider_uses_new_credential_and_preserves_custom_gateway(
     model = load_config(config).models["main"]
     assert model.api_base == (None if "api.openai.com" in endpoint else endpoint)
     assert model.api_key.get_secret_value() == "new"
+
+
+@pytest.mark.parametrize(
+    "change", ["general", "edit", "clear", "reorder_add", "delete", "delete_all"]
+)
+@pytest.mark.parametrize("following_section", [False, True])
+def test_visual_save_preserves_plugin_comments(
+    tmp_path: Path, change: str, following_section: bool
+) -> None:
+    config = tmp_path / "purrcept.toml"
+    commented_plugin = '# [[plugins]]\n# instance_id = "disabled"\n# entry = "notebook"'
+    original = (
+        '[models.main]\nmodel = "openai/model"\napi_key = "synthetic-model-key"\n'
+        '\n[[plugins]] # first header\ninstance_id = "first"\nentry = "notebook"\n'
+        'enabled = true # toggle\nconfig = {label = "old", remove = true} # inline config\n'
+        "\n# between plugins\n"
+        '\n[[plugins]] # second header\ninstance_id = "second"\nentry = "notebook"\n'
+        '[plugins.config]\n# config note\nlabel = "old" # label\n'
+        "flags.inner = true # dotted key\nitems = [\n    1, # array item\n] # array field\n"
+        "[plugins.config.options]\ncount = 1 # count\nremove = true # removed key\n"
+        f"\n{commented_plugin}"
+    )
+    if following_section:
+        original += "\n\n[context]\nsummary_trigger = 0.8"
+    config.write_bytes(original.encode())
+    view = read_config_view(config)
+    plugin_views = view["plugins"]
+    assert isinstance(plugin_views, list)
+    first, second = [PluginPayload.model_validate(item) for item in plugin_views]
+    plugins = [first, second]
+    if change == "edit":
+        plugins = [
+            first.model_copy(
+                update={"enabled": False, "config": {"label": "new", "options": {"count": 2}}}
+            ),
+            second.model_copy(
+                update={
+                    "config": {
+                        "label": "new",
+                        "flags": {},
+                        "items": [2],
+                        "options": {"count": 2, "extra": True},
+                    }
+                }
+            ),
+        ]
+    elif change == "clear":
+        plugins = [first, second.model_copy(update={"config": {}})]
+    elif change == "reorder_add":
+        plugins = [second, first, PluginPayload(instance_id="added", entry="notebook")]
+    elif change == "delete":
+        plugins = [first.model_copy(update={"entry": "qq", "enabled": False, "config": {}})]
+    elif change == "delete_all":
+        plugins = []
+
+    payload = VisualSave.model_validate(
+        {
+            "mode": "visual",
+            "revision": view["revision"],
+            "general": {"data_dir": "data", "web_port": 8765, "log_level": "DEBUG"},
+            "subject": {"foreground": "main", "character": {"name": "杰瑞喵"}},
+            "models": [{"name": "main", "model": "openai/updated"}],
+            "plugins": plugins,
+        }
+    )
+    saved = save_config_file(config, payload, owner_data_dir=None)
+    backup_name = saved["backup_name"]
+    assert isinstance(backup_name, str)
+    assert (tmp_path / "data" / "config-backups" / backup_name).read_bytes() == original.encode()
+
+    written = config.read_text(encoding="utf-8")
+    parsed = tomllib.loads(written)
+    updated = load_config(config)
+    assert [(item.instance_id, item.entry, item.enabled) for item in updated.plugins] == [
+        (item.instance_id, item.entry, item.enabled) for item in plugins
+    ]
+    assert parsed["models"]["main"]["model"] == "openai/updated"
+    assert parsed["subject"]["character"]["name"] == "杰瑞喵"
+    for comment in (
+        "# first header",
+        "# second header",
+        "# between plugins",
+        "# config note",
+        "# array item",
+        "# dotted key",
+    ):
+        assert written.count(comment) == 1
+    assert written.count(commented_plugin) == 1
+    if plugins:
+        assert written.rindex("\n[[plugins]]") < written.index(commented_plugin)
+        assert [item.get("config", {}) for item in parsed["plugins"]] == [
+            item.config for item in plugins
+        ]
+    if following_section:
+        assert parsed["context"]["summary_trigger"] == 0.8
+    if change == "general":
+        assert (
+            'enabled = true # toggle\nconfig = {label = "old", remove = true} # inline config'
+            in written
+        )
+        assert 'label = "old" # label' in written and "count = 1 # count" in written
+    elif change == "edit":
+        assert "enabled = false # toggle" in written
+        assert "} # inline config" in written
+        assert 'label = "new" # label' in written and "count = 2 # count" in written
+        assert "items = [2] # array field" in written and "# removed key" in written
+    elif change == "clear":
+        assert "[plugins.config]\n" in written and "[plugins.config.options]" not in written
+    elif change == "delete":
+        assert '[[plugins]] # first header\ninstance_id = "first"\nentry = "qq"' in written
+        assert "config = {" in written and "} # inline config" in written
+    elif change == "delete_all":
+        assert "plugins" not in parsed
+
+    save_config_file(
+        config, payload.model_copy(update={"revision": saved["revision"]}), owner_data_dir=None
+    )
+    assert config.read_text(encoding="utf-8") == written
 
 
 @pytest.mark.parametrize("clear_api_base", [False, True])
