@@ -273,7 +273,9 @@ class HistoryPreparation:
                 source_capacity=self.assess,
                 deadline=budget.deadline,
             )
-        except (SummaryError, CapacityError, ModelError) as error:
+        except (SummaryError, CapacityError, ModelError, TimeoutError) as error:
+            # 摘要请求有自己的期限，调用方预算仍有效时才降级保留原版本。
+            budget.check()
             self.last_failure = type(error).__name__
             _logger.warning("历史维护保留原版本。", extra={"error_type": type(error).__name__})
         else:

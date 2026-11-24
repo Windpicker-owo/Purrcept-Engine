@@ -1,9 +1,11 @@
 """在实际连续会话入口核对完整请求预览、idle安装和准备失败结案。"""
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -39,7 +41,7 @@ from purrcept_engine.domain.context.history_preparation import HistoryPreparatio
 from purrcept_engine.domain.context.usage import UsageMeter
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot, WakeupPlan
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
-from purrcept_engine.domain.model_requests.service import RequestBudget
+from purrcept_engine.domain.model_requests.service import RequestBudget, RequestBudgetExceeded
 from purrcept_engine.domain.subject.models import SessionRecord
 from purrcept_engine.domain.subject.session import ContinuousSession, DynamicState
 from purrcept_engine.infrastructure.models.compiler import compile_materials
@@ -105,6 +107,95 @@ def check(payload: JsonObject):
 async def refresh(budget: RequestBudget) -> DynamicState:
     """冻结相同动态材料使前后布局可比较，不注册额外任务。"""
     return DynamicState("已提交来源状态与当前预算")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "attempt_timeout",
+        "maintenance_budget",
+        "outer_budget",
+        "outer_budget_during_attempt",
+        "cancel",
+    ],
+)
+async def test_history_preparation_falls_back_when_only_summary_times_out(
+    store: Store, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    messages: tuple[Message, ...] = ()
+    for index in range(2):
+        identity = await admit(store, str(index), "旧输入")
+        messages += (Message.user("旧输入"), Message.assistant("旧回复"))
+        checkpoint = ConversationCheckpoint(
+            ConversationState(messages, turn_index=index + 1, turn_boundaries=(2, 4)[: index + 1]),
+            ReminderState(),
+        )
+        turn = await store.begin_turn(f"old:{index}", "foreground", index, index + 1, (identity,))
+        await store.finish_turn(turn, "succeeded", checkpoint_json=encode_checkpoint(checkpoint))
+    original = await store.get_session("foreground")
+    now = asyncio.get_running_loop().time()
+    budget = RequestBudget(max_requests=8, deadline=now if failure == "outer_budget" else now + 30)
+
+    async def fail_maintenance(*args: object, **kwargs: object) -> None:
+        if failure == "maintenance_budget":
+            RequestBudget(max_requests=1, deadline=now).check()
+        if failure == "outer_budget_during_attempt":
+            budget.revoke()
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        raise TimeoutError("摘要模型尝试超时")
+
+    maintain = AsyncMock(side_effect=fail_maintenance)
+    monkeypatch.setattr(HistoryMaintenance, "run", maintain)
+    backend = Backend("不应派发模型请求")
+    preparation = HistoryPreparation(
+        store,
+        HistoryMaintenance(
+            store,
+            store,
+            backend,
+            model="openai/summary",
+            retry=RetrySettings(attempts=1),
+            summary_capacity=check,
+            output_tokens=100,
+            diagnostic_bytes=1024,
+            compiler=compile_materials,
+        ),
+        backend=backend,
+        model="openai/main",
+        assess=assess,
+        context=ContextSettings(protected_turns=1),
+        compiler=compile_materials,
+    )
+    try:
+        prepared = preparation(
+            original,
+            Message.user("当前输入"),
+            instructions=(),
+            tools=ToolSet(),
+            settings=ModelSettings(max_output_tokens=100),
+            dynamic=DynamicState("当前状态"),
+            budget=budget,
+            force=True,
+        )
+        if failure in ("attempt_timeout", "maintenance_budget"):
+            assert await prepared == original
+            assert preparation.last_failure == (
+                "TimeoutError" if failure == "attempt_timeout" else "RequestBudgetExceeded"
+            )
+        else:
+            with pytest.raises(
+                asyncio.CancelledError if failure == "cancel" else RequestBudgetExceeded
+            ):
+                await prepared
+            assert preparation.last_failure is None
+        assert await store.get_session("foreground") == original
+        if failure == "outer_budget":
+            maintain.assert_not_awaited()
+        else:
+            maintain.assert_awaited_once()
+    finally:
+        await preparation.close()
 
 
 @pytest.mark.parametrize("observed_tokens", [6000, 7500])

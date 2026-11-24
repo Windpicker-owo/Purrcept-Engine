@@ -355,9 +355,8 @@ async def build_subject(
                 budget=budget,
                 force=True,
             )
-        except (CapacityError, ModelError, SummaryError) as error:
-            # 无可用容量/模型不应把睡眠变成宿主故障；记录真实失败且不赠送重试。
-            # 权威库、内部程序故障及取消不在此转换。
+        except (CapacityError, ModelError, SummaryError, TimeoutError) as error:
+            # 睡眠维护拥有独立预算，耗尽时结束本次维护并记录失败。
             sleep_history.last_failure = type(error).__name__
             _logger.warning("睡眠历史维护保留原版本。", extra={"error_type": type(error).__name__})
 

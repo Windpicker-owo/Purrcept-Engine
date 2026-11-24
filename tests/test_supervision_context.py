@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from purrcept_core.models import (
@@ -30,6 +32,7 @@ from purrcept_engine.app.subject import SubjectAssembly, build_subject
 from purrcept_engine.domain.activities.models import ActivityRecord
 from purrcept_engine.domain.context.capacity import CapacityError
 from purrcept_engine.domain.context.checkpoints import encode_checkpoint
+from purrcept_engine.domain.context.history_preparation import HistoryPreparation
 from purrcept_engine.domain.evidence.models import (
     EvidenceSnapshot,
     ObservationScope,
@@ -39,6 +42,7 @@ from purrcept_engine.domain.evidence.models import (
 from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
+from purrcept_engine.domain.model_requests.service import RequestBudgetExceeded
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.models.compiler import compile_materials
 from purrcept_engine.infrastructure.sqlite import evidence as knowledge_sql
@@ -209,6 +213,42 @@ def state_text(request: ModelRequest) -> str:
     assert isinstance(text, str)
     assert text.startswith("## 宿主当前状态")
     return text
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, RequestBudgetExceeded, asyncio.CancelledError])
+async def test_sleep_history_compaction_preserves_committed_history(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    backend = Backend()
+    assembled = await assembly(store, tmp_path, backend)
+    try:
+        identity = await admit(store, "before-sleep")
+        await run(assembled, store, identity, "turn:before-sleep")
+        original = await store.get_session("foreground")
+        assert original.version == 1
+        error = (
+            RequestBudgetExceeded("睡眠维护预算耗尽", provider="engine")
+            if failure is RequestBudgetExceeded
+            else failure()
+        )
+        prepare = AsyncMock(side_effect=error)
+        monkeypatch.setattr(HistoryPreparation, "__call__", prepare)
+        compact = assembled.service.compact_sleep_history
+        assert compact is not None
+        if failure is asyncio.CancelledError:
+            with pytest.raises(asyncio.CancelledError):
+                await compact()
+            assert assembled.sleep_history.last_failure is None
+        else:
+            await compact()
+            assert assembled.sleep_history.last_failure == failure.__name__
+        prepare.assert_awaited_once()
+        assert await store.get_session("foreground") == original
+    finally:
+        await assembled.service.close()
+        await assembled.background.close()
+        await assembled.foreground_history.close()
+        await assembled.sleep_history.close()
 
 
 async def test_actual_request_contains_all_open_notices_and_plans_then_refreshes_state(
