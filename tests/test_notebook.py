@@ -396,6 +396,82 @@ async def test_scan_budget_and_designated_skills_directory_are_explicit(fixture:
         await notes.close()
 
 
+async def test_missing_designated_skills_directory_is_empty(fixture: _Fixture) -> None:
+    notes = Notebook(
+        fixture.root,
+        fixture.evidence,
+        instance_id="skills",
+        skills_dir="skills",
+        seed_examples=False,
+    )
+    await notes.start()
+    try:
+        prepared = await notes.prepare_request()
+        assert prepared["skills"] == []
+        assert prepared["skills_directory"] == "skills"
+        assert prepared["incomplete"] is False and prepared["issues"] == []
+        assert not (fixture.root / "skills").exists()
+        with pytest.raises(NotebookError) as missing:
+            await notes.tree("skills")
+        assert missing.value.code == "file_missing"
+
+        await notes.mkdir("skills")
+        await notes.write("skills/a.md", "---\ndescription: a时\n---\na")
+        assert "skills/a.md" in str((await notes.prepare_request())["skills"])
+    finally:
+        await notes.close()
+
+
+@pytest.mark.parametrize("skills_dir", ["skills", "skills/nested"])
+async def test_designated_skills_directory_rejects_file_conflicts(
+    fixture: _Fixture, skills_dir: str
+) -> None:
+    (fixture.root / "skills").touch()
+    notes = Notebook(
+        fixture.root,
+        fixture.evidence,
+        instance_id="skills",
+        skills_dir=skills_dir,
+        seed_examples=False,
+    )
+    await notes.start()
+    try:
+        with pytest.raises(NotebookError, match="不是目录") as rejected:
+            await notes.prepare_request()
+        assert rejected.value.code == "invalid_path"
+        assert (await notes.tree("skills"))["type"] == "file"
+    finally:
+        await notes.close()
+
+
+async def test_designated_skills_directory_preserves_permission_error(
+    fixture: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills = fixture.root / "skills"
+    skills.mkdir()
+    notes = Notebook(
+        fixture.root,
+        fixture.evidence,
+        instance_id="skills",
+        skills_dir="skills",
+        seed_examples=False,
+    )
+    await notes.start()
+    original_stat = Path.stat
+
+    def deny_skills(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == skills:
+            raise PermissionError("无权访问技能目录")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    try:
+        monkeypatch.setattr(Path, "stat", deny_skills)
+        with pytest.raises(PermissionError, match="无权访问技能目录"):
+            await notes.prepare_request()
+    finally:
+        await notes.close()
+
+
 async def test_seed_examples_are_original_and_never_replace_existing(fixture: _Fixture) -> None:
     original = "已有用户笔记"
     (fixture.root / "journal.md").write_text(original, encoding="utf-8")

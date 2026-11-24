@@ -24,6 +24,7 @@ import hashlib
 import msvcrt
 import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Generator, Iterator
@@ -666,11 +667,12 @@ class _Files:
                 if isinstance(children, list):
                     yield from self._flat(children)
 
-    def scan(self, raw: str) -> _Scan:
+    def scan(self, raw: str, *, optional_directory: bool = False) -> _Scan:
         """全扫描有总条数/深度/单文件预算，任何缺口明确写入 issues。
 
         Args:
             raw: 笔记根目录内的相对路径；是否允许文件别名由对应读操作决定。
+            optional_directory: 要求目标为目录，允许尚未创建的子目录。
 
         Returns:
             本次有界目录扫描结果及不可用原因。
@@ -679,6 +681,24 @@ class _Files:
             NotebookError: 目录目标不存在。
         """
         target = self.target(raw)
+        try:
+            mode = target.stat().st_mode
+        except FileNotFoundError as error:
+            if optional_directory:
+                # Windows 上，普通文件下面的路径也可能报 FileNotFoundError。
+                for relative_parent in target.relative_to(self.root).parents:
+                    try:
+                        parent_mode = (self.root / relative_parent).stat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISDIR(parent_mode):
+                        raise NotebookError(
+                            "技能目录的上级路径不是目录。", code="invalid_path"
+                        ) from error
+                    return _Scan("dir", (), (), ())
+            raise NotebookError("目录目标不存在。", code="file_missing") from error
+        if optional_directory and not stat.S_ISDIR(mode):
+            raise NotebookError("技能目录目标不是目录。", code="invalid_path")
         issues: list[JsonObject] = []
         skills: list[JsonObject] = []
         notes: list[ParsedNote] = []
@@ -772,10 +792,10 @@ class _Files:
                 issues.append({"path": rel, "code": "directory_unreadable", "error": str(error)})
             return entries
 
-        if target.is_file():
+        if stat.S_ISREG(mode):
             entries: list[JsonValue] = [file_entry(target)]
             kind: Literal["dir", "file"] = "file"
-        elif target.is_dir():
+        elif stat.S_ISDIR(mode):
             entries = walk(target, 0)
             kind = "dir"
         else:
@@ -1559,14 +1579,18 @@ class Notebook:
                 }
             )
         skill_scan = (
-            await self._io(lambda: self._files.scan(self._skills_dir)) if self._skills_dir else scan
+            await self._io(lambda: self._files.scan(self._skills_dir, optional_directory=True))
+            if self._skills_dir
+            else scan
         )
-        skills = list(skill_scan.skills)
+        issues = list[JsonValue](scan.issues)
+        if self._skills_dir:
+            issues.extend(issue for issue in skill_scan.issues if issue not in scan.issues)
         return {
-            "skills": list[JsonValue](skills),
+            "skills": list[JsonValue](skill_scan.skills),
             "skills_directory": self._skills_dir,
-            "incomplete": bool(scan.issues),
-            "issues": list(scan.issues),
+            "incomplete": bool(issues),
+            "issues": issues,
             "notes_index": index,
             "notes_truncated": len(index) < len(notes),
         }
