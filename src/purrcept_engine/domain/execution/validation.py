@@ -1,9 +1,4 @@
-"""检查行动的受限 Python，并生成仅由 Worker 编译的异步函数。
-
-宿主预检用于提前反馈，Worker 必须独立复检；AST 约束不替代进程资源限制。
-允许局部函数、结果复用、条件、循环、异常处理及受控并行，禁止真实 I/O 导入、动态代码、
-私有对象图和帧反射。运行期模块与 builtin 白名单由 Worker 再次限制。
-"""
+"""行动源码的 AST 安全预检与异步函数包装，供宿主预检和隔离 Worker 复检共用。"""
 
 import ast
 import textwrap
@@ -73,25 +68,11 @@ _BANNED_NODES = (
 
 
 class ActionSourceError(EngineError):
-    """模型可纠正的源码或资源边界错误；拒绝发生在执行任何行动之前。"""
+    """行动源码违反语法、大小或 AST 安全限制时的可纠正错误。"""
 
 
 def validate_source(code: str, *, max_bytes: int = 64 * 1024) -> str:
-    """校验 UTF-8 大小与 AST，返回供 Worker 使用的异步包装源码。
-
-    Args:
-        code: 供调用方分类处理的稳定错误码。
-        max_bytes: 此边界允许保留或接管的最大字节数。
-
-    Raises:
-        ActionSourceError: 典型拒绝原因：行动源码必须是字符串；行动源码包含无效 UTF-8 字符；
-            参数、材料或当前状态不满足此入口的约束。
-        ValueError: 源码字节上限必须是正整数。
-
-    Note:
-        白名单固定于此实现，不让模型通过 bootstrap 或 import 参数扩大范围。
-        不在宿主编译或执行模型代码。空源码等价于返回 None。
-    """
+    """校验行动源码的 UTF-8 字节数与受限 Python AST，并包装为异步函数源码。"""
     if not isinstance(code, str):
         raise ActionSourceError("行动源码必须是字符串。")
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
@@ -119,19 +100,15 @@ def validate_source(code: str, *, max_bytes: int = 64 * 1024) -> str:
 
 
 def _rejection(node: ast.AST) -> str | None:
-    """检查显式语法入口；字符串和输入正文不作为宿主身份或许可。"""
     if isinstance(node, _BANNED_NODES):
         return f"不支持 {type(node).__name__}"
     if isinstance(node, ast.Name) and node.id.startswith("_"):
         return "不允许私有名字"
-    # 函数名和形参是 AST 上的字符串，不经过 Name 节点的私有名检查。
     if isinstance(node, ast.FunctionDef) and node.name.startswith("_"):
         return "不允许私有函数名"
     if isinstance(node, ast.arg) and node.arg.startswith("_"):
         return "不允许私有形参名"
     if isinstance(node, ast.Attribute):
-        # Security: format 字段可以在 AST 看不到的字符串中遍历私有对象图。
-        # 帧、协程和 Future 的公开反射入口也不能因名称无下划线而放行。
         if node.attr.startswith("_") or node.attr in _BANNED_ATTRIBUTES:
             return f"不允许访问属性 {node.attr}"
     if isinstance(node, ast.Call):

@@ -1,10 +1,4 @@
-"""按来源与目标模型声明组装刺激，不制造预览、转写或 OCR 替代。
-
-提供方负责内容语义，框架按来源分组、插入 TextBlock 标题并投影模型支持类型。文字、音频与图片
-沿提供方布局交错交付，模型不支持的媒体在原位置变为明确文字引用，原件不变。
-支持的媒体从同库恢复完整字节，损坏、缺失和传输不支持仍显式失败；声明支持并不
-免除完整请求的容量核验。失败经历接续可显式只带引用。函数不读远端 URL 或调用模型。
-"""
+"""按来源分组与目标模型支持类型组装刺激消息及原生媒体内容块。"""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -18,22 +12,47 @@ from purrcept_core.models import (
     ImageBytes,
     Message,
     MessageRole,
+    PromptTemplate,
+    RenderPolicy,
     TextBlock,
 )
 
-from purrcept_engine.domain.context.templates import (
-    INPUT_BATCH_PROMPT,
-    INPUT_EVIDENCE_PROMPT,
-    INPUT_SOURCE_PROMPT,
-    MEDIA_REFERENCE_PROMPT,
-    MISSING_MATERIALS_PROMPT,
-)
 from purrcept_engine.domain.inputs.content import InputMediaIndex, InputPresentation
 from purrcept_engine.domain.inputs.models import InputRecord, MediaReference
-from purrcept_engine.domain.model_requests.contents import ContentKind, validate_supported_contents
+from purrcept_engine.domain.model_requests.models import ContentKind, validate_supported_contents
 from purrcept_engine.errors import EngineError, StorageError
 from purrcept_engine.serialization import render_yaml
 from purrcept_engine.values import JsonObject
+
+_VERBATIM = RenderPolicy(str)
+
+INPUT_BATCH_PROMPT = PromptTemplate(
+    "context.input_batch",
+    "以下为本批已接管的最新刺激（按来源分组）：",
+)
+INPUT_SOURCE_PROMPT = PromptTemplate(
+    "context.input_source",
+    "===来自 {source} 的最新刺激===",
+    policies={"source": _VERBATIM},
+)
+INPUT_EVIDENCE_PROMPT = PromptTemplate(
+    "context.input_evidence",
+    "输入证据：{input_id}\n"
+    "来源发生时间 occurred_at：{occurred_at}\n"
+    "宿主接收时间 received_at：{received_at}\n"
+    "时间含日期与时区；来源时间由提供方报告，跨来源分组及历史呈现位置不代表实际先后。",
+    policies={"input_id": _VERBATIM, "occurred_at": _VERBATIM, "received_at": _VERBATIM},
+)
+MEDIA_REFERENCE_PROMPT = PromptTemplate(
+    "context.media_reference",
+    "{reason}\n{reference}",
+    policies={"reason": _VERBATIM, "reference": _VERBATIM},
+)
+MISSING_MATERIALS_PROMPT = PromptTemplate(
+    "context.missing_materials",
+    "材料缺口：\n{items}",
+    policies={"items": _VERBATIM},
+)
 
 type InputMediaResolver = Callable[
     [tuple[MediaReference, ...]], Awaitable[tuple[ContentBlock, ...]]
@@ -41,40 +60,19 @@ type InputMediaResolver = Callable[
 
 
 class MediaStore(Protocol):
-    """app 注入的只读 BLOB 端口，返回完整字节并核验内容摘要。"""
+    """按内容摘要读取媒体字节的只读存储端口。"""
 
-    async def get_media(self, media_id: str) -> bytes | None:
-        """读取同库已接管材料。
-
-        Args:
-            media_id: 权威库内由内容摘要标识的完整媒体身份。
-
-        Note:
-            不存在返回 None，损坏原样失败。
-        """
-        ...
+    async def get_media(self, media_id: str) -> bytes | None: ...
 
 
 class UnsupportedMaterial(EngineError):
-    """完整原文仍保留，但当前 Core 原生媒体路径不能表达该材料。"""
+    """当前原生模型材料路径不支持该媒体类型。"""
 
 
 async def media_blocks(
     store: MediaStore, media: tuple[MediaReference, ...]
 ) -> tuple[ContentBlock, ...]:
-    """按引用顺序展开全部原生媒体，不按附件数量猜测模型是否已经查看。
-
-    Args:
-        store: 应用借出的领域存储端口，实际连接和关闭归资源所有者。
-        media: 已接管媒体的引用集合，展开时必须取得原始 BLOB。
-
-    Returns:
-        按原始顺序展开的完整 Core 内容块，包括真实原生媒体。
-
-    Raises:
-        StorageError: 原生媒体引用不存在的 BLOB；原生媒体长度与引用不符。
-        UnsupportedMaterial: 参数、材料或当前状态不满足此入口的约束。
-    """
+    """按顺序从存储展开媒体引用为 Core 图片/音频内容块（SVG 返回引用文本）。"""
     blocks: list[ContentBlock] = []
     for reference in media:
         content = await store.get_media(reference.media_id)
@@ -90,7 +88,6 @@ async def media_blocks(
             )
             blocks.append(AudioBlock(AudioBytes(content, media_type)))
         elif reference.media_type == "image/svg+xml":
-            # 矢量成图保留原件供附件交付；读取证据时只呈现媒体身份。
             blocks.append(_media_reference(reference, None, reason="SVG 矢量图可作为文件获取。"))
         else:
             raise UnsupportedMaterial(f"当前原生材料路径不支持媒体类型 {reference.media_type}。")
@@ -98,7 +95,6 @@ async def media_blocks(
 
 
 def _media_kind(reference: MediaReference) -> ContentKind | None:
-    """只按已接管 MIME 分类，不从附件名称、说明或模型名称猜测内容。"""
     category = reference.media_type.partition("/")[0]
     if category in ("image", "audio", "video"):
         return category
@@ -106,7 +102,6 @@ def _media_kind(reference: MediaReference) -> ContentKind | None:
 
 
 def _media_reference(reference: MediaReference, alt_text: str | None, *, reason: str) -> TextBlock:
-    """在媒体原位置说明未交付原因及可追踪身份，说明文字不冒充已感知内容。"""
     fields: JsonObject = {
         "media_id": reference.media_id,
         "media_type": reference.media_type,
@@ -129,7 +124,6 @@ async def _record_content(
     media_as_references: bool,
     supports_contents: tuple[ContentKind, ...],
 ) -> tuple[ContentBlock, ...]:
-    """先选择能交付的附件再读 BLOB，按冻结索引回填，避免过滤后错配原位置。"""
     layout = (
         presentation.blocks
         if presentation is not None
@@ -193,30 +187,7 @@ async def input_blocks(
     media_as_references: bool = False,
     supports_contents: tuple[ContentKind, ...] = ("text",),
 ) -> tuple[ContentBlock, ...]:
-    """按来源分组并按模型支持类型交付内容，保持文字与媒体位置顺序。
-
-    Args:
-        records: 按接管顺序取得的完整输入记录。
-        media: 从同库按所选引用顺序恢复原生块的只读端口，不支持的媒体不调用此端口。
-        media_as_references: 是否仅在原位置交付引用，用于未完成轮次的经历接续。
-        supports_contents: 目标模型允许的内容类型，默认仅 text；不支持的媒体原位转文字。
-
-    Returns:
-        分组后的 Core 块序列；组按首次出现排序，同组输入按接管顺序排列。
-
-    Raises:
-        ValueError: 输入批次为空或模型内容声明非法。
-        StorageError: 冻结布局与媒体引用不一致，或端口缺少原生媒体。
-        UnsupportedMaterial: 原生端口返回无法作为输入交付的内容块。
-
-    Note:
-        框架不解析 YAML、不解释插件字段、不摘要或改写提供方文字。跨来源分组不
-        表示全局时间顺序；框架展示信封发生/接收时间，细分消息关系由提供方表达。
-        不同接入账号不混成一组。未声明布局时采用原文/附件的固定默认布局，
-        不把 details_json 塞入模型。
-        批次可能受容量和数量限制，因此标题不声称包含所有仍在缓冲区的刺激。
-        不支持的媒体不读取 BLOB；支持的媒体仍须通过存储与容量校验，故障不降级。
-    """
+    """按来源分组组装输入批次内容块，模型不支持的媒体在原位置替换为文本引用。"""
     if not records:
         raise ValueError("前台输入批次不能为空。")
     validate_supported_contents(supports_contents)
@@ -232,8 +203,6 @@ async def input_blocks(
     for (source, _, _), entries in groups.items():
         blocks.append(TextBlock(INPUT_SOURCE_PROMPT.render({"source": source})))
         for record, presentation in entries:
-            # 时间属于接管信封，不依赖具体插件是否在正文中提供完整日期或秒数。
-            # 明示日期和记录中的时区偏移，避免跨日或迟到输入被历史中的位置误导。
             blocks.append(
                 TextBlock(
                     INPUT_EVIDENCE_PROMPT.render(
@@ -264,25 +233,9 @@ async def input_message(
     media_as_references: bool = False,
     supports_contents: tuple[ContentKind, ...] = ("text",),
 ) -> Message:
-    """把按来源分组的输入块装成同一 Core user 消息，保留原始证据关联。
-
-    Args:
-        store: 只读取已接管 BLOB 的存储端口。
-        records: 本批已接管输入，分组和顺序契约见 input_blocks。
-        media_as_references: 是否保留尚未展开媒体的经历引用。默认 False。
-        supports_contents: 模型允许交付的内容类型，默认仅 text；其余媒体保留文字引用。
-
-    Returns:
-        包含提供方原内容块及框架新增文字块的消息，metadata 关联完整 input_id。
-
-    Raises:
-        ValueError: 输入批次为空或模型内容声明非法。
-        StorageError: 权威媒体缺失或冻结布局损坏。
-        UnsupportedMaterial: 原生媒体类型无法交付。
-    """
+    """将按来源分组的刺激内容块封装为 Core USER 消息，并附加 input_id 证据元数据。"""
 
     async def native(references: tuple[MediaReference, ...]) -> tuple[ContentBlock, ...]:
-        """只恢复同库原件，不查询外部平台。"""
         return await media_blocks(store, references)
 
     blocks = await input_blocks(

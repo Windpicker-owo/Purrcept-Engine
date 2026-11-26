@@ -1,17 +1,14 @@
-"""前台的五个 Core 工具及固定指令，不拥有模型循环或设备客户端。
+"""主脑前台四个 Core 工具（play_action/read_evidence/plan_wakeup/resolve_plan）与指令组装。"""
 
-调用方为一次连续处理绑定资格和有限执行入口；只有 play_action 产生世界
-效果。其余工具展开共享原文或提交计划/监管回应。最终模型文字保持内部
-结果，不自动复制到控制台、QQ 或音频。Notebook 检索和记录经插件行动调用。
-"""
+from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Protocol
+from collections.abc import Awaitable, Callable
+from functools import wraps
 
 from purrcept_core.models import ContentBlock, SystemInstruction, TextBlock
 from purrcept_core.models.tools import FunctionTool, ToolContext, ToolResult, ToolSet
+from pydantic import ValidationError
 
-from purrcept_engine.domain.context.audio_receipts import audio_text_view, evidence_text_view
 from purrcept_engine.domain.context.delivery import (
     ToolDelivery,
     ToolDeliveryGate,
@@ -21,13 +18,19 @@ from purrcept_engine.domain.context.delivery import (
 from purrcept_engine.domain.context.presentation import (
     action_receipt,
     action_timeline,
+    audio_text_view,
+    evidence_text_view,
 )
-from purrcept_engine.domain.context.tool_errors import model_input_boundary
-from purrcept_engine.domain.evidence.models import EvidenceSnapshot, Version, WakeupPlan
+from purrcept_engine.domain.evidence.models import (
+    EvidenceInputError,
+    EvidenceSnapshot,
+    Version,
+    WakeupPlan,
+)
 from purrcept_engine.domain.evidence.ports import EvidenceStore
-from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.catalog import Catalog
 from purrcept_engine.domain.execution.models import ActionRecord
+from purrcept_engine.domain.execution.validation import ActionSourceError
 from purrcept_engine.domain.inputs.models import MediaReference
 from purrcept_engine.domain.subject.prompts import (
     CATALOG_INSTRUCTION_PROMPT,
@@ -35,56 +38,43 @@ from purrcept_engine.domain.subject.prompts import (
     CHARACTER_DETAIL_PROMPT,
     CHARACTER_NOTES_PROMPT,
     FOREGROUND_PROMPT,
-    HUMAN_FEEDBACK_PROMPT,
 )
 from purrcept_engine.serialization import encode
 from purrcept_engine.values import decode_object
 
 
-class ForegroundPorts(Protocol):
-    """主体借用的真实行动与媒体端口，所有效果先于成功回执提交。
+def model_input_boundary[**P, R](
+    function: Callable[P, Awaitable[R]],
+) -> Callable[P, Awaitable[R | ToolResult]]:
+    """将可纠正的模型工具输入错误转为结构化 ToolResult，保留内部和存储异常原型。"""
 
-    play_action 在实际派发前复核本轮资格；取消工具等待不会撤销已开始行动。
-    media_blocks 只展开已经接管的 BLOB，不访问网络或将媒体改写为说明。
-    wakeup_committed 通知调度器重新检查已提交计划，不直接执行世界动作。
-    """
+    @wraps(function)
+    async def invoke(*args: P.args, **kwargs: P.kwargs) -> R | ToolResult:
+        try:
+            return await function(*args, **kwargs)
+        except (EvidenceInputError, ActionSourceError, ValidationError) as error:
+            if isinstance(error, ValidationError):
+                issues = error.errors(include_input=False, include_context=False, include_url=False)
+                description = "; ".join(
+                    f"{'.'.join(str(part) for part in issue['loc'])}: {issue['msg']}"
+                    for issue in issues
+                )
+            else:
+                description = str(error)
+            return ToolResult(
+                content=(
+                    TextBlock(encode({"error_type": type(error).__name__, "error": description})),
+                ),
+                is_error=True,
+            )
 
-    async def play_action(self, source: str) -> ActionRecord:
-        """执行一段受限 Python，返回保存后的实际终态或未知调用事实。
-
-        Args:
-            source: 待执行的受限 Python 源码。
-
-        Returns:
-            已保存的行动记录，包含逐次真实调用及结果历史；unknown 不证明效果未发生。
-        """
-        ...
-
-    async def media_blocks(self, media: tuple[MediaReference, ...]) -> tuple[ContentBlock, ...]:
-        """展开完整原生内容，缺失/不支持明确报告。
-
-        Args:
-            media: 已接管媒体的引用集合，展开时必须取得原始 BLOB。
-
-        Returns:
-            按原始顺序展开的完整 Core 内容块，包括真实原生媒体。
-        """
-        ...
-
-    def wakeup_committed(self) -> None:
-        """唤醒有限调度器查询权威计划，不重放行动。"""
-        ...
+    return invoke
 
 
 def format_character_card(character: dict[str, str | None]) -> str:
-    """将固定身份配置格式化为结构化角色卡，凸显独立生活实感。
-
-    Args:
-        character: 固定身份卡的显式字段，缺省行为由指令构造器决定。
-    """
+    """将角色身份配置渲染为结构化角色卡文本。"""
     one_line = character.get("one_line")
     notes = character.get("notes")
-    # 缺省身份由模板的默认绑定给出；只筛选显式非空配置，不清理字段空白。
     values: dict[str, object] = {
         key: value for key in CHARACTER_CARD_PROMPT.fields if (value := character.get(key))
     }
@@ -96,54 +86,34 @@ def format_character_card(character: dict[str, str | None]) -> str:
 def foreground_instructions(
     character: dict[str, str | None], catalog: Catalog
 ) -> tuple[SystemInstruction, ...]:
-    """构造独立生活主体的具身前台系统指令与能力目录说明。
-
-    Args:
-        character: 固定身份卡的显式字段，缺省行为由指令构造器决定。
-        catalog: 全部已启用插件共同生成的冻结目录。
-
-    Returns:
-        按固定顺序组成 system 前缀的完整指令与能力目录。
-
-    Note:
-        确立“过自己的日子”之核心主旨：拥有独立生活、节奏与作息，交流仅为日常
-        的一部分；彻底祛除客服味、过度热情与表演型人格；追求真实、松弛、克制
-        的生活质感；同时严格恪守 play_action 唯一外发等底层执行契约。
-    """
+    """构造主脑前台的稳定 system 指令前缀（核心人设指令 + 冻结世界能力目录）。"""
     return (
         FOREGROUND_PROMPT.instruction({"profile": format_character_card(character)}),
         CATALOG_INSTRUCTION_PROMPT.instruction({"catalog": catalog.instructions}),
-        HUMAN_FEEDBACK_PROMPT.instruction(),
     )
 
 
 class ForegroundTools:
-    """一次前台批次的工具绑定，固定顺序与参数名；笔记能力由插件目录提供。"""
+    """绑定到单次前台轮次的四个核心工具：play_action、read_evidence、plan_wakeup、resolve_plan。"""
 
     def __init__(
         self,
-        evidence: EvidenceService,
         store: EvidenceStore,
-        ports: ForegroundPorts,
         *,
+        play_action: Callable[[str], Awaitable[ActionRecord]],
+        media_blocks: Callable[[tuple[MediaReference, ...]], Awaitable[tuple[ContentBlock, ...]]],
+        wakeup_committed: Callable[[], None],
         check: Callable[[], None],
         delivery: ToolDeliveryGate | None = None,
+        page_chars: int = 8000,
     ) -> None:
-        """绑定现有子系统和本轮资格，Core 在其自身工具循环中调用。
-
-        Args:
-            evidence: 共享原文的版本化阅读服务，不提供长期记忆检索。
-            store: 应用借出的领域存储端口，实际连接和关闭归资源所有者。
-            ports: 应用显式借出的有限端口，不包含设备客户端或通用服务定位器。
-            check: 在提交或派发前复核本轮资格的同步函数。
-            delivery: 本轮工具原文交付门槛；None 不执行候选交付替换。
-        """
-        self.evidence = evidence
         self.store = store
-        self.ports = ports
+        self._play_action = play_action
+        self._media_blocks = media_blocks
+        self._wakeup_committed = wakeup_committed
         self.check = check
         self.delivery = delivery
-        # Core 只向注册入口注入调用身份，公开直接方法及模型参数保持原契约。
+        self.page_chars = page_chars
         self.tools = ToolSet(
             (
                 FunctionTool(
@@ -156,31 +126,9 @@ class ForegroundTools:
                 ),
                 FunctionTool(self.plan_wakeup),
                 FunctionTool(self.resolve_plan),
-                FunctionTool(self.respond_supervision),
             )
         )
 
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 执行 Python 行动代码。
-    #
-    # Args:
-    #     action_code: 待隔离执行的受限 Python 源码。
-    #
-    # Returns:
-    #     完整工具内容和错误标记；引用回执可能要求继续展开原文。
-    #
-    # Note:
-    #     只调用本轮目录中的世界路径，返回真实回执。
-    #
-    #     你对外部世界的全部表达与控制（说话、发QQ、调神态动作、记笔记、
-    #     定闹铃）必须通过此工具进行。
-    #     每次调用都在全新的隔离环境中运行，不保留上次变量或导入，me 不自动存在。
-    #     使用路径前必须写 from world import me, world；能力必须 await 并传 schema 关键字。
-    #     直接写顶层 await 和 return，可用局部 def 和 lambda 复用逻辑。dotted_path 是调用路径。
-    #     用 from world import RemoteCapabilityError 和 try/except RemoteCapabilityError as error
-    #     处理单个可选能力的失败，可查看 error.error_type 和 str(error)，然后继续独立步骤。
-    #     return 返回继续查看的结果，print 只输出调试。禁止反射、文件、网络和类定义。
-    #     失败后按回执纠正，不猜测已经完成，也不重放 UNKNOWN。
     @model_input_boundary
     async def play_action(self, action_code: str) -> ToolResult:
         """执行 Python 行动代码；只调用本轮目录中的世界路径，返回真实回执。
@@ -196,19 +144,14 @@ class ForegroundTools:
         return (await self._action_result(action_code)).result
 
     async def _action_result(self, action_code: str) -> ToolDelivery:
-        """取得真实效果后保存即时可展开原文；容量失败不回写行动状态。"""
         self.check()
-        result = await self.ports.play_action(action_code)
+        result = await self._play_action(action_code)
         media = tuple(dict.fromkeys(reference for call in result.calls for reference in call.media))
         original = encode(result)
-        # 来源身份：这里冻结实际返回的行动版本，不冒充尚待反馈桥接创建的
-        # call 原文身份；同一引用后来展开也只能看到这个不可变快照。
         identity = f"action_result:{result.action_id}"
         if self.delivery is not None:
             if result.finished_at is None:
                 raise RuntimeError("行动端口没有返回已保存的结束事实。")
-            # 生命周期：行动/调用已经独立提交。此快照只冻结本次返回版本；
-            # 迟到回执不改写原快照，后续展开也不会重放设备效果。
             await self.store.put_evidence(
                 EvidenceSnapshot(
                     evidence_id=identity,
@@ -220,11 +163,9 @@ class ForegroundTools:
                     ),
                     occurred_at=result.finished_at,
                     media=media,
-                ),
-                needs_reflection=False,
+                )
             )
-        native = await self.ports.media_blocks(media)
-        # 原文仍逐字保存；给模型的工具回执只保留精简字段、已解码结果与 UTC 时间。
+        native = await self._media_blocks(media)
         receipt = encode(action_receipt(result))
         timeline = action_timeline(result)
         return ToolDelivery(
@@ -264,8 +205,6 @@ class ForegroundTools:
             ),
         )
 
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 让注册工具借用 Core 调用身份，容量选择留到完整下一请求门槛。
     @model_input_boundary
     async def _deliver_action(self, action_code: str, *, context: ToolContext) -> ToolResult:
         """让注册工具借用 Core 调用身份，容量选择留到完整下一请求门槛。"""
@@ -274,7 +213,6 @@ class ForegroundTools:
             return proposal.result
         return self.delivery.stage(context.call, proposal)
 
-    # 工具说明参与固定请求前缀；修改时须同步验证协议与提示词测试。
     @model_input_boundary
     async def read_evidence(
         self,
@@ -300,9 +238,11 @@ class ForegroundTools:
         max_chars: int | None,
         version: int | None,
     ) -> ToolDelivery:
-        """构造不可拆的正文/媒体候选，有限回执始终定位原页而非下一页。"""
         self.check()
-        page = await self.evidence.read_evidence(id, level, cursor, max_chars, version)
+        limit = self.page_chars if max_chars is None else min(max_chars, self.page_chars)
+        page = await self.store.read_evidence(
+            id, level=level, cursor=cursor, max_chars=limit, version=version
+        )
         snapshot = page.snapshot
         item = {
             "id": snapshot.evidence_id,
@@ -314,7 +254,6 @@ class ForegroundTools:
             "valid": snapshot.valid,
             "media": snapshot.media,
         }
-        # 页长约束作用于真实交付正文，不能再把 snapshot.text 全文塞回元数据。
         payload = {
             "item": item,
             "derived": False,
@@ -331,15 +270,13 @@ class ForegroundTools:
             selected = tuple(
                 media for media in page.snapshot.media if media.media_id in page.slice.media_ids
             )
-            blocks.extend(await self.ports.media_blocks(selected))
+            blocks.extend(await self._media_blocks(selected))
         return ToolDelivery(
             ToolResult(content=tuple(blocks)),
             evidence_fallback(page, cursor=cursor),
             presented_calls=presented_evidence_calls(page),
         )
 
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 登记当前工具完整结果，直接调用 read_evidence 仍返回取得的原页。
     @model_input_boundary
     async def _deliver_evidence(
         self,
@@ -357,17 +294,6 @@ class ForegroundTools:
             return proposal.result
         return self.delivery.stage(context.call, proposal)
 
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 为未来的约定、关怀或承诺保存定时唤醒计划。
-    #
-    # Args:
-    #     id: 当前工具定位的认识、原文或计划身份。
-    #     due: 明确安排的到期 Unix 时间戳（秒）。
-    #     reason: 供后续核对的明确处置原因。
-    #     evidence: 结束计划或确认事实所依据的实际证据文本。
-    #
-    # Note:
-    #     到期后调度器将主动唤起前台，使你能守时履行对用户的承诺与提醒。口头约定在此落入计划。
     @model_input_boundary
     async def plan_wakeup(self, id: str, due: float, reason: str, evidence: str) -> str:
         """为未来的约定、关怀或承诺保存定时唤醒计划。
@@ -377,41 +303,13 @@ class ForegroundTools:
         result = await self.store.plan_wakeup(
             WakeupPlan(id=id, due=due, reason=reason, evidence=evidence)
         )
-        self.ports.wakeup_committed()
+        self._wakeup_committed()
         return result.model_dump_json()
 
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 以真实行动事实与闭环证据关闭已履行的计划，守护信任，告别口头应付。
-    #
-    # Args:
-    #     id: 当前工具定位的认识、原文或计划身份。
-    #     outcome: 此次操作的真实结论，不由期望效果推断成功。
-    #     evidence: 结束计划或确认事实所依据的实际证据文本。
     @model_input_boundary
     async def resolve_plan(self, id: str, outcome: str, evidence: str) -> str:
         """以真实行动事实与闭环证据关闭已履行的计划，守护信任，告别口头应付。"""
         self.check()
         result = await self.store.resolve_plan(id, outcome, evidence)
-        self.ports.wakeup_committed()
-        return result.model_dump_json()
-
-    # 维护者契约（工具说明参与模型请求，保持下方 docstring 原文）。
-    # 审阅独立反思提出的监管意见并记录回应。
-    #
-    # Args:
-    #     id: 当前工具定位的认识、原文或计划身份。
-    #     decision: 本次对监管意见的明确回应选择。
-    #     reason: 供后续核对的明确处置原因。
-    #
-    # Note:
-    #     decision 使用 accept（接受）、partial（部分接受）或 reject（拒绝）。
-    #     说明充分理由，促使主体在自我审视与复盘中持续成长。回应不成为新的客观事实证明。
-    @model_input_boundary
-    async def respond_supervision(self, id: str, decision: str, reason: str) -> str:
-        """审阅独立反思提出的监管意见并记录回应。
-        decision 使用 accept（接受）、partial（部分接受）或 reject（拒绝）。
-        说明充分理由，促使主体在自我审视与复盘中持续成长。回应不成为新的客观事实证明。
-        """
-        self.check()
-        result = await self.store.respond_supervision(id, decision, reason)
+        self._wakeup_committed()
         return result.model_dump_json()

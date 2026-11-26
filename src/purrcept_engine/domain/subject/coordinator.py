@@ -1,14 +1,4 @@
-"""刺激的唯一调度者：合批、提交收件箱、采用判断、唤醒与抢占。
-
-主脑和注意模型都是被调用方。协调者最多持有一个前台调用和一个注意调用，
-等待模型时仍响应输入提交。唤醒意图存在权威库，任务完成通知只促使重新查询。
-
-收件箱遵循最高级统一原则：observe 留下的输入不自行触发主脑；一旦出现唤醒
-级刺激（注意判为 wake/urgent，或可信高价值输入），整个收件箱随之交给主脑。
-主脑空闲时由这里原子取作新一轮输入；主脑忙碌时由前台轮次在 Core 请求边界
-自行并入（ForegroundService.absorb），协调者只负责尽快把刺激推进到唤醒级。
-urgent 仍抢占模型尚未看到它的旧生成。
-"""
+"""统一刺激协调者：合批、睡眠策略、专用注意评估、前台唤醒与紧急抢占。"""
 
 from __future__ import annotations
 
@@ -26,21 +16,19 @@ from purrcept_engine.serialization import encode
 if TYPE_CHECKING:
     from purrcept_engine.domain.subject.service import SubjectService
 
+_logger = logging.getLogger(__name__)
+
+_LEVEL_LABELS = {
+    "observe": "observe（留存收件箱）",
+    "wake": "wake（唤醒主脑）",
+    "urgent": "urgent（紧急抢占）",
+}
+
 
 class StimulusCoordinator:
-    """由 SubjectService 创建并关闭的唯一刺激调度流程。
-
-    Note:
-        同一事件循环串行采用状态。模型等待在独立的有限任务中进行；输入积压
-        仍受 Store 接管额度限制，不为每条刺激创建模型任务或内存等待对象。
-    """
+    """单主体的刺激收件箱调度循环，最多并发持有一个前台轮次和一个注意判断任务。"""
 
     def __init__(self, runtime: SubjectService) -> None:
-        """借用同一主体状态和资源所有权。
-
-        Args:
-            runtime: 当前主体实例，不跨实例共享调度状态。
-        """
         self.runtime = runtime
         self.foreground: asyncio.Task[None] | None = None
         self.evaluation: asyncio.Task[AttentionResult] | None = None
@@ -53,22 +41,13 @@ class StimulusCoordinator:
         self.batch_deadline = 0.0
 
     async def run(self) -> None:
-        """持续协调输入；前台每次完成后由这里检查持久唤醒请求。
-
-        Raises:
-            Exception: 内部或权威故障保持原型，由主体锁存并停止新派发。
-
-        Note:
-            关闭只取消本所有者的调用；实际行动和真实回执仍由执行器收尾。
-        """
+        """持续协调刺激合批、睡眠策略、主动思考、注意判断与前台唤醒。"""
         try:
             while True:
                 self.runtime.check()
                 self.runtime.proactive.changed.clear()
                 revision = self.runtime.store.change_revision
 
-                # 休息事实与普通输入仅记历史同事务采用。先于任何迟到注意结果，
-                # 避免上床前的 wake/urgent 在睡眠期间重新唤起主脑。
                 rest = await self.runtime.commit(
                     self.runtime.store.apply_sleep_policy(self.runtime.attention_owner)
                 )
@@ -92,14 +71,11 @@ class StimulusCoordinator:
                     self.foreground.result()
                     self.foreground = None
 
-                # 高价值输入先把当前缓存整批提交。即使唯一注意调用仍在等待，
-                # 保底唤醒也必须立刻持久化，不能被模型延迟挡住。
+                # 高价值输入立即整批提交并保底唤醒，不被注意模型延迟阻塞。
                 priority = await self.runtime.store.staged_inputs("priority", limit=1)
                 if priority:
                     records = await self.runtime.store.buffered_inputs()
                     expected = await self.runtime.processing(records)
-                    # 接管事务也可因刚上床而结案普通输入。查询原文与读取版本之间
-                    # 可以失效，须重新取批，不能把终态作为合法缓存提交或锁存故障。
                     if (
                         not expected
                         or any(item.stage not in ("attention", "priority") for item in expected)
@@ -113,9 +89,6 @@ class StimulusCoordinator:
                         if any(item.stage != "foreground" for item in submitted):
                             continue
                         observed = self.runtime.session.generation
-                        # VAD 起音只报告停播，不能借高优先路径间接抢占生成。
-                        # 有其他高价值内容时才判断整批是否紧急；最终语音内容
-                        # 是独立输入，仍可按其实际语义触发正常升级。
                         has_upgrade_input = any(
                             not record.context.speech_started
                             and (record.context.minimum_wake or record.context.interrupt_generation)
@@ -136,8 +109,7 @@ class StimulusCoordinator:
                             )
                     continue
 
-                # 取批先于异步材料组装，claimed 在同一事务消耗唤醒资格。取批范围
-                # 是整个收件箱；本轮开始后出现的唤醒级刺激由前台在请求边界并入。
+                # 前台空闲且存在唤醒级刺激时，原子取走整个收件箱启动新一轮主脑思考。
                 if self.foreground is None:
                     ready = await self.runtime.store.staged_inputs("foreground", limit=1)
                     if ready:
@@ -154,9 +126,7 @@ class StimulusCoordinator:
                             self.foreground.add_done_callback(self.runtime.worker_done)
                         continue
 
-                # 上床所在轮次须先结案，摘要才能取得该会话的空闲版本。领取事实
-                # 持久化，更新休息时长、模型失败或重启均不重复触发同一次睡眠。
-                # 独立有限任务不阻塞高优先输入；摘要安装仍复查会话 idle/CAS。
+                # 睡眠期间利用前台空闲机会触发一次历史摘要压缩。
                 if (
                     rest is not None
                     and not rest.history_compaction_claimed
@@ -172,8 +142,6 @@ class StimulusCoordinator:
                         self.compaction.add_done_callback(self.runtime.worker_done)
                     continue
 
-                # 定时检查先于下一次普通注意取批，持续背景流量不能饿死主脑。
-                # 到期可越过仍在等待的注意调用；取批版本 CAS 拒绝其迟到判断。
                 remaining = await self.runtime.proactive.tick(
                     foreground_busy=self.foreground is not None,
                     attention_busy=self.evaluation is not None,
@@ -181,6 +149,7 @@ class StimulusCoordinator:
                 )
                 if remaining == 0:
                     continue
+
                 if not sleeping and self.evaluation is None:
                     assessments = await self.runtime.store.minimum_wake_assessments(
                         self.runtime.attention_owner, limit=1
@@ -188,9 +157,6 @@ class StimulusCoordinator:
                     if assessments:
                         assessment = assessments[0]
                         records = await self.records_for(assessment)
-                        # 批次已被前台中途并入、但尚未随请求发给模型时（例如工具仍在
-                        # 执行），升级判断仍有意义：urgent 抢占这一代次，新一轮立即
-                        # 处理被释放的输入。已随请求发出则主脑正在看它，按过期结案。
                         absorbed = self.runtime.session.absorbed_unseen(
                             assessment.observed_generation,
                             tuple(item.input_id for item in assessment.expected),
@@ -215,8 +181,6 @@ class StimulusCoordinator:
                         expected = await self.runtime.processing(records)
                         if any(item.stage != "attention" for item in expected):
                             continue
-                        # 墙钟只在观察到新批次时换算一次，之后用单调时钟等待。
-                        # 后来输入和系统时间回拨都不能刷新已建立的批次期限。
                         if self.batch_anchor != records[0].input_id:
                             self.batch_anchor = records[0].input_id
                             first = expected[0].admitted_at
@@ -251,8 +215,6 @@ class StimulusCoordinator:
                         )
                 await self.wait(revision, seconds=remaining)
         finally:
-            # 生命周期边界：取消观察不能遗失注意后端的实际清理。前台任务同时
-            # 登记在主体上，由 SubjectService 按其取消/结案规则统一等待。
             if self.evaluation is not None:
                 if not self.evaluation.done() and not self.evaluation.cancelling():
                     self.evaluation.cancel()
@@ -263,21 +225,12 @@ class StimulusCoordinator:
                 await asyncio.gather(self.compaction, return_exceptions=True)
 
     async def compact_history(self) -> None:
-        """推进已领取的唯一睡眠维护，任务由主体登记并在关闭时真实收回。"""
         compact = self.runtime.compact_sleep_history
         if compact is None:
             raise RuntimeError("未装配睡眠历史维护。")
         await compact()
 
     async def records_for(self, assessment: MinimumWakeAssessment) -> tuple[InputRecord, ...]:
-        """恢复完整批次原文；缺少已关联证据属于权威故障。
-
-        Args:
-            assessment: 当前宿主登记的冻结批次。
-
-        Returns:
-            与版本快照顺序一致的原始输入。
-        """
         records: list[InputRecord] = []
         for item in assessment.expected:
             record = await self.runtime.store.get_input(item.input_id)
@@ -293,13 +246,6 @@ class StimulusCoordinator:
         *,
         assessment: MinimumWakeAssessment | None = None,
     ) -> None:
-        """在唯一注意槽位启动一次被调用评估，不等待其完成。
-
-        Args:
-            records: 本次评估的完整批次。
-            expected: 采用结果时必须匹配的提交后版本。
-            assessment: 高价值批次的原生成升级资格，普通批次为 None。
-        """
         self.expected = expected
         self.minimum_wake = assessment
         self.observed = (
@@ -307,7 +253,6 @@ class StimulusCoordinator:
         )
 
         async def evaluate() -> AttentionResult:
-            """背景读取也留在调用任务内，避免辅助查询延迟阻塞可信输入交接。"""
             try:
                 background = await self.runtime.attention_context()
                 observed = self.observed
@@ -319,23 +264,13 @@ class StimulusCoordinator:
                     else None,
                 )
             except Exception as error:
-                # 关闭可在调用完成与结果采用之间发生，原始故障必须先锁存。
                 self.runtime.failure_error = self.runtime.failure_error or error
                 raise
 
         self.evaluation = asyncio.create_task(evaluate(), name="subject-attention")
 
     async def adopt(self, result: AttentionResult) -> None:
-        """采用完整批次版本后，才尝试抢占被观察的旧生成。
-
-        Args:
-            result: 被调用评估器返回的真实判断与请求证据。
-
-        Note:
-            高价值分支不能降级；迟到普通判断不能更新已取走的批次或新代次。
-            批次在判断期间被前台中途并入时版本 CAS 必然失败，此时只有整批尚未随
-            请求发给模型，urgent 才继续抢占原代次；已发出则主脑正在处理它。
-        """
+        """按乐观锁版本采用注意结果，必要时触发紧急抢占并同步推送身体表达。"""
         if self.minimum_wake is None:
             applied = await self.runtime.commit(
                 self.runtime.store.decide_inputs(
@@ -359,19 +294,14 @@ class StimulusCoordinator:
                     request_id=result.request_id,
                 )
             )
-        level_labels = {
-            "observe": "observe（留存收件箱）",
-            "wake": "wake（唤醒主脑）",
-            "urgent": "urgent（紧急抢占）",
-        }
         if applied:
             reason_preview = " ".join(result.reason.split())
             if len(reason_preview) > 72:
                 reason_preview = reason_preview[:72] + "…"
-            logging.getLogger(__name__).info(
+            _logger.info(
                 "[注意评估] 批次 %d 条 -> %s | %s",
                 len(self.expected),
-                level_labels.get(result.level, result.level),
+                _LEVEL_LABELS.get(result.level, result.level),
                 reason_preview,
                 extra={"input_count": len(self.expected), "outcome": result.level},
             )
@@ -381,12 +311,8 @@ class StimulusCoordinator:
                 self.observed, tuple(item.input_id for item in self.expected)
             )
         ):
-            logging.getLogger(__name__).info(
-                "[注意抢占] 收到紧急刺激，正在中断第 %d 代旧思考。", self.observed
-            )
+            _logger.info("[注意抢占] 收到紧急刺激，正在中断第 %d 代旧思考。", self.observed)
             self.runtime.session.interrupt(self.observed)
-        # Ordering: 持久化版本检查成功才交给身体。迟到结果不能影响新一轮姿态，
-        # 外围视觉离线也不能阻塞上面的注意提交或抢占。
         if applied and result.expression is not None and self.runtime.expression_sink is not None:
             self.runtime.expression_sink(
                 result.expression,
@@ -395,23 +321,14 @@ class StimulusCoordinator:
             )
 
     async def wait(self, revision: int, *, seconds: float | None) -> None:
-        """同时观察输入、调用完成和批次期限，取消等待不传播给模型调用。
-
-        Args:
-            revision: 查询前读取的存储通知序号。
-            seconds: 普通批次剩余窗口，None 表示没有定时期限。
-        """
         changed = asyncio.create_task(
             self.runtime.store.wait_for_change(revision), name="stimulus-change"
         )
 
         def remember_failure[Result](task: asyncio.Task[Result]) -> None:
-            """等待故障发生时就锁存，不能等取消清理中的下一次 await 才记账。"""
             if not task.cancelled() and (error := task.exception()) is not None:
                 self.runtime.failure_error = self.runtime.failure_error or error
 
-        # 关闭可取消正在归还多个等待者的协调者；回调保证已经发生的原始故障
-        # 不被这个取消覆盖。正常取消没有业务故障，不锁存为 HostStateError。
         changed.add_done_callback(remember_failure)
         options = asyncio.create_task(self.runtime.proactive.changed.wait(), name="subject-options")
         options.add_done_callback(remember_failure)

@@ -1,66 +1,64 @@
-"""FeedbackService 的固定工作流程；共享协调事实只借用同一领域运行时。"""
+"""前台可靠反馈桥接服务：将迟到调用回执、活动反馈与到期唤醒计划投递给主脑。"""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
+from purrcept_engine.domain.subject.feedback_models import FeedbackBridge
 from purrcept_engine.errors import HostStateError
 
 if TYPE_CHECKING:
-    from purrcept_engine.domain.subject.background import BackgroundService
+    from purrcept_engine.domain.subject.service import SubjectService
+
+
+class FeedbackPort(Protocol):
+    """由 Store 实现的前台反馈桥接与计划到期时间查询端口。"""
+
+    async def bridge(self, *, now: float, limit: int = 16) -> FeedbackBridge: ...
+
+    async def next_plan_at(self) -> float | None: ...
 
 
 class FeedbackService:
-    """将真实调用、活动和计划反馈可靠交接给前台与反思。
+    """直接挂载在 SubjectService 上的后台桥接循环，负责投递迟到回执、活动反馈与到期计划。"""
 
-    Note:
-        BackgroundService 创建并持有固定工作任务；同库待办在实际消费者接管
-        后确认。不会以通知丢失重放效果，也不通过事件订阅顺序推进关键步骤。
-    """
-
-    def __init__(self, runtime: BackgroundService) -> None:
-        """借用同一协调状态，不复制会话、生成资格或失败事实。
-
-        Args:
-            runtime: 创建此协作者的领域或执行运行实例，不跨实例共享状态。
-        """
+    def __init__(self, runtime: SubjectService, port: FeedbackPort) -> None:
         self.runtime = runtime
+        self.port = port
         self.task: asyncio.Task[None] | None = None
 
     def start(self) -> asyncio.Task[None]:
-        """创建唯一固定任务并交给运行时汇总关闭。
-
-        Returns:
-            当前所有者持有的工作观察入口，等待取消不等于实际资源已归还。
-
-        Raises:
-            HostStateError: 领域工作器已经启动。
-
-        Note:
-            重复启动明确拒绝。
-        """
+        """启动唯一的反馈桥接后台任务。"""
         if self.task is not None:
-            raise HostStateError("领域工作器已经启动。")
-        self.task = asyncio.create_task(self.bridge(), name="background-feedback")
+            raise HostStateError("反馈桥接工作器已经启动。")
+        self.task = asyncio.create_task(self.run(), name="subject-feedback")
         return self.task
 
-    async def bridge(self) -> None:
-        """独立于反思模型等待交接回执、活动和到期计划。"""
+    async def run(self) -> None:
+        """持续桥接迟到回执、活动反馈与到期计划，空闲时按变更序号和下次计划时刻休眠。"""
         while not self.runtime.closing:
             self.runtime.check()
             revision = self.runtime.store.change_revision
-            result = await self.runtime.commit(self.runtime.feedback.bridge(now=time.time()))
-            for generation in result.urgent_generations:
-                self.runtime.interrupt_foreground(generation)
+            result = await self.runtime.commit(self.port.bridge(now=time.time()))
             if result.changed and not result.blocked:
                 continue
             if result.blocked:
-                # 额度满时自己的 outbox 写通知不是新的重试原因。后续前台结案
-                # 或新的外部提交才唤醒；可靠身份仍保留在同一权威库中。
                 revision = self.runtime.store.change_revision
-            # 反馈只需要计划计时，不能为每次回执执行两个分析任务的队列和额度统计。
-            next_plan_at = await self.runtime.feedback.next_plan_at()
-            seconds = None if next_plan_at is None else max(0, next_plan_at - time.time())
-            await self.runtime.wait(revision, seconds)
+            next_plan_at = await self.port.next_plan_at()
+            seconds = None if next_plan_at is None else max(0.0, next_plan_at - time.time())
+            await self._wait(revision, seconds)
+
+    async def _wait(self, revision: int, seconds: float | None) -> None:
+        changed = asyncio.create_task(
+            self.runtime.store.wait_for_change(revision), name="feedback-change"
+        )
+        try:
+            done, _ = await asyncio.wait((changed,), timeout=seconds)
+            if changed in done:
+                changed.result()
+        finally:
+            if not changed.done():
+                changed.cancel()
+            await asyncio.gather(changed, return_exceptions=True)

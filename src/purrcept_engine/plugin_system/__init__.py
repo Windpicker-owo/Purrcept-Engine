@@ -1,15 +1,12 @@
-"""插件与替换执行器的统一公开契约入口。
-
-工厂只 prepare 纯声明，Host 通过 build/start/stop_inputs/close 取得和收回资源。
-这里只导出领域类型与有限端口，不加载具体插件、SDK、数据库或应用装配，
-也不扫描或注册实现。具体协议的文档拥有调用顺序、取消与所有权契约。
-"""
+"""插件与执行器的统一公开契约入口，集中 re-export 领域类型与受限端口。"""
 
 from purrcept_engine.domain.activities.contracts import (
     ActivityDefinition,
     ActivityDriver,
     ActivityError,
+    ActivityPort,
     ActivityRecovery,
+    ActivityStep,
     DriverAcceptance,
     RecoveryObservation,
 )
@@ -21,11 +18,7 @@ from purrcept_engine.domain.activities.models import (
     CommandKind,
     FeedbackKind,
 )
-from purrcept_engine.domain.activities.port import ActivityPort, ActivityStep
-from purrcept_engine.domain.audio.errors import AudioError
-from purrcept_engine.domain.audio.facts import make_fact
-from purrcept_engine.domain.audio.models import AudioFact
-from purrcept_engine.domain.audio.ports import AudioPort
+from purrcept_engine.domain.audio import AudioError, AudioFact, AudioPort, make_fact
 from purrcept_engine.domain.evidence.models import (
     EvidenceInputError,
     EvidencePage,
@@ -37,7 +30,14 @@ from purrcept_engine.domain.execution.catalog import (
     Catalog,
     ObjectDeclaration,
 )
-from purrcept_engine.domain.execution.models import ActionRecord, CallRecord, CallResultRecord
+from purrcept_engine.domain.execution.models import (
+    ActionRecord,
+    CallRecord,
+    CallResultRecord,
+    ExecutionBusy,
+    ExecutionClosed,
+    ExecutionLimitError,
+)
 from purrcept_engine.domain.execution.ports import ActionExecutor, ExecutionJournal
 from purrcept_engine.domain.execution.providers import (
     CallContext,
@@ -78,10 +78,10 @@ from purrcept_engine.domain.time.models import (
 )
 from purrcept_engine.domain.time.ports import TimePort
 from purrcept_engine.domain.time.scheduling import parse_alarm_at, resolve_timezone
-from purrcept_engine.plugin_system.audio_port import AudioOutputPort
-from purrcept_engine.plugin_system.body import BodyIntent
-from purrcept_engine.plugin_system.body_port import BodyPort
 from purrcept_engine.plugin_system.contracts import (
+    AudioOutputPort,
+    BodyIntent,
+    BodyPort,
     EvidencePort,
     InputPort,
     LateResultPort,
@@ -90,9 +90,16 @@ from purrcept_engine.plugin_system.contracts import (
     PluginFactory,
     PluginPorts,
     PluginRuntime,
+    SpeechCaption,
     typed_factory,
 )
-from purrcept_engine.plugin_system.panels import DevicePanel, PanelControl, PreviewFrame
+from purrcept_engine.plugin_system.panels import (
+    DevicePanel,
+    PairingOperation,
+    PanelControl,
+    PhonePairing,
+    PreviewFrame,
+)
 from purrcept_engine.values import JsonObject, JsonValue
 
 __all__ = [
@@ -135,7 +142,10 @@ __all__ = [
     "EvidencePage",
     "EvidencePort",
     "EvidenceSnapshot",
+    "ExecutionBusy",
+    "ExecutionClosed",
     "ExecutionJournal",
+    "ExecutionLimitError",
     "ExecutionSettings",
     "ExpressionAssessment",
     "ExpressionSink",
@@ -161,7 +171,9 @@ __all__ = [
     "NotebookRequirement",
     "NotebookStore",
     "ObjectDeclaration",
+    "PairingOperation",
     "PanelControl",
+    "PhonePairing",
     "PluginBlueprint",
     "PluginFactory",
     "PluginPorts",
@@ -170,6 +182,7 @@ __all__ = [
     "RecoveryObservation",
     "RestChange",
     "RestState",
+    "SpeechCaption",
     "StickerError",
     "StickerLibrary",
     "StickerRecord",

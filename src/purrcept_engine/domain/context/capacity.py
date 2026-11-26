@@ -1,41 +1,368 @@
-"""以已确认输入用量和新增材料估算核验完整请求容量。
-
-应用只声明窗口与输出上限；每次派发前提交真实 SDK 布局的完整材料。
-usage 复用同用途、端点及 SDK 布局的实际输入前缀；缺失基线或前缀重写时，
-token_estimation 以固定启发式分别估算文字、图片尺寸和音频时长，不按模型
-选择规则，不把媒体 base64 算成文本。assess_capacity 为历史维护返回可超额
-结论，check_capacity 在派发前执行硬性预算检查；本模块不裁剪材料或发起网络。
-原始 JSON 的字节编码仅用于完整性校验和材料指纹，不能代表媒体上下文占用。
-"""
+"""多模态 token 启发式估算、服务端输入用量锚点与完整请求容量核验。"""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
+import io
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Protocol, cast
 
-from purrcept_engine.domain.context.token_estimation import estimate_tokens
-from purrcept_engine.domain.context.usage import UsageMeter
+from PIL import Image, UnidentifiedImageError
+from purrcept_core.models import DecisionRequest, DecisionResponse, ModelRequest, ModelResponse
+
+from purrcept_engine.domain.model_requests.models import RequestEvidence
+from purrcept_engine.domain.model_requests.service import prepare_off_loop
 from purrcept_engine.errors import EngineError
 from purrcept_engine.serialization import encode
-from purrcept_engine.values import decode_object
+from purrcept_engine.values import JsonObject, decode_object
+
+ENGINE_STATE_REMINDER_KEY = "engine.committed_state"
+
+_IMAGE_TILE_SIZE = 512
+_IMAGE_BASE_TOKENS = 256
+_IMAGE_TILE_TOKENS = 256
+_REMOTE_IMAGE_TOKENS = 2048
+_AUDIO_TOKENS_PER_SECOND = 32
+
+
+# ---------------------------------------------------------------------------
+# 多模态 token 启发式估算
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(payload: Mapping[str, object]) -> int:
+    """使用统一的文本/图片分块/音频时长启发式估算已编译 SDK 请求的输入 token 数。"""
+    request = dict(payload)
+    media_tokens = 0
+    for field in ("messages", "input"):
+        if field in request:
+            request[field], tokens = _project_messages(request[field])
+            media_tokens += tokens
+
+    text = encode(request)
+    ascii_characters = sum(character.isascii() for character in text)
+    other_characters = len(text) - ascii_characters
+    text_tokens = math.ceil(ascii_characters / 4) + other_characters
+    return text_tokens + media_tokens
+
+
+def _project_messages(value: object) -> tuple[object, int]:
+    if isinstance(value, str):
+        return value, 0
+    if not isinstance(value, list):
+        raise ValueError("SDK 请求的消息或输入结构无效。")
+    messages: list[object] = []
+    tokens = 0
+    for raw in cast(list[object], value):
+        message = dict(_as_object(raw))
+        content = message.get("content")
+        if isinstance(content, list):
+            parts: list[object] = []
+            for raw_part in cast(list[object], content):
+                part, measured = _project_part(_as_object(raw_part))
+                parts.append(part)
+                tokens += measured
+            message["content"] = parts
+        elif content is not None and not isinstance(content, str):
+            raise ValueError("SDK 消息内容结构无效。")
+        messages.append(message)
+    return messages, tokens
+
+
+def _project_part(part: Mapping[str, object]) -> tuple[dict[str, object], int]:
+    projected = dict(part)
+    kind = part.get("type")
+    if kind in ("text", "input_text") and isinstance(part.get("text"), str):
+        return projected, 0
+    if kind == "image_url":
+        image = dict(_as_object(part.get("image_url")))
+        tokens = _image_tokens(image.get("url"))
+        image["url"] = ""
+        projected["image_url"] = image
+        return projected, tokens
+    if kind == "input_image":
+        tokens = _image_tokens(part.get("image_url"))
+        projected["image_url"] = ""
+        return projected, tokens
+    if kind == "input_audio":
+        audio = dict(_as_object(part.get("input_audio")))
+        tokens = _audio_tokens(_decode_base64(audio.get("data")))
+        projected["input_audio"] = {"data": ""}
+        return projected, tokens
+    raise ValueError("SDK 内容没有可估算的文字、图片或音频表示。")
+
+
+def _as_object(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ValueError("SDK 消息或媒体结构无效。")
+    return cast(Mapping[str, object], value)
+
+
+def _decode_base64(value: object) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise ValueError("内联媒体缺少内容。")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("内联媒体的 base64 编码无效。") from error
+    if not data:
+        raise ValueError("内联媒体不能为空。")
+    return data
+
+
+def _image_tokens(url: object) -> int:
+    if not isinstance(url, str):
+        raise ValueError("图片缺少 URL 表示。")
+    if url.startswith(("https://", "http://")):
+        return _REMOTE_IMAGE_TOKENS
+    if not url.startswith("data:image/") or ";base64," not in url:
+        raise ValueError("图片必须是内联数据或 HTTP(S) 引用。")
+    data = _decode_base64(url.split(";base64,", 1)[1])
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            frames = getattr(image, "n_frames", 1)
+            image.verify()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        SyntaxError,
+        Image.DecompressionBombError,
+    ) as error:
+        raise ValueError("内联图片损坏或无法读取尺寸。") from error
+    tiles = math.ceil(width / _IMAGE_TILE_SIZE) * math.ceil(height / _IMAGE_TILE_SIZE)
+    return (_IMAGE_BASE_TOKENS + tiles * _IMAGE_TILE_TOKENS) * frames
+
+
+def _audio_tokens(data: bytes) -> int:
+    import av
+    from av.error import FFmpegError
+
+    try:
+        with av.open(io.BytesIO(data), mode="r", options={"protocol_whitelist": ""}) as container:
+            if not container.streams.audio:
+                raise ValueError("媒体不包含可解码音频。")
+            duration = sum(frame.samples / frame.sample_rate for frame in container.decode(audio=0))
+    except (FFmpegError, OSError, ZeroDivisionError) as error:
+        raise ValueError("音频无法解码为有效时长。") from error
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("音频时长必须是有限正数。")
+    return math.ceil(duration * _AUDIO_TOKENS_PER_SECOND)
+
+
+# ---------------------------------------------------------------------------
+# 服务端输入用量锚点（UsageMeter）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class UsageAnchor:
+    """最近一次成功请求的真实输入 token 用量及其静态前缀指纹。"""
+
+    request_id: str
+    compiler: str
+    static_digest: str
+    field: str
+    prefix: tuple[str, ...]
+    input_tokens: int
+    history_digest: str | None = None
+    tail_tokens: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.request_id or not self.compiler or self.field not in ("messages", "input"):
+            raise ValueError("用量锚点身份或协议无效。")
+        if isinstance(self.input_tokens, bool) or self.input_tokens <= 0:
+            raise ValueError("用量锚点必须来自正的实际输入用量。")
+        if (
+            isinstance(self.tail_tokens, bool)
+            or not isinstance(self.tail_tokens, int)
+            or self.tail_tokens < 0
+        ):
+            raise ValueError("动态尾部估算必须为非负整数。")
+        digests = (self.static_digest, *self.prefix)
+        if self.history_digest is not None:
+            digests = (*digests, self.history_digest)
+        if any(
+            len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest)
+            for digest in digests
+        ):
+            raise ValueError("用量锚点摘要损坏。")
+
+
+class UsageStore(Protocol):
+    """用量锚点持久化端口，由 Store 实现。"""
+
+    async def get_usage_anchor(self, binding: str) -> UsageAnchor | None: ...
+
+    async def put_usage_anchor(self, binding: str, anchor: UsageAnchor) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class UsageEstimate:
+    """结合已知输入锚点与增量估算得到的容量规划结果。"""
+
+    input_tokens: int
+    observed_tokens: int = 0
+    new_tokens: int = 0
+    request_id: str | None = None
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(encode(value).encode("utf-8")).hexdigest()
+
+
+def history_fingerprint(checkpoint_json: str | None) -> str | None:
+    """计算已提交检查点 JSON 的 SHA-256 指纹，供历史摘要触发匹配使用。"""
+    return (
+        hashlib.sha256(checkpoint_json.encode("utf-8")).hexdigest()
+        if checkpoint_json is not None
+        else None
+    )
+
+
+def _layout(payload: JsonObject) -> tuple[str, str, tuple[str, ...]]:
+    field = "messages" if "messages" in payload else "input"
+    raw = payload.get(field)
+    messages = raw if isinstance(raw, list) else [raw]
+    prefix: list[str] = []
+    for message in messages:
+        if isinstance(message, dict):
+            cleaned = {key: value for key, value in message.items() if key != "cache_control"}
+            content = cleaned.get("content")
+            if isinstance(content, list):
+                cleaned["content"] = [
+                    {key: value for key, value in part.items() if key != "cache_control"}
+                    if isinstance(part, dict)
+                    else part
+                    for part in content
+                ]
+            prefix.append(_digest(cleaned))
+        else:
+            prefix.append(_digest(message))
+    static = {
+        key: value
+        for key, value in payload.items()
+        if key not in (field, "max_tokens", "max_completion_tokens", "stream", "stream_options")
+    }
+    tools = static.get("tools")
+    if isinstance(tools, list):
+        static["tools"] = [
+            {key: value for key, value in tool.items() if key != "cache_control"}
+            if isinstance(tool, dict)
+            else tool
+            for tool in tools
+        ]
+    return field, _digest(static), tuple(prefix)
+
+
+class UsageMeter:
+    """按用途和模型端点隔离的输入用量锚点管理器。"""
+
+    def __init__(
+        self, store: UsageStore, binding: str, compiler: str, anchor: UsageAnchor | None
+    ) -> None:
+        self.store, self.binding, self.compiler = store, binding, compiler
+        self.anchor = anchor if anchor is None or anchor.compiler == compiler else None
+
+    def estimate(self, payload: JsonObject) -> UsageEstimate:
+        """前缀匹配时沿用真实输入用量并累加净增量，否则重新全量启发式估算。"""
+        anchor = self.anchor
+        field, static, prefix = _layout(payload)
+        if (
+            anchor is not None
+            and anchor.prefix
+            and field == anchor.field
+            and static == anchor.static_digest
+            and prefix[: len(anchor.prefix)] == anchor.prefix
+        ):
+            raw = payload[field]
+            if isinstance(raw, list):
+                added = raw[len(anchor.prefix) :]
+                new_tokens = (estimate_tokens({field: added}) if added else 0) - anchor.tail_tokens
+                return UsageEstimate(
+                    max(1, anchor.input_tokens + new_tokens),
+                    anchor.input_tokens,
+                    new_tokens,
+                    anchor.request_id,
+                )
+            return UsageEstimate(anchor.input_tokens, anchor.input_tokens, 0, anchor.request_id)
+        estimated = estimate_tokens(payload)
+        return UsageEstimate(estimated, new_tokens=estimated)
+
+    def history_input_tokens(self, payload: JsonObject, checkpoint_json: str | None) -> int | None:
+        """查询同一静态布局与历史检查点的最近真实输入 token 数。"""
+        anchor = self.anchor
+        if anchor is None or anchor.history_digest is None:
+            return None
+        field, static, _ = _layout(payload)
+        if (
+            field != anchor.field
+            or static != anchor.static_digest
+            or history_fingerprint(checkpoint_json) != anchor.history_digest
+        ):
+            return None
+        return anchor.input_tokens
+
+    async def observe(
+        self,
+        evidence: RequestEvidence,
+        request: ModelRequest | DecisionRequest,
+        response: ModelResponse | DecisionResponse,
+    ) -> None:
+        """在请求成功落盘后保存新的服务端输入 token 锚点。"""
+        if response.usage is None or response.usage.input_tokens == 0:
+            return
+
+        def freeze() -> UsageAnchor:
+            if evidence.materials_json is None:
+                raise ValueError("用量观察只能使用当前成功请求的完整材料。")
+            payload = decode_object(evidence.materials_json.encode("utf-8"))["payload"]
+            if not isinstance(payload, dict):
+                raise TypeError("用量锚点缺少完整 SDK payload。")
+            field, static, prefix = _layout(payload)
+            has_tail = isinstance(request, ModelRequest) and any(
+                reminder.key == ENGINE_STATE_REMINDER_KEY for reminder in request.reminders
+            )
+            stable = prefix[:-1] if has_tail else prefix
+            raw_messages = payload[field]
+            if has_tail and not isinstance(raw_messages, list):
+                raise TypeError("动态尾部只能出现在 SDK 消息列表中。")
+            tail_tokens = (
+                estimate_tokens({field: raw_messages[-1:]})
+                if has_tail and isinstance(raw_messages, list)
+                else 0
+            )
+            assert response.usage is not None
+            history_digest = request.metadata.get("engine.history_digest")
+            return UsageAnchor(
+                evidence.request_id,
+                evidence.compiler,
+                static,
+                field,
+                stable,
+                response.usage.input_tokens,
+                history_digest if isinstance(history_digest, str) else None,
+                tail_tokens,
+            )
+
+        anchor = await prepare_off_loop(freeze)
+        await self.store.put_usage_anchor(self.binding, anchor)
+        self.anchor = anchor
+
+
+# ---------------------------------------------------------------------------
+# 请求容量声明与预算校验
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class GenerationCapacity:
-    """配置声明的共享窗口与实际输出上限，不由模型名推断。
-
-    Attributes:
-        context_window: 模型显式声明的共享上下文窗口容量。
-        max_output_tokens: 模型明确允许的最大输出 token 数。
-        input_limit: 可选的独立输入参考上限，与共享窗口预算取较小值。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        input_limit 可表达独立输入上限；存在时与扣输出并预留后的共享窗口取较小值。
-    """
+    """生成模型的上下文窗口、最大输出与可选独立输入上限声明。"""
 
     context_window: int
     max_output_tokens: int
@@ -44,11 +371,7 @@ class GenerationCapacity:
 
 @dataclass(frozen=True, slots=True)
 class DecisionCapacity:
-    """专用判断协议的明确输入上限，没有生成采样或输出预算。
-
-    Attributes:
-        input_limit: 专用判断协议明确允许的输入容量。
-    """
+    """专用判断模型的输入容量上限声明。"""
 
     input_limit: int
 
@@ -58,25 +381,7 @@ CapacityDeclaration = GenerationCapacity | DecisionCapacity
 
 @dataclass(frozen=True, slots=True)
 class CapacityEstimate:
-    """完整容量规划值，分别说明实际输入基线和新 payload 的估算。
-
-    Attributes:
-        input_units: 完整请求的参考输入占用，不能冒充服务端 usage。
-        method: 内置估算方法的版本标识。
-        scope: 此估算实际覆盖的材料范围，不代表服务端 usage。
-        unit: 估算采用的参考计数单位。
-        usage_request_id: 可复用前缀实际用量的请求身份；None 表示没有已知基线。
-        observed_input_tokens: 服务端确认的旧输入总量，缓存命中不另行相加。
-        new_input_units: 新消息及动态尾部替换的净增量，可因尾部缩小而为负；没有基线时为 None。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        input_units 是实际基线加增量估算，不能作为整份新请求的服务端 usage。
-        没有匹配锚点时，文本与媒体采用同一内置
-        估算器，媒体编码大小不参与正文计数；系数不依赖模型名，也不承诺是任意
-        Provider 实际占用的误差上界。请求的 SHA-256 仍覆盖完整原始材料。
-    """
+    """完整请求的输入估算值、计量方法及可选的服务端锚点详情。"""
 
     input_units: int
     method: str
@@ -88,11 +393,6 @@ class CapacityEstimate:
 
     @property
     def policy(self) -> str:
-        """返回可比较的规划策略，实际输入基线与新布局估算属于同一内置策略。
-
-        摘要重写前缀会使实际用量锚点不再匹配，前后数据来源因此可以不同；
-        两者仍使用同一 token 单位、增量公式和输入分母。未知方法不合并策略。
-        """
         if self.method in ("multimodal-heuristic-v1", "provider-usage-plus-delta-v1"):
             return "builtin-multimodal-v1"
         return self.method
@@ -100,15 +400,7 @@ class CapacityEstimate:
 
 @dataclass(frozen=True, slots=True)
 class CapacityAssessment:
-    """完整请求的不可变计量结论，触发阈值与目标均使用 input_budget 分母。
-
-    Attributes:
-        estimate: 当前完整请求的计量结果与适用范围。
-        input_budget: 扣除输出与预留空间后的实际输入预算。
-        maintenance_due: 当前占用是否达到历史维护触发比例。
-        target_met: 当前占用是否已满足摘要维护目标比例。
-        payload_sha256: 完整实际 payload 的内容摘要，用于关联计量材料。
-    """
+    """完整请求的容量评估结论，包含预算分母、摘要触发标记与材料 SHA-256。"""
 
     estimate: CapacityEstimate
     input_budget: int
@@ -118,17 +410,15 @@ class CapacityAssessment:
 
     @property
     def ratio(self) -> float:
-        """返回明确分母下的本地比例，不能当作远端模型占用率。"""
         return self.estimate.input_units / self.input_budget
 
     @property
     def within_budget(self) -> bool:
-        """只有完整材料的参考估算不超过输入额度时才具备派发容量。"""
         return self.estimate.input_units <= self.input_budget
 
 
 class CapacityError(EngineError):
-    """请求材料无法估算或超过容量，携带明确原因而不是返回零占用。"""
+    """请求材料无法估算、输出参数越界或超出输入预算错误。"""
 
     def __init__(
         self,
@@ -137,13 +427,6 @@ class CapacityError(EngineError):
         code: str,
         assessment: CapacityAssessment | None = None,
     ) -> None:
-        """保留可查询的失败原因与已有结论，不包含凭据或完整模型正文。
-
-        Args:
-            message: 对调用方公开的原因或错误说明。
-            code: 供调用方分类处理的稳定错误码。
-            assessment: 已取得并需按原版本核验的判断结果。
-        """
         super().__init__(message)
         self.code = code
         self.assessment = assessment
@@ -158,27 +441,7 @@ def assess_capacity(
     target: float = 0.5,
     usage: UsageMeter | None = None,
 ) -> CapacityAssessment:
-    """计量完整候选，允许返回超额结论供维护使用。
-
-    Args:
-        payload: 按真实 SDK 布局编译的完整公开请求，包含消息、工具 schema 和媒体表示。
-        declaration: 待绑定或计量的不可变声明。
-        reserve_fraction: 从输入容量中扣除的预留比例。 默认 0.1。
-        trigger: 触发摘要维护的输入预算占用比例。 默认 0.8。
-        target: 摘要维护后期望达到的输入预算占用比例。 默认 0.5。
-        usage: 当前用途的已确认输入锚点；None 时整份新布局使用内置估算。
-
-    Returns:
-        对完整请求的参考占用、输入预算、阈值和材料指纹。
-
-    Raises:
-        ValueError: 参数值或组合不满足本入口的明确约束，错误正文指出具体字段。
-        CapacityError: 输出上限不符合声明、请求不是有限 JSON，或媒体无法取得有效依据。
-
-    Note:
-        输入分母在扣除输出后预留，再与独立输入上限取更严格值。预警阈值不是
-        停止线，0.5 目标也不是摘要安装硬门槛；实际派发使用 check_capacity。
-    """
+    """评估完整 SDK 请求的输入容量与摘要维护阈值（允许返回超额结论）。"""
     if not 0 <= reserve_fraction < 1 or not 0 < target < trigger < 1:
         raise ValueError("容量余量及摘要阈值关系无效。")
     _positive(
@@ -202,8 +465,6 @@ def assess_capacity(
             or not 0 < completion_output <= declaration.max_output_tokens
         ):
             raise CapacityError("请求级输出参数超过模型声明。", code="output_limit")
-        # 相同模型配置可被注意/摘要借用较小的实际输出额度。配置是允许上限，
-        # 完整请求里的已映射输出才占本次共享窗口；不能把256输出当4096预留。
         output_reserve = max(actual_output, completion_output or actual_output)
         available = declaration.context_window - output_reserve
         if available <= 0:
@@ -223,8 +484,6 @@ def assess_capacity(
         raise CapacityError(
             "实际 SDK 请求不能表示为完整有限 JSON。", code="invalid_payload"
         ) from error
-    # 指纹必须覆盖原始媒体；估算只在独立副本中剥离编码数据，不能把
-    # 降低估算成本误写成实际请求裁剪，或让相同尺寸/时长随压缩率变化。
     try:
         measured = usage.estimate(decode_object(encoded)) if usage is not None else None
         input_tokens = measured.input_tokens if measured is not None else estimate_tokens(payload)
@@ -257,25 +516,7 @@ def check_capacity(
     target: float = 0.5,
     usage: UsageMeter | None = None,
 ) -> CapacityAssessment:
-    """真正派发前核验完整材料。
-
-    Args:
-        payload: 按真实 SDK 布局编译的完整公开请求，包含消息、工具 schema 和媒体表示。
-        declaration: 待绑定或计量的不可变声明。
-        reserve_fraction: 从输入容量中扣除的预留比例。 默认 0.1。
-        trigger: 触发摘要维护的输入预算占用比例。 默认 0.8。
-        target: 摘要维护后期望达到的输入预算占用比例。 默认 0.5。
-        usage: 当前用途的已确认输入锚点；None 时整份新布局使用内置估算。
-
-    Returns:
-        对完整请求的参考占用、输入预算、阈值和材料指纹。
-
-    Raises:
-        CapacityError: 完整请求超额、输出声明无效、材料无法估算或不是有限 JSON。
-
-    Note:
-        超额明确拒绝，不删历史或工具后重发。
-    """
+    """派发前硬性校验请求容量，超出输入预算时抛出 CapacityError(code='over_capacity')。"""
     result = assess_capacity(
         payload,
         declaration,

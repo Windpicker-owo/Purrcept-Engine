@@ -1,4 +1,49 @@
-"""提供活动控制、驱动契约与唯一状态提交的领域命名空间。
+"""后台活动领域模块导出。"""
 
-具体值、端口与服务从所属模块导入；导入此包不取得资源或启动工作任务。
-"""
+from purrcept_engine.domain.activities.contracts import (
+    ActivityDefinition,
+    ActivityDriver,
+    ActivityError,
+    ActivityInvoker,
+    ActivityPort,
+    ActivityRecovery,
+    ActivityStep,
+    ActivityStore,
+    DriverAcceptance,
+    RecoveryObservation,
+)
+from purrcept_engine.domain.activities.models import (
+    TERMINAL_STATES,
+    ActivityCommand,
+    ActivityFeedback,
+    ActivityRecord,
+    ActivityState,
+    CommandCause,
+    CommandKind,
+    CommandStatus,
+    FeedbackKind,
+)
+from purrcept_engine.domain.activities.service import ActivityService
+
+__all__ = [
+    "TERMINAL_STATES",
+    "ActivityCommand",
+    "ActivityDefinition",
+    "ActivityDriver",
+    "ActivityError",
+    "ActivityFeedback",
+    "ActivityInvoker",
+    "ActivityPort",
+    "ActivityRecord",
+    "ActivityRecovery",
+    "ActivityService",
+    "ActivityState",
+    "ActivityStep",
+    "ActivityStore",
+    "CommandCause",
+    "CommandKind",
+    "CommandStatus",
+    "DriverAcceptance",
+    "FeedbackKind",
+    "RecoveryObservation",
+]

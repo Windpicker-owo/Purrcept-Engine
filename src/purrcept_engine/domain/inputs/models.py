@@ -1,8 +1,4 @@
-"""定义外部输入的来源、原文、媒体与正式接管凭证。
-
-输入插件构造提交值，宿主同事务保存原文与待处理关系后返回 Admission。
-本模块只约束不可变数据，不调度注意、不回复或控制播放。
-"""
+"""外部输入的来源标识、原文、媒体附件与接管记录模型。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -38,24 +34,7 @@ def _aware(value: datetime, field: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class InputSource:
-    """由接入方提供来源范围，不把不同通道的发送者合并。
-
-    Attributes:
-        adapter_id: 外部输入适配器的稳定身份。
-        account_id: 当前接入账号的原生身份。
-        conversation_id: 原生会话身份，跨通道不据此猜测同一用户。
-        event_kind: 原生来源事件的类别，参与可靠去重。
-        native_event_id: 平台给出的原生事件身份；None 表示缺少可靠去重依据。
-        sender_id: 已知时保存的原生发送方身份。
-        display_name: 来源的展示名称，不用于权限或稳定身份判断。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        原生事件身份的去重范围由适配器实例、账号、会话和事件类别共同确定。
-        没有可靠原生 ID 时应传 ``None``；存储为每次接收创建独立身份，无法承诺
-        跨连接重放去重。显示名与发送者 ID 保存发生事实，不参与权限判断。
-    """
+    """外部输入的来源标识，用于按通道与原生事件 ID 去重。"""
 
     adapter_id: str
     account_id: str
@@ -66,7 +45,6 @@ class InputSource:
     display_name: str | None = None
 
     def __post_init__(self) -> None:
-        """在接入边界核验来源身份；显示名不提供身份认证。"""
         _nonempty(self.adapter_id, "adapter_id")
         _nonempty(self.account_id, "account_id")
         _nonempty(self.conversation_id, "conversation_id")
@@ -78,26 +56,13 @@ class InputSource:
 
 @dataclass(frozen=True, slots=True)
 class MediaAsset:
-    """提交方交接的完整媒体字节，不接受仍可修改的缓冲区。
-
-    Attributes:
-        content: 本次明确写入的完整正文。
-        media_type: 完整媒体字节实际使用的 MIME 类型。
-        name: 此次素材携带的可选文件名称，不参与内容摘要身份。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        内容摘要用于同库 BLOB 去重；媒体类型和名称属于这次引用，而不是摘要的
-        全局属性。相同字节出现在不同输入中仍分别计入逻辑积压额度。
-    """
+    """随输入或能力传入的完整媒体字节与 MIME 类型。"""
 
     content: bytes
     media_type: str
     name: str | None = None
 
     def __post_init__(self) -> None:
-        """确认完整字节的不可变所有权及引用信息。"""
         if not isinstance(self.content, bytes):
             raise ValueError("content 必须是不可变 bytes。")
         _nonempty(self.media_type, "media_type")
@@ -106,29 +71,7 @@ class MediaAsset:
 
 @dataclass(frozen=True, slots=True)
 class InputContext:
-    """接入方确认的关系与程序信号，正文不能自行授予这些标记。
-
-    Attributes:
-        details_json: 原生来源附加字段的严格 JSON 编码。
-        minimum_wake: 直接唤起所建立的最低 WAKE 事实或对应升级判断资格。
-        interrupt_generation: 此可信接入信号是否要求撤销观察到的旧生成代次。
-        speech_started: 真实捕获的停音及下一次思考通知信号，不授予生成抢占资格。
-        missing_materials: 本次原文或媒体尚缺的具体材料说明。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        details_json 保存平台原生的 @、回复与会话关系，不建立人员权限。最低
-        唤起只要求前台处理；interrupt_generation 请求核对当前代次后抢占，
-        speech_started 表示已达到配置阈值的 VAD 信号，只要求音频停播和保底
-        唤醒主脑下一次思考；它优先于同时携带的 interrupt_generation，不直接抢占，
-        也不单凭起音建立紧急升级判断。语音转写接续沿用来源关联，不能再次
-        伪造 speech_started；最终内容仍按普通高价值输入规则判断。
-
-        InputSubmission.with_content 将提供方的来源与有序内容布局保存在现有 JSON
-        扩展的保留键中；媒体字节仍进入同次提交的 media，不重复编码到 JSON。
-        布局随原文一起接管、计量和重放，不改变存储信封格式。
-    """
+    """接入层提供的扩展元信息与调度信号（最低唤醒、抢占代次、起音打断与缺失材料说明）。"""
 
     details_json: str = "{}"
     minimum_wake: bool = False
@@ -137,7 +80,6 @@ class InputContext:
     missing_materials: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """在可信接入边界冻结有限 JSON 关系，拒绝非对象及伪布尔值。"""
         if not isinstance(self.details_json, str):
             raise ValueError("details_json 必须是 JSON 对象文本。")
         details = decode_object(self.details_json.encode("utf-8"))
@@ -156,11 +98,7 @@ class InputContext:
 
     @property
     def presentation(self) -> InputPresentation | None:
-        """取得提供方已冻结的来源和顺序布局；未声明时返回 None。
-
-        Note:
-            只读已校验的保留键，不根据正文形状或插件身份猜测展示格式。
-        """
+        """读取已冻结的内容展示布局；未提供时返回 None。"""
         details = decode_object(self.details_json.encode("utf-8"))
         if PRESENTATION_KEY not in details:
             return None
@@ -169,22 +107,7 @@ class InputContext:
 
 @dataclass(frozen=True, slots=True)
 class InputSubmission:
-    """一次接管的发生事实；接收时间不改变原生重放的内容身份。
-
-    Attributes:
-        source: 含适配器、账号、会话和原生事件身份的可信来源。
-        text: 本次明确传输、输入或呈现的完整文本。
-        occurred_at: 原始事实实际发生的 Unix 时间戳（秒）。
-        received_at: 此事实实际接收的时刻。
-        media: 已接管媒体的引用集合，展开时必须取得原始 BLOB。
-        context: 宿主或 Core 注入的可信调用上下文，不由模型自行填写。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        两个时间均须带时区，存储规范化为 UTC。正文允许为空以表示纯媒体输入；
-        媒体元组保留接入方提供的顺序。对象创建完成后可安全交给数据库线程。
-    """
+    """一次待接管的外部输入提交包，包含来源、原文、带时区时间、媒体与上下文信号。"""
 
     source: InputSource
     text: str
@@ -194,7 +117,6 @@ class InputSubmission:
     context: InputContext = InputContext()
 
     def __post_init__(self) -> None:
-        """校验接管信封，确保传给数据库线程的事实不可变且带时区。"""
         if not isinstance(self.source, InputSource):
             raise ValueError("source 必须是 InputSource。")
         if not isinstance(self.context, InputContext):
@@ -216,25 +138,7 @@ class InputSubmission:
                 raise ValueError("输入展示必须准确引用本次提交的全部附件。")
 
     def with_content(self, source: str, blocks: Sequence[InputBlock]) -> "InputSubmission":
-        """冻结提供方已渲染的有序 Core 内容块，保留文字与媒体的交错位置。
-
-        Args:
-            source: 用于分组和追踪的非空单行来源，例如 me.phone.qq 或 microphone。
-            blocks: 按原始语义排列的 TextBlock、ImageBlock、AudioBlock 序列；图片/音频
-                必须携带不可变原生字节，不能用 URL 代替已取得媒体。
-
-        Returns:
-            原文、来源和可信信号保持原值的新提交；媒体字节进入 media，有序布局只保存
-            文字、附件索引和原始 alt_text。已有相同媒体复用，名称不会因布局而丢失。
-
-        Raises:
-            ValueError: 来源、块种类或媒体源无效，或有已接管附件未出现在新布局中。
-
-        Note:
-            在正式接管前调用；序列立即冻结，之后修改调用方的列表不影响提交。
-            宿主只增加来源、输入身份和缺口 TextBlock，不重写这些块的正文或顺序。
-            原生字节不进入 JSON，重复引用同一附件的位置仍保留；重放沿用第一次布局。
-        """
+        """将有序文字/图片/音频块冻结为展示布局，并把原生字节并入 media 元组。"""
         if not isinstance(blocks, (tuple, list)) or not blocks:
             raise ValueError("输入内容必须是非空的块序列。")
         assets = list(self.media)
@@ -278,15 +182,9 @@ class InputSubmission:
         return replace(self, media=tuple(assets), context=context)
 
 
-# 维护者属性契约（此 dataclass 也被嵌入 Pydantic schema，保留类说明）。
-# Attributes:
-#     media_id: 完整媒体字节的内容摘要，供同库读取和完整性核验。
-#     media_type: 这些完整字节实际使用的 MIME 类型。
-#     byte_length: 原始内容的完整字节数。
-#     name: 本次引用携带的可选文件名称，不参与内容身份。
 @dataclass(frozen=True, slots=True)
 class MediaReference:
-    """权威媒体的内容摘要与本次输入中的引用信息。"""
+    """已入库媒体的内容摘要与引用元信息。"""
 
     media_id: str
     media_type: str
@@ -296,12 +194,7 @@ class MediaReference:
 
 @dataclass(frozen=True, slots=True)
 class Admission:
-    """原文和待办已提交的确认；重复原生输入沿用第一次接管身份。
-
-    Attributes:
-        input_id: 正式接管返回的输入身份，用于关联原文与后续处理。
-        duplicate: 是否复用了相同原生来源身份的首次接管记录。
-    """
+    """输入提交落库后的确认凭证；重复原生事件返回首次 input_id 并标记 duplicate=True。"""
 
     input_id: str
     duplicate: bool
@@ -310,25 +203,7 @@ class Admission:
 
 @dataclass(frozen=True, slots=True)
 class InputRecord:
-    """原文、来源和当前处置状态的查询快照。
-
-    Attributes:
-        input_id: 正式接管返回的输入身份，用于关联原文与后续处理。
-        source: 含适配器、账号、会话和原生事件身份的可信来源。
-        text: 本次明确传输、输入或呈现的完整文本。
-        occurred_at: 原始事实实际发生的 Unix 时间戳（秒）。
-        received_at: 此事实实际接收的时刻。
-        media: 已接管媒体的引用集合，展开时必须取得原始 BLOB。
-        state: 当前所有者持有的状态或待提交状态值。
-        logical_bytes: 本次操作占用的逻辑载荷字节数，用于接管前背压。
-        context: 宿主或 Core 注入的可信调用上下文，不由模型自行填写。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        ``processed`` 只说明存储收到明确处置提交，不证明模型理解、实际回复或
-        外部效果。媒体正文按引用另行读取；查询和读取待办不会改变处置状态。
-    """
+    """已接管输入的持久化查询快照。"""
 
     input_id: str
     source: InputSource
