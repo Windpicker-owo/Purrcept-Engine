@@ -70,7 +70,7 @@ export function Reviews({ client, state, selected, go, workspace }: {
   }
 
   return <>
-    <PageHeading title="行为审查">阅读当时的输入与实际行动，再留下评价。未提交的留言会在本页保留。</PageHeading>
+    <PageHeading title="行为审查">阅读当时的输入与实际行动，再留下评价。提交后的评价会直接反馈给主脑，未提交的留言会在本页保留。</PageHeading>
     <div className="review-workspace" data-selected={selected !== null}>
       <div className="review-list" ref={listRef}>
         <fieldset className="toolbar"><legend>评价对象</legend>
@@ -132,7 +132,7 @@ export function ReviewDetail({ client, state, actionId, workspace }: { client: P
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [client, actionId, instance, refresh, resultState]);
-  const disabled = !state.online ? "本机服务暂时不在线。" : state.snapshot?.phase !== "running" || !state.snapshot.authority_available ? "宿主当前不能接管评价。"
+  const disabled = !state.online ? "本机服务暂时不在线。" : state.snapshot?.phase !== "running" || !state.snapshot.authority_available ? "引擎当前无法保存评价。"
     : data === null || loading ? "请先取得完整审查材料。" : error !== null ? "请先刷新审查材料。" : ["running", "started", "prepared"].includes(data.target.state) ? "请等待行动结束，再刷新材料。" : pending ? "请先确认上一条评价是否保存。" : rating === null ? "请选择好或坏。" : undefined;
   async function submit(): Promise<void> {
     if (disabled !== undefined || data === null || rating === null || sending) return;
@@ -180,7 +180,7 @@ export function ReviewDetail({ client, state, actionId, workspace }: { client: P
         <Button type="submit" variant="primary" loading={sending} disabledReason={disabled}>提交评价</Button>
       </form>
       {entry ? <div role="status">
-        {entry.result?.error ?? entry.error ?? (data.feedback.some((f) => f.request_id === entry.request.request_id) ? "评价已保存，已加入主脑与反思的可靠待办。" : "正在确认评价是否保存。")}
+        {entry.result?.error ?? entry.error ?? (data.feedback.some((f) => f.request_id === entry.request.request_id) ? "评价已保存，你的反馈将直接传达给主脑。" : "正在确认评价是否保存。")}
         {entry.unresolved ? <div className="actions"><Button variant="ghost" disabledReason={!state.online ? "本机服务暂时不在线。" : undefined} onClick={() => void client.observe(entry.request.request_id)}>查询原评价</Button><Button variant="ghost" loading={entry.sending} disabledReason={!state.online ? "本机服务暂时不在线。" : undefined} onClick={() => void client.retry(entry.request.request_id)}>原样重传</Button></div> : null}
       </div> : null}
       <section><h3>评价记录（最近 32 条）</h3>{data.feedback.length === 0 ? <p className="muted">还没有人工评价。</p> : data.feedback.map((f) => <article key={f.evidence_id} className="call-item"><p><strong>{f.rating === "good" ? "好" : "坏"}</strong> · {time(f.created_at)}</p><p className="review-comment reading-text">{f.comment || "未留言"}</p>{f.revision !== data.revision ? <p className="muted">这条评价针对之前的回执版本。</p> : null}</article>)}</section>

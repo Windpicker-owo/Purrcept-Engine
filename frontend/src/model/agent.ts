@@ -61,7 +61,6 @@ export function agentView(snapshot: Snapshot | null, online: boolean, attention:
   const waiting = snapshot.pending_inputs.filter((item) => item.stage !== "processed" && item.stage !== "failed" && item.stage !== "submitted").reduce((sum, item) => sum + item.count, 0);
   if (waiting > 0) return { state: "perceiving", headline: `收到 ${waiting} 条新消息`, detail: "正在判断要不要回应。", focus: null };
   if (listening) return { state: "perceiving", headline: "正在听", detail: "收音已开启。", focus: null };
-  if (snapshot.behavior_review?.busy) return { state: "reasoning", headline: "正在回顾近期互动", detail: "行为评审独立运行，新的消息仍可处理。", focus: null };
   if (Object.values(snapshot.notebooks).some((item) => item.state === "running")) return { state: "reasoning", headline: "正在回顾和整理记忆", detail: "Notebook 正在整理亲笔记录，不影响她回应新消息。", focus: null };
   const forUser = attention.filter((item) => item.needsUser);
   if (forUser.length > 0) return { state: "waiting-user", headline: `有 ${forUser.length} 件事需要你看一下`, detail: forUser[0]?.title ?? "", focus: "attention" };

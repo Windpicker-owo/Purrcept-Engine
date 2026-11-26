@@ -21,6 +21,8 @@ import {
   parseLive2DPreferencesView,
   parseNotebookFile,
   parseNotebooksOverview,
+  parseStorageCleanResult,
+  parseStorageStats,
   parseStudioStatus,
   parseVoiceProfileEnvelope,
   type ChatFeed,
@@ -29,6 +31,8 @@ import {
   type Live2DPreferencesView,
   type NotebookFileContent,
   type NotebooksOverview,
+  type StorageCleanResult,
+  type StorageStats,
   type StudioStatus,
   type VisualSavePayload,
   type VoiceProfileData,
@@ -162,6 +166,17 @@ export class PanelClient {
     return await responseJson(res);
   }
 
+  private async adminDelete(path: string, timeoutMs = 15000): Promise<unknown> {
+    const token = await this.ensureToken();
+    const res = await this.fetcher(this.apiPath(path), {
+      method: "DELETE",
+      cache: "no-store",
+      headers: { "X-Purrcept-Token": token },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return await responseJson(res);
+  }
+
   /** 对话调试台接口。 */
   chatFeed = async (limit = 40): Promise<ChatFeed> =>
     parseChatFeed(await responseJson(await this.get(`/api/chat?limit=${limit}`)));
@@ -183,6 +198,13 @@ export class PanelClient {
 
   saveRawConfig = async (revision: string, rawToml: string): Promise<ConfigView> =>
     parseConfigView(await this.adminJsonPost("/api/config", { mode: "raw", revision, raw_toml: rawToml }));
+
+  /** 存储健康与在线清理接口。 */
+  storageStats = async (): Promise<StorageStats> =>
+    parseStorageStats(await responseJson(await this.get("/api/storage/stats")));
+
+  cleanStorage = async (): Promise<StorageCleanResult> =>
+    parseStorageCleanResult(await this.adminJsonPost("/api/storage/clean", {}, 45000));
 
   /** 记忆手账接口。 */
   listNotebooks = async (): Promise<NotebooksOverview> =>
@@ -215,6 +237,43 @@ export class PanelClient {
       throw new ContractError("notebook.save");
     }
     return { saved: true, revision: res.revision, updated_at: res.updated_at, path: res.path };
+  };
+
+  deleteNote = async (instance: string, path: string): Promise<{ ok: boolean; instance: string; path: string }> => {
+    const res = await this.adminDelete(
+      `/api/notebooks/file?instance=${encodeURIComponent(instance)}&path=${encodeURIComponent(path)}`,
+    );
+    if (typeof res !== "object" || res === null || !("ok" in res) || res.ok !== true) {
+      throw new ContractError("notebook.delete");
+    }
+    return {
+      ok: true,
+      instance: "instance" in res && typeof res.instance === "string" ? res.instance : instance,
+      path: "path" in res && typeof res.path === "string" ? res.path : path,
+    };
+  };
+
+  renameNote = async (
+    instance: string,
+    path: string,
+    newPath: string,
+  ): Promise<{ ok: boolean; instance: string; path: string }> => {
+    const res = await this.adminJsonPost("/api/notebooks/rename", { instance, path, new_path: newPath });
+    if (
+      typeof res !== "object" ||
+      res === null ||
+      !("ok" in res) ||
+      res.ok !== true ||
+      !("path" in res) ||
+      typeof res.path !== "string"
+    ) {
+      throw new ContractError("notebook.rename");
+    }
+    return {
+      ok: true,
+      instance: "instance" in res && typeof res.instance === "string" ? res.instance : instance,
+      path: res.path,
+    };
   };
 
   /** 内嵌声线调音室与 Live2D 表演接口。 */

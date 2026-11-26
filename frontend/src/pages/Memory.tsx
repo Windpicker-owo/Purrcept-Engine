@@ -1,12 +1,13 @@
 /**
  * 暖调记忆手账工作台（Cozy Notebook 场域）：
- * 动态读取配置的 Bot 角色名（未配置时使用通用标题），搭配滑块分类标签与书页切换微动效。
+ * 支持浏览、全文搜索、新建、编辑、重命名/移动、删除手账，提供未保存离开确认与安全富文本 Markdown 预览。
  */
-import { useEffect, useMemo, useState, type FormEvent, type ReactElement } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Button, Feedback, Field, transitions } from "@purrcept/cel";
+import { Button, Dialog, Feedback, Field, transitions } from "@purrcept/cel";
 import type { PanelClient } from "../client";
 import type { NotebookFileContent, NotebookFileSummary, NotebooksOverview } from "../model/admin";
+import { parseInlineMarkdown, parseNotebookMarkdown, type InlineNode } from "../model/markdown";
 import type { Route } from "../model/routes";
 import { EmptyState, FilterPill, PageHeading, relative, Section } from "../ui/common";
 
@@ -41,108 +42,40 @@ function inferCategoryFromPath(path: string): NotebookFileSummary["category"] {
   return "notes";
 }
 
-interface ParsedMarkdown {
-  readonly meta: readonly [string, string][];
-  readonly blocks: readonly (
-    | { readonly kind: "h1" | "h2" | "h3" | "p" | "quote"; readonly text: string }
-    | { readonly kind: "list"; readonly items: readonly string[] }
-    | { readonly kind: "code"; readonly text: string }
-  )[];
+function renderInlineNodes(nodes: readonly InlineNode[], prefix: string): ReactNode {
+  return nodes.map((node, index) => {
+    const key = `${prefix}-${index}`;
+    switch (node.kind) {
+      case "text":
+        return <Fragment key={key}>{node.text}</Fragment>;
+      case "code":
+        return (
+          <code key={key} className="notebook-inline-code">
+            {node.text}
+          </code>
+        );
+      case "bold":
+        return <strong key={key}>{renderInlineNodes(node.children, key)}</strong>;
+      case "italic":
+        return <em key={key}>{renderInlineNodes(node.children, key)}</em>;
+      case "strike":
+        return <del key={key}>{renderInlineNodes(node.children, key)}</del>;
+      case "link":
+        return node.external ? (
+          <a key={key} href={node.href} target="_blank" rel="noopener noreferrer">
+            {node.label}
+          </a>
+        ) : (
+          <a key={key} href={node.href}>
+            {node.label}
+          </a>
+        );
+    }
+  });
 }
 
-function parseNotebookMarkdown(source: string): ParsedMarkdown {
-  let body = source.replace(/\r\n/g, "\n");
-  const meta: [string, string][] = [];
-
-  if (body.startsWith("---\n")) {
-    const end = body.indexOf("\n---\n", 4);
-    if (end !== -1) {
-      const front = body.slice(4, end).split("\n");
-      for (const rawLine of front) {
-        const sep = rawLine.indexOf(":");
-        if (sep > 0) {
-          const k = rawLine.slice(0, sep).trim();
-          const v = rawLine.slice(sep + 1).trim().replace(/^["']|["']$/g, "");
-          if (k && v) meta.push([k, v]);
-        }
-      }
-      body = body.slice(end + 5);
-    }
-  }
-
-  const lines = body.split("\n");
-  const blocks: (
-    | { readonly kind: "h1" | "h2" | "h3" | "p" | "quote"; readonly text: string }
-    | { readonly kind: "list"; readonly items: readonly string[] }
-    | { readonly kind: "code"; readonly text: string }
-  )[] = [];
-
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
-    const trimmed = line.trim();
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith("```")) {
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
-        codeLines.push(lines[i] ?? "");
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push({ kind: "code", text: codeLines.join("\n") });
-      continue;
-    }
-    if (trimmed.startsWith("# ")) {
-      blocks.push({ kind: "h1", text: trimmed.slice(2).trim() });
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith("## ")) {
-      blocks.push({ kind: "h2", text: trimmed.slice(3).trim() });
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith("### ")) {
-      blocks.push({ kind: "h3", text: trimmed.slice(4).trim() });
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith(">")) {
-      const quotes: string[] = [];
-      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
-        quotes.push((lines[i] ?? "").trim().replace(/^>\s?/, ""));
-        i++;
-      }
-      blocks.push({ kind: "quote", text: quotes.join("\n") });
-      continue;
-    }
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*+]\s+/.test((lines[i] ?? "").trim())) {
-        items.push((lines[i] ?? "").trim().replace(/^[-*+]\s+/, ""));
-        i++;
-      }
-      blocks.push({ kind: "list", items });
-      continue;
-    }
-    const para: string[] = [trimmed];
-    i++;
-    while (
-      i < lines.length &&
-      (lines[i] ?? "").trim() !== "" &&
-      !/^(#{1,3}\s|```|>|[-*+]\s+)/.test((lines[i] ?? "").trim())
-    ) {
-      para.push((lines[i] ?? "").trim());
-      i++;
-    }
-    blocks.push({ kind: "p", text: para.join(" ") });
-  }
-
-  return { meta, blocks };
+function InlineText({ text, id }: { text: string; id: string }): ReactElement {
+  return <>{renderInlineNodes(parseInlineMarkdown(text), id)}</>;
 }
 
 export function Memory({
@@ -168,8 +101,17 @@ export function Memory({
   const [newPath, setNewPath] = useState("journal/today.md");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [renameDialogOpen, setRenameDialogOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState("");
+  const [unsavedConfirm, setUnsavedConfirm] = useState<{ label: string; proceed: () => void } | null>(null);
+
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
 
   const loadList = async (): Promise<void> => {
     setLoading(true);
@@ -190,6 +132,16 @@ export function Memory({
   useEffect(() => {
     void loadList();
   }, [client]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   const currentInstance =
     overview?.instances.find((item) => item.instance_id === instanceId) ?? overview?.instances[0] ?? null;
@@ -216,6 +168,21 @@ export function Memory({
       active = false;
     };
   }, [selected, currentInstance?.instance_id, client]);
+
+  const confirmLeaveIfDirty = (label: string, action: () => void): void => {
+    if (!dirtyRef.current) {
+      action();
+      return;
+    }
+    setUnsavedConfirm({
+      label,
+      proceed: () => {
+        setUnsavedConfirm(null);
+        setDirty(false);
+        action();
+      },
+    });
+  };
 
   const handleSave = async (event?: FormEvent): Promise<void> => {
     event?.preventDefault();
@@ -252,14 +219,63 @@ export function Memory({
     }
   };
 
-  const startNewNote = (): void => {
-    const today = new Date().toISOString().slice(0, 10);
-    setCreating(true);
-    setMode("edit");
-    setNewPath(`journal/${today}.md`);
-    setDraftContent(`# ${today} 日常随笔\n\n记录今天值得留下的片段——\n`);
-    setDirty(true);
+  const handleDelete = async (): Promise<void> => {
+    if (!currentInstance || !activeFile || mutating) return;
+    setMutating(true);
+    setError(null);
     setNotice(null);
+    try {
+      const deletedPath = activeFile.path;
+      await client.deleteNote(currentInstance.instance_id, deletedPath);
+      setDeleteDialogOpen(false);
+      setActiveFile(null);
+      setDraftContent("");
+      setDirty(false);
+      setCreating(false);
+      setNotice(`已删除手账：${deletedPath}`);
+      await loadList();
+      go({ page: "memory", id: null });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "删除笔记失败。");
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleRename = async (): Promise<void> => {
+    if (!currentInstance || !activeFile || mutating) return;
+    const nextPath = renameTarget.trim();
+    if (!nextPath || nextPath === activeFile.path) {
+      setRenameDialogOpen(false);
+      return;
+    }
+    setMutating(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.renameNote(currentInstance.instance_id, activeFile.path, nextPath);
+      setRenameDialogOpen(false);
+      setActiveFile({ ...activeFile, path: res.path });
+      setNotice(`已重命名并移动至：${res.path}`);
+      await loadList();
+      go({ page: "memory", id: res.path });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "重命名或移动笔记失败。");
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const startNewNote = (): void => {
+    confirmLeaveIfDirty("新建随笔", () => {
+      const today = new Date().toISOString().slice(0, 10);
+      setCreating(true);
+      setMode("edit");
+      setNewPath(`journal/${today}.md`);
+      setDraftContent(`# ${today} 日常随笔\n\n记录今天值得留下的片段——\n`);
+      setDirty(true);
+      setNotice(null);
+    });
   };
 
   const files = (currentInstance?.files ?? []).filter((f) => {
@@ -288,6 +304,31 @@ export function Memory({
         title={resolvedBot ? `${resolvedBot}的记忆与手账本` : "记忆与技能手账本"}
         aside={
           <div className="actions">
+            {overview && overview.instances.length > 1 ? (
+              <Field label="当前笔记本">
+                {(control) => (
+                  <select
+                    {...control}
+                    value={currentInstance?.instance_id ?? ""}
+                    onChange={(e) => {
+                      const nextInst = e.target.value;
+                      confirmLeaveIfDirty("切换笔记本", () => {
+                        setInstanceId(nextInst);
+                        setActiveFile(null);
+                        setCreating(false);
+                        go({ page: "memory", id: null });
+                      });
+                    }}
+                  >
+                    {overview.instances.map((inst) => (
+                      <option key={inst.instance_id} value={inst.instance_id}>
+                        {inst.instance_id}（{inst.root_dir}/）
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </Field>
+            ) : null}
             <Button variant="secondary" onClick={() => void loadList()} loading={loading}>
               刷新手账
             </Button>
@@ -363,8 +404,19 @@ export function Memory({
                 surface="notebook"
                 eyebrow="INDEX // 手账目录"
                 title={currentInstance ? `手账夹：${currentInstance.root_dir}/` : "手账目录"}
-                aside={<span className="notebook-count">{files.length} 篇</span>}
+                aside={
+                  <span className="notebook-count">
+                    {currentInstance?.truncated
+                      ? `已载入 ${files.length} / 共 ${currentInstance.total_files} 篇`
+                      : `${files.length} 篇`}
+                  </span>
+                }
               >
+                {currentInstance?.truncated ? (
+                  <p className="notebook-truncation-note" role="status">
+                    当前目录共有 {currentInstance.total_files} 篇手账，列表仅展示最近更新的前 {currentInstance.files.length} 篇。
+                  </p>
+                ) : null}
                 {files.length === 0 ? (
                   <div className="notebook-empty">
                     <p className="notebook-warm-note">
@@ -381,7 +433,10 @@ export function Memory({
                           type="button"
                           className="notebook-entry pc-focusable"
                           aria-current={isCurrent ? "true" : undefined}
-                          onClick={() => go({ page: "memory", id: file.path })}
+                          onClick={() => {
+                            if (isCurrent) return;
+                            confirmLeaveIfDirty(`打开 ${file.path}`, () => go({ page: "memory", id: file.path }));
+                          }}
                         >
                           <div className="notebook-entry-top">
                             <span className="note-sticker" data-category={file.category}>
@@ -414,7 +469,7 @@ export function Memory({
                         {creating
                           ? "新页草稿 · 尚未落盘"
                           : activeFile
-                            ? `最近落笔：${relative(activeFile.updated_at, now)}`
+                            ? `${dirty ? "有未保存修改 · " : ""}最近落笔：${relative(activeFile.updated_at, now)}`
                             : ""}
                       </span>
                     </div>
@@ -422,20 +477,40 @@ export function Memory({
                   </div>
 
                   <div className="actions">
-                    {!creating ? (
-                      <Button
-                        variant="secondary"
-                        onClick={() => setMode((m) => (m === "read" ? "edit" : "read"))}
-                      >
-                        {mode === "read" ? "编辑手账源码" : "预览纸面排版"}
-                      </Button>
+                    {!creating && activeFile ? (
+                      <>
+                        <Button
+                          variant="secondary"
+                          onClick={() => setMode((m) => (m === "read" ? "edit" : "read"))}
+                        >
+                          {mode === "read" ? "编辑手账源码" : "预览纸面排版"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabledReason={dirty ? "请先保存当前改动，再重命名或移动。" : undefined}
+                          onClick={() => {
+                            setRenameTarget(activeFile.path);
+                            setRenameDialogOpen(true);
+                          }}
+                        >
+                          重命名 / 移动
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          onClick={() => setDeleteDialogOpen(true)}
+                        >
+                          删除
+                        </Button>
+                      </>
                     ) : null}
                     <Button
                       variant="ghost"
                       onClick={() => {
-                        setCreating(false);
-                        setActiveFile(null);
-                        go({ page: "memory", id: null });
+                        confirmLeaveIfDirty("收起当前手账页", () => {
+                          setCreating(false);
+                          setActiveFile(null);
+                          go({ page: "memory", id: null });
+                        });
                       }}
                     >
                       收起手账页
@@ -462,7 +537,10 @@ export function Memory({
                         {...control}
                         type="text"
                         value={newPath}
-                        onChange={(e) => setNewPath(e.target.value)}
+                        onChange={(e) => {
+                          setNewPath(e.target.value);
+                          setDirty(true);
+                        }}
                       />
                     )}
                   </Field>
@@ -493,25 +571,100 @@ export function Memory({
                       ) : (
                         <article className="notebook-prose">
                           {parsed.blocks.map((block, idx) => {
-                            if (block.kind === "h1") return <h3 key={idx} className="notebook-h1">{block.text}</h3>;
-                            if (block.kind === "h2") return <h4 key={idx} className="notebook-h2">{block.text}</h4>;
-                            if (block.kind === "h3") return <h5 key={idx} className="notebook-h3">{block.text}</h5>;
+                            if (block.kind === "h1") {
+                              return (
+                                <h3 key={idx} className="notebook-h1">
+                                  <InlineText text={block.text} id={`h1-${idx}`} />
+                                </h3>
+                              );
+                            }
+                            if (block.kind === "h2") {
+                              return (
+                                <h4 key={idx} className="notebook-h2">
+                                  <InlineText text={block.text} id={`h2-${idx}`} />
+                                </h4>
+                              );
+                            }
+                            if (block.kind === "h3" || block.kind === "h4") {
+                              return (
+                                <h5 key={idx} className="notebook-h3">
+                                  <InlineText text={block.text} id={`h3-${idx}`} />
+                                </h5>
+                              );
+                            }
+                            if (block.kind === "hr") {
+                              return <hr key={idx} className="notebook-hr" />;
+                            }
                             if (block.kind === "quote") {
-                              return <blockquote key={idx} className="notebook-quote">{block.text}</blockquote>;
+                              return (
+                                <blockquote key={idx} className="notebook-quote">
+                                  {block.text.split("\n").map((line, lineIdx) => (
+                                    <p key={lineIdx}>
+                                      <InlineText text={line} id={`q-${idx}-${lineIdx}`} />
+                                    </p>
+                                  ))}
+                                </blockquote>
+                              );
                             }
                             if (block.kind === "list") {
-                              return (
+                              return block.ordered ? (
+                                <ol key={idx} className="notebook-ul">
+                                  {block.items.map((item, j) => (
+                                    <li key={j}>
+                                      <InlineText text={item} id={`ol-${idx}-${j}`} />
+                                    </li>
+                                  ))}
+                                </ol>
+                              ) : (
                                 <ul key={idx} className="notebook-ul">
                                   {block.items.map((item, j) => (
-                                    <li key={j}>{item}</li>
+                                    <li key={j}>
+                                      <InlineText text={item} id={`ul-${idx}-${j}`} />
+                                    </li>
                                   ))}
                                 </ul>
                               );
                             }
                             if (block.kind === "code") {
-                              return <pre key={idx} className="notebook-code">{block.text}</pre>;
+                              return (
+                                <pre key={idx} className="notebook-code">
+                                  <code>{block.text}</code>
+                                </pre>
+                              );
                             }
-                            return <p key={idx}>{block.text}</p>;
+                            if (block.kind === "table") {
+                              return (
+                                <div key={idx} className="notebook-table-wrap">
+                                  <table className="notebook-table">
+                                    <thead>
+                                      <tr>
+                                        {block.headers.map((head, cIdx) => (
+                                          <th key={cIdx} scope="col">
+                                            <InlineText text={head} id={`th-${idx}-${cIdx}`} />
+                                          </th>
+                                        ))}
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {block.rows.map((row, rIdx) => (
+                                        <tr key={rIdx}>
+                                          {row.map((cell, cIdx) => (
+                                            <td key={cIdx}>
+                                              <InlineText text={cell} id={`td-${idx}-${rIdx}-${cIdx}`} />
+                                            </td>
+                                          ))}
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              );
+                            }
+                            return (
+                              <p key={idx}>
+                                <InlineText text={block.text} id={`p-${idx}`} />
+                              </p>
+                            );
                           })}
                         </article>
                       )}
@@ -547,6 +700,82 @@ export function Memory({
           </div>
         </>
       )}
+
+      <Dialog
+        open={deleteDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setDeleteDialogOpen(false);
+        }}
+        title="确认删除这篇手账？"
+        description={`将从本地笔记本目录中永久删除「${activeFile?.path ?? ""}」，删除后无法撤销。`}
+        actions={
+          <>
+            <Button variant="secondary" disabledReason={mutating ? "正在处理。" : undefined} onClick={() => setDeleteDialogOpen(false)}>
+              取消
+            </Button>
+            <Button loading={mutating} onClick={() => void handleDelete()}>
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        <p className="muted">删除后该笔记将不再出现在记忆检索与手账列表中。</p>
+      </Dialog>
+
+      <Dialog
+        open={renameDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setRenameDialogOpen(false);
+        }}
+        title="重命名或移动手账"
+        description={`原路径：${activeFile?.path ?? ""}`}
+        actions={
+          <>
+            <Button variant="secondary" disabledReason={mutating ? "正在处理。" : undefined} onClick={() => setRenameDialogOpen(false)}>
+              取消
+            </Button>
+            <Button
+              loading={mutating}
+              disabledReason={!renameTarget.trim() ? "请输入新的手账路径。" : undefined}
+              onClick={() => void handleRename()}
+            >
+              确认移动
+            </Button>
+          </>
+        }
+      >
+        <Field label="新路径（相对笔记本根目录，须以 .md 或 .markdown 结尾）" description="支持调整子目录，如 memory/preferences.md 或 journal/2026-11-27.md">
+          {(control) => (
+            <input
+              {...control}
+              type="text"
+              value={renameTarget}
+              onChange={(e) => setRenameTarget(e.target.value)}
+            />
+          )}
+        </Field>
+      </Dialog>
+
+      <Dialog
+        open={unsavedConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setUnsavedConfirm(null);
+        }}
+        title="有尚未保存的手账改动"
+        description={`你正在「${unsavedConfirm?.label ?? "切换页面"}」，继续操作会丢弃当前尚未保存的修改。`}
+        actions={
+          <>
+            <Button variant="secondary" onClick={() => setUnsavedConfirm(null)}>
+              继续编辑
+            </Button>
+            <Button onClick={() => unsavedConfirm?.proceed()}>
+              丢弃改动并离开
+            </Button>
+          </>
+        }
+      >
+        <p className="muted">如需保留内容，请先取消并点击右上角「保存手账」。</p>
+      </Dialog>
     </>
   );
 }

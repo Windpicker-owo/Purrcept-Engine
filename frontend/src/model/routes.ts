@@ -32,14 +32,14 @@ export interface PageMeta {
 export const PAGES: readonly PageMeta[] = [
   { id: "home", label: "首页", icon: "home", description: "运行概览与快捷入口", rail: true },
   { id: "chat", label: "对话", icon: "person", description: "直接在网页与她聊天调试", rail: true },
+  { id: "reviews", label: "审查", icon: "inbox", description: "行为审查：查看当轮输入与行动并留下评价", rail: true },
   { id: "memory", label: "记忆", icon: "review", description: "浏览与编辑随笔、长期记忆与技能", rail: true },
   { id: "devices", label: "设备", icon: "device", description: "连接、声线调音室与身体表演", rail: true },
-  { id: "activities", label: "活动", icon: "activity", description: "持续进行的目标", rail: true },
-  { id: "timeline", label: "时间线", icon: "timeline", description: "近期行动与操作回执", rail: true },
-  { id: "reviews", label: "行为审查", icon: "inbox", description: "查看当轮刺激与代码并留下评价", rail: true },
+  { id: "timeline", label: "记录", icon: "timeline", description: "近期行动、控制回执与持续活动", rail: true },
+  { id: "activities", label: "活动", icon: "activity", description: "持续进行的目标", rail: false },
   { id: "attention", label: "待处理", icon: "triangle", description: "需要你留意或核对的事项", rail: false },
-  { id: "model-usage", label: "API 统计", icon: "statistics", description: "流量趋势、平均/P95 延迟与认知回路用量台账", rail: true },
-  { id: "system", label: "设置", icon: "settings", description: "人设、模型、插件配置与系统健康", rail: true },
+  { id: "model-usage", label: "用量", icon: "statistics", description: "模型调用、延迟趋势与 Token 统计", rail: true },
+  { id: "system", label: "设置", icon: "settings", description: "人设、模型、插件配置与存储健康", rail: true },
 ];
 
 export function parseRoute(hash: string): Route {

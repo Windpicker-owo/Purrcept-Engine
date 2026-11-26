@@ -331,3 +331,75 @@ it("主体的请求、控制缓存和恢复状态各自独立", async () => {
   expect(clientFor("miao").getState().entries).toHaveLength(1);
   expect(clientFor("kuri").getState().entries).toHaveLength(0);
 });
+
+it("手账删除/重命名与存储统计/清理携带本机控制令牌并遵循多主体路径", async () => {
+  const seen: { method: string; path: string; token: string | null; body?: string }[] = [];
+  const client = new PanelClient(
+    async (path, init) => {
+      const headers = new Headers(init?.headers);
+      seen.push({
+        method: init?.method ?? "GET",
+        path,
+        token: headers.get("X-Purrcept-Token"),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (path === "/api/subjects/miao/session") return json({ instance_id: "host-1", token: "tok-miao" });
+      if (path.startsWith("/api/subjects/miao/notebooks/file") && init?.method === "DELETE") {
+        return json({ ok: true, instance: "notebook", path: "journal/a.md" });
+      }
+      if (path === "/api/subjects/miao/notebooks/rename") {
+        return json({ ok: true, instance: "notebook", path: "journal/b.md" });
+      }
+      const stats = {
+        db_bytes: 4096,
+        wal_bytes: 0,
+        logical_db_bytes: 4096,
+        freelist_pages: 0,
+        freelist_bytes: 0,
+        media_disk_bytes: 0,
+        media_count: 0,
+        pinned_media_count: 0,
+        debug_trace_bytes: 0,
+        journal_mode: "wal",
+        auto_vacuum: 2,
+        table_counts: {},
+        top_tables: [],
+      };
+      if (path === "/api/subjects/miao/storage/stats") return json(stats);
+      if (path === "/api/subjects/miao/storage/clean") {
+        return json({
+          report: {
+            ran_at: 1,
+            deleted_evidence_items: 0,
+            deleted_evidence_slices: 0,
+            deleted_debug_traces: 0,
+            deleted_debug_trace_bytes: 0,
+            deleted_media_files: 0,
+            deleted_media_bytes: 0,
+            deleted_history_rows: 1,
+            incremental_vacuum_pages: 0,
+            freelist_pages_before: 0,
+            freelist_pages_after: 0,
+            db_bytes_after: 4096,
+            wal_bytes_after: 0,
+            media_disk_bytes_after: 0,
+          },
+          stats,
+        });
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+    memory(),
+    () => "id-1",
+    "miao",
+  );
+  const del = await client.deleteNote("notebook", "journal/a.md");
+  expect(del).toEqual({ ok: true, instance: "notebook", path: "journal/a.md" });
+  const ren = await client.renameNote("notebook", "journal/a.md", "journal/b.md");
+  expect(ren.path).toBe("journal/b.md");
+  const st = await client.storageStats();
+  expect(st.db_bytes).toBe(4096);
+  const cl = await client.cleanStorage();
+  expect(cl.report.deleted_history_rows).toBe(1);
+  expect(seen.filter((s) => s.method !== "GET").every((s) => s.token === "tok-miao")).toBe(true);
+});

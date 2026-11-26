@@ -1,29 +1,28 @@
 /**
  * 本机 HTTP 的展示契约与浏览器恢复边界。
- * 只读取 Host 有限投影；unknown 必须经过形状/有限数值校验后才能进入页面。
- * 状态字符串保留原值，展示层对未认识的状态明确告警，不补成空闲或成功。
+ * 校验服务端返回的 JSON 结构与数值有效性；未识别的状态字符串保留原值并告警。
  */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type ObjectValue = { [key: string]: Json };
 
-/** 当前连续批次的逻辑请求用量与剩余秒数；重试不另占逻辑名额。 */
+/** 当前连续批次的逻辑请求用量与剩余秒数。 */
 export interface Budget { max_requests: number; used_requests: number; remaining_seconds: number }
-/** 前台或反思的独立观察快照，busy 不代表外部行动已归还。 */
+/** 前台主脑会话快照。 */
 export interface Session { scope: string; generation: number; busy: boolean; closing: boolean; budgets: Budget[] }
-/** 主体拥有的运行期开关；时间与状态来自宿主，页面不自行产生空闲刺激。 */
+/** 主体拥有的运行期主动思考开关状态。 */
 export interface ProactiveThinking {
   enabled: boolean; revision: string; idle_seconds: number; waiting_for_idle: boolean;
   last_idle_at: number | null; last_error: string | null;
 }
-/** 带截断标记和原文字数的展示预览，不授予完整原文已读资格。 */
+/** 带截断标记和原文字数的展示预览。 */
 export interface PreviewText { text: string; truncated: boolean; original_chars: number }
-/** 原能力调用的真实结果版本；unknown 保留待核对效果，不能自动重做。 */
+/** 单次能力调用的执行回执。 */
 export interface Call {
-  call_id: string; path: string; state: string; receipt_revision: number;
+  call_id: string; path: string; state: string;
   started_at: number | null; finished_at: number | null; error_type: string | null;
   error: PreviewText | null; result: PreviewText | null; media_count: number;
 }
-/** 一项行动及其逐次真实调用，整体结束不覆盖局部效果。 */
+/** 一项行动及其逐次能力调用记录。 */
 export interface Action {
   action_id: string; state: string; created_at: number; finished_at: number | null;
   error: PreviewText | null; calls: Call[];
@@ -365,27 +364,27 @@ function usageTotals(row: Record<string, unknown>, field: string): UsageTotals {
     cache_hit_rate: rate,
   };
 }
-/** 权威活动版本、预算与恢复要求，页面不自行推进运行累计。 */
+/** 持续活动的状态、预算与进展摘要。 */
 export interface Activity {
   activity_id: string; definition: string; goal: string; state: string; version: number;
-  run_generation: number; remaining_seconds: number; budget_basis: string;
+  remaining_seconds: number;
   needs_reconciliation: boolean; timing_incomplete: boolean; last_command_id: string;
   progress_preview: PreviewText | null;
   last_command: { command_id: string; command: string; status: string; actual_state: string | null; applied: boolean | null; error: PreviewText | null } | null;
 }
-/** 宿主显式开放的快捷控制及允许参数字段，区别于完整模型能力目录。 */
+/** 宿主开放的快捷控制及允许参数字段。 */
 export interface DeviceControl { key: string; title: string; fields: string[] }
-/** 已装配设备的有限状态与允许控制，读取快照不取得设备连接。 */
+/** 已装配设备的状态与快捷控制。 */
 export interface Device {
   instance_id: string; kind: string | null; revision: string | null; state: ObjectValue;
   controls: DeviceControl[]; has_preview: boolean;
 }
-/** 组件故障独立于进程生命周期；can_process 与实际派发资格一致。 */
+/** 启动与组件运行健康状态。 */
 export interface Health {
   instance_id: string; phase: string; can_process: boolean; startup_stage: string | null;
   components: { component: string; state: string; failed_at: number | null; error_id: string | null; error_code: string | null; error_type: string | null; can_process: boolean }[];
 }
-/** 校验启动或运行期健康，缺失处理资格不能补成正常。 */
+/** 校验启动或运行期健康状态。 */
 export function health(value: unknown): Health {
   const v = object(value, "health");
   return { instance_id: text(v.instance_id, "health.instance_id"), phase: text(v.phase, "health.phase"),
@@ -397,17 +396,15 @@ export function health(value: unknown): Health {
     }; }),
   };
 }
-/** 一次成功校验的宿主状态；断线后可只读旧值，控制资格另行复核。 */
+/** 一次成功校验的引擎运行快照。 */
 export interface Snapshot {
   health: Health;
-  behavior_review: Session | null; analysis: ObjectValue | null;
-  storage_statistics: ObjectValue | null; supervision_observations: ObjectValue[];
   proactive_thinking: ProactiveThinking | null;
-  instance_id: string; host_version: number; phase: string; pending_resources: string[];
+  instance_id: string; phase: string; pending_resources: string[];
   authority_available: boolean; devices: Device[]; foreground: Session | null;
-  notebooks: Record<string, ObjectValue>; pending_limits: { count: number; logical_bytes: number };
-  pending_inputs: { stage: string; count: number; logical_bytes: number }[];
-  sessions: { scope: string; version: number; active_turn: string | null }[];
+  notebooks: Record<string, ObjectValue>;
+  pending_limits: { count: number; logical_bytes?: number };
+  pending_inputs: { stage: string; count: number; logical_bytes?: number }[];
   recent_actions: Action[]; activities: Activity[];
 }
 /** 首次发送前固定的原控制身份、实例、目标版本与参数，重传保持完整内容。 */
@@ -500,7 +497,7 @@ function session(value: unknown, field: string): Session {
 function call(value: unknown, field: string): Call {
   const v = object(value, field);
   return {
-    call_id: text(v.call_id, field), path: text(v.path, field), state: text(v.state, field), receipt_revision: integer(v.receipt_revision, field),
+    call_id: text(v.call_id, field), path: text(v.path, field), state: text(v.state, field),
     started_at: nullable(v.started_at, field, number), finished_at: nullable(v.finished_at, field, number),
     error_type: nullable(v.error_type, field, text), error: nullable(v.error, field, preview), result: nullable(v.result, field, preview),
     media_count: integer(v.media_count, field),
@@ -508,11 +505,6 @@ function call(value: unknown, field: string): Call {
 }
 /**
  * 校验一份行动与其逐次能力调用记录。
- *
- * @param value HTTP 或 sessionStorage 实际取得的未知值。
- * @param field 错误中使用的字段位置；默认采用此入口的业务名称。
- * @returns 保留原行动状态与各次调用真实回执的记录。
- * @throws ContractError 当形状、必需字段、有限数值或容量限制不满足契约。
  */
 export function action(value: unknown, field = "action"): Action {
   const v = object(value, field);
@@ -525,8 +517,8 @@ function activity(value: unknown, field: string): Activity {
   const v = object(value, field);
   return {
     activity_id: text(v.activity_id, field), definition: text(v.definition, field), goal: text(v.goal, field), state: text(v.state, field),
-    version: integer(v.version, field), run_generation: integer(v.run_generation, field), remaining_seconds: number(v.remaining_seconds, field),
-    budget_basis: text(v.budget_basis, field), needs_reconciliation: bool(v.needs_reconciliation, field),
+    version: integer(v.version, field), remaining_seconds: number(v.remaining_seconds, field),
+    needs_reconciliation: bool(v.needs_reconciliation, field),
     timing_incomplete: bool(v.timing_incomplete, field), last_command_id: text(v.last_command_id, field),
     progress_preview: nullable(v.progress_preview, field, preview),
     last_command: nullable(v.last_command, field, (entry, at) => {
@@ -549,19 +541,13 @@ function device(value: unknown, field: string): Device {
 
 /**
  * 校验 GET /api/snapshot 的完整业务快照。
- *
- * @param value HTTP 或 sessionStorage 实际取得的未知值。
- * @returns 完整校验的当前宿主投影，不因字段缺失补造空闲或成功。
- * @throws ContractError 当形状、必需字段、有限数值或容量限制不满足契约。
  */
 export function snapshot(value: unknown): Snapshot {
   const v = object(value, "snapshot");
   const limits = object(v.pending_limits, "pending_limits");
+  const limitBytes = limits.logical_bytes !== undefined ? integer(limits.logical_bytes, "pending_limits.logical_bytes") : undefined;
   return {
     health: health(v.health),
-    behavior_review: nullable(v.behavior_review, "behavior_review", session), analysis: nullable(v.analysis,"analysis",jsonObject),
-    storage_statistics: nullable(v.storage_statistics, "storage_statistics", jsonObject),
-    supervision_observations: list(v.supervision_observations, "supervision_observations", jsonObject),
     proactive_thinking: nullable(v.proactive_thinking, "proactive_thinking", (raw, field) => {
       const p = object(raw, field);
       const seconds = number(p.idle_seconds, `${field}.idle_seconds`);
@@ -570,17 +556,17 @@ export function snapshot(value: unknown): Snapshot {
         idle_seconds: seconds, waiting_for_idle: bool(p.waiting_for_idle, field),
         last_idle_at: nullable(p.last_idle_at, field, number), last_error: nullable(p.last_error, field, text) };
     }),
-    instance_id: text(v.instance_id, "instance_id"), host_version: integer(v.host_version, "host_version"), phase: text(v.phase, "phase"),
+    instance_id: text(v.instance_id, "instance_id"), phase: text(v.phase, "phase"),
     pending_resources: list(v.pending_resources, "pending_resources", text), authority_available: bool(v.authority_available, "authority_available"),
     devices: list(v.devices, "devices", device), foreground: nullable(v.foreground, "foreground", session),
-    notebooks: Object.fromEntries(Object.entries(jsonObject(v.notebooks, "notebooks")).map(([key, value]) => [key, jsonObject(value, `notebooks.${key}`)])), pending_limits: { count: integer(limits.count, "pending_limits.count"), logical_bytes: integer(limits.logical_bytes, "pending_limits.logical_bytes") },
+    notebooks: Object.fromEntries(Object.entries(jsonObject(v.notebooks, "notebooks")).map(([key, item]) => [key, jsonObject(item, `notebooks.${key}`)])),
+    pending_limits: limitBytes !== undefined ? { count: integer(limits.count, "pending_limits.count"), logical_bytes: limitBytes } : { count: integer(limits.count, "pending_limits.count") },
     pending_inputs: list(v.pending_inputs, "pending_inputs", (entry, at) => {
       const p = object(entry, at);
-      return { stage: text(p.stage, at), count: integer(p.count, at), logical_bytes: integer(p.logical_bytes, at) };
-    }),
-    sessions: list(v.sessions, "sessions", (entry, at) => {
-      const s = object(entry, at);
-      return { scope: text(s.scope, at), version: integer(s.version, at), active_turn: nullable(s.active_turn, at, text) };
+      const itemBytes = p.logical_bytes !== undefined ? integer(p.logical_bytes, at) : undefined;
+      return itemBytes !== undefined
+        ? { stage: text(p.stage, at), count: integer(p.count, at), logical_bytes: itemBytes }
+        : { stage: text(p.stage, at), count: integer(p.count, at) };
     }),
     recent_actions: list(v.recent_actions, "recent_actions", action), activities: list(v.activities, "activities", activity),
   };

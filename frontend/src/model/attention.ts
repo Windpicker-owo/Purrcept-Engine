@@ -47,8 +47,8 @@ export function attentionItems(snapshot: Snapshot | null, entries: readonly Entr
     items.push({
       id: "component-health", state: "failed",
       title: snapshot.health.can_process ? "部分后台工作已暂停" : "主体已停止处理新工作",
-      impact: snapshot.health.can_process ? "新消息仍可处理，暂停的分析任务需要核对故障。" : "已有历史仍可读取，新的派发已停止。",
-      next: "查看组件故障与诊断关联", route: { page: "system", id: null }, needsUser: true,
+      impact: snapshot.health.can_process ? "新消息仍可处理，请前往设置查看异常模块详情。" : "已有历史仍可读取，新的派发已停止。",
+      next: "查看异常详情", route: { page: "system", id: null }, needsUser: true,
     });
   }
   for (const device of snapshot.devices) {
@@ -88,8 +88,9 @@ export function attentionItems(snapshot: Snapshot | null, entries: readonly Entr
     }
   }
   const count = snapshot.pending_inputs.reduce((sum, item) => sum + item.count, 0);
-  const bytes = snapshot.pending_inputs.reduce((sum, item) => sum + item.logical_bytes, 0);
-  if (count >= snapshot.pending_limits.count || bytes >= snapshot.pending_limits.logical_bytes) {
+  const bytes = snapshot.pending_inputs.reduce((sum, item) => sum + (item.logical_bytes ?? 0), 0);
+  const bytesFull = snapshot.pending_limits.logical_bytes !== undefined && bytes >= snapshot.pending_limits.logical_bytes;
+  if (count >= snapshot.pending_limits.count || bytesFull) {
     items.push({
       id: "capacity", state: "warning", title: "待处理消息已经堆满",
       impact: "新消息可能被拒收或延后，已收到的消息不会被挤掉。", next: "查看运行状况",

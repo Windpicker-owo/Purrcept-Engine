@@ -93,11 +93,9 @@ function Selection({
         {resume !== undefined && activity.state === "paused" ? <p className="muted">{resume}</p> : null}
         <TechDetails
           items={[
-            ["活动", activity.activity_id],
-            ["定义", activity.definition],
-            ["状态值", activity.state],
-            ["版本", activity.version],
-            ["待核对", activity.needs_reconciliation],
+            ["活动 ID", activity.activity_id],
+            ["类型", activity.definition],
+            ["状态", activity.state],
             ["最近命令", activity.last_command?.command],
             ["命令状态", activity.last_command?.status],
           ]}
@@ -106,6 +104,11 @@ function Selection({
     );
   }
   return null;
+}
+
+export interface ConfigAlert {
+  readonly validationError: string | null;
+  readonly placeholderWarnings: readonly string[];
 }
 
 function PageBody({
@@ -118,7 +121,9 @@ function PageBody({
   go,
   reviewWorkspace,
   botName,
+  configAlert,
   onBotNameChange,
+  onConfigAlertChange,
 }: {
   page: Page;
   state: PanelState;
@@ -129,11 +134,13 @@ function PageBody({
   go: (route: Route) => void;
   reviewWorkspace: ReviewWorkspace;
   botName: string;
+  configAlert: ConfigAlert | null;
   onBotNameChange: (name: string) => void;
+  onConfigAlertChange: (alert: ConfigAlert | null) => void;
 }): ReactElement {
   switch (page) {
     case "home":
-      return <Home client={client} state={state} agent={agent} attention={attention} botName={botName} go={go} />;
+      return <Home client={client} state={state} agent={agent} attention={attention} botName={botName} configAlert={configAlert} go={go} />;
     case "chat":
       return <Chat client={client} state={state} botName={botName} onBotNameChange={onBotNameChange} go={go} />;
     case "memory":
@@ -151,7 +158,7 @@ function PageBody({
     case "model-usage":
       return <ModelUsagePage client={client} botName={botName} go={go} />;
     case "system":
-      return <System state={state} client={client} onBotNameChange={onBotNameChange} go={go} />;
+      return <System state={state} client={client} onBotNameChange={onBotNameChange} onConfigAlertChange={onConfigAlertChange} go={go} />;
   }
 }
 
@@ -163,6 +170,7 @@ export function App({ client, subjects = [] }: { client: PanelClient; subjects?:
   const narrow = useMediaQuery(breakpoints.inspector);
   const [reviewWorkspace] = useState(createReviewWorkspace);
   const [botName, setBotName] = useState("");
+  const [configAlert, setConfigAlert] = useState<ConfigAlert | null>(null);
 
   useEffect(() => {
     void client.refresh();
@@ -179,16 +187,26 @@ export function App({ client, subjects = [] }: { client: PanelClient; subjects?:
     };
   }, [client]);
 
-  // 从服务端配置或对话接口动态解析当前 Bot 名称；未提供该接口的合成测试宿主静默回退。
+  // 从服务端配置或对话接口动态解析当前 Bot 名称与配置提醒；未提供该接口的合成测试宿主静默回退。
   useEffect(() => {
     let active = true;
     const syncPersonaName = async (): Promise<void> => {
       try {
         const cfg = await client.loadConfig();
         if (!active) return;
-        if (cfg.available && cfg.subject.character.name.trim()) {
-          setBotName(cfg.subject.character.name.trim());
-          return;
+        if (cfg.available) {
+          if (cfg.validation_error || cfg.placeholder_warnings.length > 0) {
+            setConfigAlert({
+              validationError: cfg.validation_error,
+              placeholderWarnings: cfg.placeholder_warnings,
+            });
+          } else {
+            setConfigAlert(null);
+          }
+          if (cfg.subject.character.name.trim()) {
+            setBotName(cfg.subject.character.name.trim());
+            return;
+          }
         }
       } catch {
         // 离线或最小测试替身未挂载 /api/config 时继续尝试 /api/chat 或保持中性回退
@@ -345,7 +363,9 @@ export function App({ client, subjects = [] }: { client: PanelClient; subjects?:
                   go={go}
                   reviewWorkspace={reviewWorkspace}
                   botName={botName}
+                  configAlert={configAlert}
                   onBotNameChange={setBotName}
+                  onConfigAlertChange={setConfigAlert}
                 />
               )}
             </div>

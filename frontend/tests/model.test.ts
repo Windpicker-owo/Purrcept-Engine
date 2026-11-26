@@ -2,7 +2,8 @@
 import { describe, expect, it } from "vitest";
 import type { Entry } from "../src/client";
 import type { Action, Device, Snapshot } from "../src/contracts";
-import { parseChatFeed, parseConfigView, parseNotebooksOverview } from "../src/model/admin";
+import { parseChatFeed, parseConfigView, parseNotebooksOverview, parseStorageCleanResult, parseStorageStats } from "../src/model/admin";
+import { parseInlineMarkdown, parseNotebookMarkdown } from "../src/model/markdown";
 import { agentView } from "../src/model/agent";
 import { attentionItems } from "../src/model/attention";
 import { deviceSummary } from "../src/model/devices";
@@ -23,7 +24,6 @@ function action(state: string, calls: [string, string][], id = "action-1", creat
       call_id: `${id}-call-${index}`,
       path,
       state: callState,
-      receipt_revision: 1,
       started_at: created,
       finished_at: null,
       error_type: null,
@@ -254,7 +254,155 @@ describe("routes and admin contracts", () => {
     });
     expect(feed.character_name).toBe("杰瑞喵");
     expect(parseConfigView({ available: false, message: "嵌入模式" }).available).toBe(false);
-    expect(parseNotebooksOverview({ available: true, instances: [] }).available).toBe(true);
+    const fullCfg = parseConfigView({
+      available: true,
+      schema_version: 2,
+      config_name: "purrcept.toml",
+      revision: "rev-1",
+      validation_error: null,
+      placeholder_warnings: ["models.main.model 仍为模板占位值"],
+      general: { data_dir: ".purrcept-engine", console: true, web_enabled: true, web_port: 8765, log_level: "INFO" },
+      subject: {
+        foreground: "main",
+        attention: "fast",
+        proactive_thinking: false,
+        proactive_idle_seconds: 300,
+        character: { name: "小咕", one_line: "", persona: "", relationship: "", speech_style: "", notes: "" },
+      },
+      storage: {
+        history_retention_days: 30,
+        evidence_ttl_hours: 12,
+        evidence_max_mb: 16,
+        media_retention_days: 7,
+        audio_retention_days: 2,
+        media_max_mb: 256,
+        debug_trace_max_count: 50,
+        debug_trace_max_mb: 16,
+        debug_trace_ttl_hours: 24,
+        maintenance_interval_minutes: 10,
+      },
+      models: [
+        {
+          name: "main",
+          kind: "generation",
+          model: "openai/gpt-4.1",
+          api_base: "https://api.openai.com/v1",
+          proxy: "http://127.0.0.1:7890",
+          api_key_hint: "环境变量：${OPENAI_API_KEY}",
+          env_expr: "${OPENAI_API_KEY}",
+          has_api_key: true,
+          supports_contents: ["text", "image", "audio"],
+          context_window: 128000,
+          max_output_tokens: 4096,
+          input_limit: null,
+          reasoning_effort: "medium",
+        },
+        {
+          name: "fast",
+          kind: "decision",
+          model: "openrouter/typesafe/jev-1.13",
+          api_base: "",
+          proxy: "",
+          api_key_hint: "已设置",
+          env_expr: null,
+          has_api_key: true,
+          supports_contents: ["text", "image", "audio"],
+          context_window: 64000,
+          max_output_tokens: 4096,
+          input_limit: 12000,
+          reasoning_effort: "",
+        },
+      ],
+      plugins: [],
+      plugin_catalog: [
+        {
+          name: "notebook",
+          title: "随身笔记",
+          capability_prefix: "me.notebook.*",
+          extra: null,
+          summary: "Markdown 手账",
+          key_fields: [["notebook_dir", "笔记根目录"]],
+          default_config: { notebook_dir: "notes" },
+          snippet: "[[plugins]]",
+        },
+      ],
+      raw_toml: "schema_version = 2\n",
+    });
+    expect(fullCfg.available).toBe(true);
+    if (fullCfg.available) {
+      expect(fullCfg.placeholder_warnings).toHaveLength(1);
+      expect(fullCfg.storage.history_retention_days).toBe(30);
+      expect(fullCfg.models[0]?.proxy).toBe("http://127.0.0.1:7890");
+      expect(fullCfg.models[0]?.reasoning_effort).toBe("medium");
+      expect(fullCfg.models[1]?.supports_contents).toEqual(["text", "image"]);
+      expect(fullCfg.plugin_catalog[0]?.key_fields).toEqual([["notebook_dir", "笔记根目录"]]);
+    }
+    const nb = parseNotebooksOverview({
+      available: true,
+      instances: [{ instance_id: "notebook", root_dir: "notes", exists: true, total_files: 250, truncated: true, files: [] }],
+    });
+    expect(nb.instances[0]?.truncated).toBe(true);
+    expect(nb.instances[0]?.total_files).toBe(250);
+
+    const stats = parseStorageStats({
+      db_bytes: 2048,
+      wal_bytes: 512,
+      logical_db_bytes: 2048,
+      freelist_pages: 4,
+      freelist_bytes: 16384,
+      media_disk_bytes: 4096,
+      media_count: 3,
+      pinned_media_count: 1,
+      debug_trace_bytes: 256,
+      journal_mode: "wal",
+      auto_vacuum: 2,
+      table_counts: { inputs: 10 },
+      top_tables: [{ name: "inputs", bytes: 1024 }],
+    });
+    expect(stats.media_count).toBe(3);
+    const cleaned = parseStorageCleanResult({
+      report: {
+        ran_at: 100,
+        deleted_evidence_items: 2,
+        deleted_evidence_slices: 1,
+        deleted_debug_traces: 3,
+        deleted_debug_trace_bytes: 120,
+        deleted_media_files: 1,
+        deleted_media_bytes: 1024,
+        deleted_history_rows: 5,
+        incremental_vacuum_pages: 4,
+        freelist_pages_before: 4,
+        freelist_pages_after: 0,
+        db_bytes_after: 1024,
+        wal_bytes_after: 0,
+        media_disk_bytes_after: 3072,
+      },
+      stats,
+    });
+    expect(cleaned.report.deleted_history_rows).toBe(5);
+  });
+
+  it("安全解析手账 Markdown 的表格与行内样式，拒绝不安全链接协议", () => {
+    const md = [
+      "---",
+      "name: 测试卡",
+      "---",
+      "# 标题",
+      "| 项目 | 状态 |",
+      "| --- | --- |",
+      "| **核心** | `正常` |",
+      "",
+      "支持 *斜体*、**加粗**、`snake_case_var`、[安全链接](https://example.com) 与 [恶意](javascript:alert(1))。",
+    ].join("\n");
+    const parsed = parseNotebookMarkdown(md);
+    expect(parsed.meta).toEqual([["name", "测试卡"]]);
+    expect(parsed.blocks.some((b) => b.kind === "table" && b.headers.length === 2 && b.rows.length === 1)).toBe(true);
+    const inline = parseInlineMarkdown("测试 **粗体** *斜体* `code` snake_case [官网](https://example.com) [坏](javascript:alert(1))");
+    expect(inline.some((n) => n.kind === "bold")).toBe(true);
+    expect(inline.some((n) => n.kind === "italic")).toBe(true);
+    expect(inline.some((n) => n.kind === "code" && n.text === "code")).toBe(true);
+    expect(inline.some((n) => n.kind === "link" && n.href === "https://example.com" && n.external)).toBe(true);
+    expect(inline.some((n) => n.kind === "link" && n.href.includes("javascript"))).toBe(false);
   });
 });
 
