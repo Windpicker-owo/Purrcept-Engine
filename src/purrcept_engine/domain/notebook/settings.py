@@ -1,4 +1,4 @@
-"""声明向量空间、端点及凭据；校验不建立连接。"""
+"""声明 Notebook 语义向量索引的模型、端点与凭据配置。"""
 
 from __future__ import annotations
 
@@ -11,12 +11,7 @@ Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)
 
 
 class EmbeddingSettings(BaseModel):
-    """纯启动配置；model_id 必须声明决定向量空间的明确版本。
-
-    与旧 embedding 配置保留 model/model_id/api_key/api_base/timeout_seconds。
-    api_base 必须显式提供；api_key=None 明确表示请求不使用凭据，不从环境
-    或 SDK 账户默认值补入。模型、空间和端点变更通过重启生效。
-    """
+    """Notebook 向量检索配置；model_id 标识向量空间版本，变更后需重建索引。"""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
 
@@ -29,7 +24,7 @@ class EmbeddingSettings(BaseModel):
     @field_validator("model")
     @classmethod
     def _openai_protocol(cls, value: str) -> str:
-        """首批只保留明确 OpenAI 兼容路径，不根据名称猜另一 Provider。"""
+        """要求模型标识以非空 openai/ 协议前缀开头。"""
         prefix, separator, model = value.partition("/")
         if prefix != "openai" or not separator or not model.strip():
             raise ValueError("Embedding model 必须使用非空 openai/ 协议标识。")
@@ -38,7 +33,7 @@ class EmbeddingSettings(BaseModel):
     @field_validator("api_base")
     @classmethod
     def _explicit_endpoint(cls, value: str) -> str:
-        """只核验完整端点，拒绝内嵌凭据、查询串和片段，不探测外部服务。"""
+        """校验端点为不含内嵌凭据、查询串与片段的 HTTP(S) URL。"""
         try:
             url = urlsplit(value)
             valid = (
@@ -59,7 +54,7 @@ class EmbeddingSettings(BaseModel):
     @field_validator("api_key")
     @classmethod
     def _explicit_credential(cls, value: SecretStr | None) -> SecretStr | None:
-        """省略表示不使用凭据，空字符串不能假装已声明一个可用凭据。"""
+        """省略表示免密；显式填写时不能为空白字符串。"""
         if value is not None and not value.get_secret_value().strip():
             raise ValueError("Embedding api_key 不能是空字符串。")
         return value
