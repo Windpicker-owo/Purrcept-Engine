@@ -1,23 +1,45 @@
-"""加载进程根清单并检查宿主之间的文件所有权和监听地址。"""
+"""加载多主体进程根清单并检查宿主之间的文件所有权与监听端口冲突。"""
 
 from __future__ import annotations
 
 import keyword
+import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from purrcept_engine.app.cohabitation import PeerRoom
 from purrcept_engine.app.config import (
+    CURRENT_SCHEMA_VERSION,
     EngineConfig,
     WebSettings,
     expand_env_vars,
     load_config,
     read_config_toml,
+    suggest_unknown_field,
+    validate_schema_version_value,
 )
 from purrcept_engine.domain.execution.validation import ActionSourceError, validate_source
 from purrcept_engine.errors import ConfigError
+
+if TYPE_CHECKING:
+    from purrcept_engine.app.cohabitation import PeerRoom
+
+_logger = logging.getLogger(__name__)
+
+
+def _create_peer_room(
+    names: dict[str, str],
+    accounts: dict[tuple[str, str], str],
+    max_steps: int,
+    cooldown_seconds: float,
+) -> PeerRoom:
+    """延迟导入并构建同住同伴房间，避免单主体与配置校验阶段拉起存储层。"""
+    from purrcept_engine.app.cohabitation import PeerRoom
+
+    return PeerRoom(names, accounts, max_steps, cooldown_seconds)
 
 
 class _SubjectFile(BaseModel):
@@ -34,10 +56,37 @@ class _AntiLoop(BaseModel):
 
 class _Root(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    schema_version: int = CURRENT_SCHEMA_VERSION
     anti_loop: _AntiLoop = Field(default_factory=_AntiLoop)
     subjects: dict[str, _SubjectFile] = Field(min_length=1)
     web: WebSettings = Field(default_factory=WebSettings)
     shared_media_dirs: list[str] = Field(default_factory=list)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _validate_schema_version(cls, value: object) -> int:
+        return validate_schema_version_value(value)
+
+
+def validate_root_manifest(
+    raw: Mapping[str, object], *, environ: Mapping[str, str] | None = None
+) -> _Root:
+    """校验根清单结构并返回解析后的模型对象，对未知字段给出拼写建议。"""
+    if "subject" in raw:
+        raise ConfigError("根清单不能混写 [subject] 与 [subjects.*]。")
+    try:
+        return _Root.model_validate(expand_env_vars(raw, environ=environ))
+    except ValidationError as error:
+        descriptions: list[str] = []
+        root_fields = frozenset(_Root.model_fields)
+        for issue in error.errors(include_input=False, include_context=False, include_url=False):
+            loc = issue["loc"]
+            location = ".".join(map(str, loc)) or "manifest"
+            if issue["type"] == "extra_forbidden" and len(loc) == 1:
+                descriptions.append(suggest_unknown_field(location, str(loc[0]), root_fields))
+            else:
+                descriptions.append(f"{location}: {issue['msg']}")
+        raise ConfigError("根清单配置无效：\n  - " + "\n  - ".join(descriptions)) from None
 
 
 def notebook_roots(config: EngineConfig) -> dict[str, Path]:
@@ -157,19 +206,42 @@ class ProcessConfig:
                 owned.append((key, path))
 
 
-def load_process_config(path: Path) -> ProcessConfig:
-    """读取根清单；原格式配置登记为唯一的 default 宿主。"""
+def load_process_config(
+    path: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    auto_migrate: bool = False,
+) -> ProcessConfig:
+    """读取单主体配置或根清单；单主体配置登记为唯一的 default 宿主。
+
+    当 ``auto_migrate=True`` 时，会先对旧版根清单及全部子配置执行带备份的 v1 -> v2 自动迁移。
+    """
+    if auto_migrate:
+        from purrcept_engine.app.config_migration import migrate_config_file
+
+        result = migrate_config_file(path, dry_run=False, environ=environ, recursive=True)
+        for item in (result, *result.child_results):
+            if item.changes:
+                backup_note = f"（已备份至 {item.backup_path}）" if item.backup_path else ""
+                _logger.info(
+                    "已自动迁移配置 %s（v%d -> v%d）%s：%s",
+                    item.path,
+                    item.from_version,
+                    item.to_version,
+                    backup_note,
+                    "；".join(item.changes),
+                )
+            for warning in item.warnings:
+                _logger.warning("配置迁移提示（%s）：%s", item.path.name, warning)
+
     raw = read_config_toml(path)
     if "subjects" not in raw:
-        config = EngineConfig.validate(raw, base_dir=path.absolute().parent, interpolate_env=True)
+        config = EngineConfig.validate(
+            raw, base_dir=path.absolute().parent, interpolate_env=True, environ=environ
+        )
         return ProcessConfig({"default": path.absolute()}, {"default": config}, config.web)
-    if "subject" in raw:
-        raise ConfigError("根清单不能混写 [subject] 与 [subjects.*]。")
-    try:
-        root = _Root.model_validate(expand_env_vars(raw))
-    except ValidationError as error:
-        fields = ", ".join(".".join(map(str, e["loc"])) + ": " + e["msg"] for e in error.errors())
-        raise ConfigError(f"根清单配置无效：{fields}") from None
+
+    root = validate_root_manifest(raw, environ=environ)
     base = path.resolve().parent
     configs: dict[str, EngineConfig] = {}
     paths: dict[str, Path] = {}
@@ -197,22 +269,34 @@ def load_process_config(path: Path) -> ProcessConfig:
             accounts[channel, account] = key
         child = paths[key] = (base / entry.config).resolve()
         try:
-            config = load_config(child).model_copy(update={"web": root.web})
+            config = load_config(child, environ=environ).model_copy(update={"web": root.web})
         except ConfigError as error:
             raise ConfigError(f"主体 {key}（{child}）：{error}") from error
         configs[key] = config
-    room = PeerRoom(
-        {key: cfg.subject.character.name or key for key, cfg in configs.items()},
-        accounts,
-        root.anti_loop.max_steps,
-        root.anti_loop.cooldown_seconds,
-    )
     for key, config in configs.items():
         config.bind_manifest(
             base,
             (paths[key].parent, config.host.data_dir, *notebook_roots(config).values(), *shared),
-            (key, room) if len(configs) > 1 else None,
+            None,
         )
-    result = ProcessConfig(paths, configs, root.web, shared)
-    result.check_resources(configs)
-    return result
+    result_config = ProcessConfig(paths, configs, root.web, shared)
+    result_config.check_resources(configs)
+    if len(configs) > 1:
+        room = _create_peer_room(
+            {key: cfg.subject.character.name or key for key, cfg in configs.items()},
+            accounts,
+            root.anti_loop.max_steps,
+            root.anti_loop.cooldown_seconds,
+        )
+        for key, config in configs.items():
+            config.bind_manifest(
+                base,
+                (
+                    paths[key].parent,
+                    config.host.data_dir,
+                    *notebook_roots(config).values(),
+                    *shared,
+                ),
+                (key, room),
+            )
+    return result_config

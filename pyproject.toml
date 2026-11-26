@@ -7,31 +7,63 @@ name = "purrcept_engine"
 version = "0.1.0"
 description = "Purrcept 的连续主体宿主与显式执行引擎。"
 readme = "README.md"
+license = "MIT"
+authors = [{ name = "Windpicker" }]
+keywords = ["ai-agent", "companion", "autonomous-agent", "desktop-assistant", "purrcept"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  "av==16.1.0",
-  "httpx==0.28.1",
-  "litellm==1.109.1",
-  "openai==2.49.0",
-  "pillow==12.3.0",
+  "av>=16.1,<17",
+  "httpx>=0.28,<1",
+  "litellm>=1.109.1,<2",
+  "openai>=2.49,<3",
+  "pillow>=12,<13",
   "purrcept_core>=0.6.0,<0.7",
   "purrcept_litellm>=0.2.3,<0.3",
-  "pydantic==2.13.4",
+  "pydantic>=2.13,<3",
+  "tomlkit>=0.13,<1",
+  "tzdata>=2025; sys_platform == 'win32'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Windpicker-owo/Purrcept-Engine"
+Repository = "https://github.com/Windpicker-owo/Purrcept-Engine"
+Issues = "https://github.com/Windpicker-owo/Purrcept-Engine/issues"
+
 [project.optional-dependencies]
-qq = ["websockets==15.0.1"]
-time = ["tzdata==2026.5"]
+qq = ["websockets>=15,<16"]
+# 向后兼容空别名：Windows 时区数据 tzdata 已升级为核心依赖。
+time = []
 browser = ["patchright>=1.50,<2", "trafilatura>=2,<3"]
-web = ["starlette==0.49.3", "uvicorn==0.39.0", "websockets==15.0.1", "cryptography>=44,<48", "tomlkit==0.15.1", "qrcode==8.2"]
-phone = ["starlette==0.49.3", "uvicorn==0.39.0", "websockets==15.0.1", "cryptography>=44,<48", "tomlkit==0.15.1", "qrcode==8.2"]
-voice-input = [
-  "numpy==2.5.1",
-  "sounddevice==0.5.6",
-  "onnxruntime==1.30.0",
-  "websockets==15.0.1",
+web = [
+  "starlette>=0.49,<1",
+  "uvicorn>=0.39,<1",
+  "websockets>=15,<16",
+  "cryptography>=44,<48",
+  "qrcode>=8,<9",
 ]
-live2d = ["websockets==15.0.1"]
+phone = ["purrcept_engine[web]"]
+voice-input = [
+  "numpy>=2.5,<3",
+  "sounddevice>=0.5,<1",
+  "onnxruntime>=1.30,<2",
+  "websockets>=15,<16",
+]
+live2d = ["websockets>=15,<16"]
+all = [
+  "purrcept_engine[qq,browser,web,phone,voice-input,live2d]",
+]
 
 [project.scripts]
 purrcept-engine = "purrcept_engine.app.cli:main"
@@ -61,7 +93,7 @@ packages = ["src/purrcept_engine"]
 # 明确发行输入，避免扫描工作区历史临时库或把开发依赖带入源码包。
 only-include = [
   "src", "frontend", "scripts", "tests", "examples", "docs", "vendor", "assets",
-  ".github", "README.md", "CONTRIBUTING.md", "AGENTS.md", "uv.lock",
+  ".github", "LICENSE", "README.md", "CONTRIBUTING.md", "AGENTS.md", "uv.lock",
 ]
 
 [tool.hatch.build]

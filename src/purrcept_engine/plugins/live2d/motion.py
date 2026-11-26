@@ -6,8 +6,7 @@ import math
 import random
 from dataclasses import dataclass
 
-from purrcept_engine.plugin_system import ExpressionAssessment
-from purrcept_engine.plugin_system.body import BodyIntent
+from purrcept_engine.plugin_system import BodyIntent, ExpressionAssessment
 from purrcept_engine.plugins.live2d.context import ContextController
 from purrcept_engine.plugins.live2d.models import BodyStyle, FocusLayout, GazeCalibration
 from purrcept_engine.plugins.live2d.preferences import Preferences

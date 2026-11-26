@@ -1,22 +1,109 @@
-"""提供交互式 ``purrcept-engine init`` 配置向导与内置插件配置速查手册。
+"""提供交互式 ``purrcept-engine init`` 配置向导、占位符检测与内置插件速查手册。
 
-让新用户无需翻阅源码或记忆复杂的 TOML 结构，即可在终端通过几步问答生成经过严格校验
-的可运行 ``purrcept.toml``，并随时通过 ``purrcept-engine plugins`` 查阅内置插件的配置项。
+交互式向导基于 ``default.toml`` 模板通过 ``tomlkit`` 原位写入用户选项，保留全部中文注释；
+同时提供覆盖全部 13 个内置插件的 ``PLUGIN_GUIDES`` 目录与 ``find_config_placeholders`` 检测工具。
 """
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import sys
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping, MutableSequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, cast
 
-from purrcept_engine.app.config import EngineConfig
+import tomlkit
+from tomlkit.items import Table
+
+from purrcept_engine.app.config import (
+    DecisionModelSettings,
+    EngineConfig,
+    GenerationModelSettings,
+    is_local_or_private_endpoint,
+)
+from purrcept_engine.app.config_migration import build_validation_environ
 from purrcept_engine.errors import ConfigError
+
+__all__ = [
+    "PLACEHOLDER_PREFIX",
+    "PLUGIN_GUIDES",
+    "PROVIDER_PRESETS",
+    "PluginGuideEntry",
+    "ProviderPreset",
+    "find_config_placeholders",
+    "render_plugin_guide",
+    "run_interactive_init",
+]
+
+PLACEHOLDER_PREFIX = "replace-with-"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderPreset:
+    """初始化向导内置的模型服务商预设。"""
+
+    choice: str
+    label: str
+    api_base: str
+    model: str
+    api_key_default: str
+    context_window: int = 64000
+    max_output_tokens: int = 4096
+    is_local: bool = False
+
+
+PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
+    ProviderPreset(
+        choice="1",
+        label="DeepSeek 官方接口（推荐中文日常使用）",
+        api_base="https://api.deepseek.com/v1",
+        model="openai/deepseek-chat",
+        api_key_default="${DEEPSEEK_API_KEY}",
+        context_window=64000,
+        max_output_tokens=4096,
+    ),
+    ProviderPreset(
+        choice="2",
+        label="OpenAI 官方接口",
+        api_base="https://api.openai.com/v1",
+        model="openai/gpt-4.1",
+        api_key_default="${OPENAI_API_KEY}",
+        context_window=128000,
+        max_output_tokens=8192,
+    ),
+    ProviderPreset(
+        choice="3",
+        label="OpenRouter 聚合平台（多模型切换方便）",
+        api_base="https://openrouter.ai/api/v1",
+        model="openai/anthropic/claude-sonnet-4",
+        api_key_default="${OPENROUTER_API_KEY}",
+        context_window=128000,
+        max_output_tokens=8192,
+    ),
+    ProviderPreset(
+        choice="4",
+        label="本地免密模型服务（Ollama / LM Studio / vLLM，无需 API Key）",
+        api_base="http://127.0.0.1:11434/v1",
+        model="openai/qwen2.5:14b",
+        api_key_default="",
+        context_window=64000,
+        max_output_tokens=4096,
+        is_local=True,
+    ),
+    ProviderPreset(
+        choice="5",
+        label="自定义 OpenAI 兼容中转 / 私有网关",
+        api_base="https://api.openai.com/v1",
+        model="openai/deepseek-chat",
+        api_key_default="${OPENAI_API_KEY}",
+        context_window=64000,
+        max_output_tokens=4096,
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,34 +121,14 @@ class PluginGuideEntry:
 
 PLUGIN_GUIDES: tuple[PluginGuideEntry, ...] = (
     PluginGuideEntry(
-        entry="subagent",
-        title="后台子代理",
-        capability_prefix="me.activity",
-        extra=None,
-        summary="将调研、草稿或现场专业委托作为活动运行，完成后交回结论和证据。",
-        toml_snippet='''[[plugins]]
-instance_id = "subagent"
-entry = "subagent"
-[plugins.config]
-model = "oc-deepseek-flash"''',
-        key_fields=(
-            ("model", "引用已声明的生成模型，默认 oc-deepseek-flash"),
-            (
-                "profiles.<名称>",
-                "可选 model、extra_instructions、capabilities；新名称默认继承 research",
-            ),
-            ("max_steps / step_timeout_seconds", "每项活动累计模型轮数与单步秒数，默认 12 / 45"),
-            ("extra_instructions", "所有工种共用的补充规则"),
-            ("denied_capabilities", "在固定禁区外追加禁用路径，可使用通配符"),
-            ("allowed_high_risk_capabilities", "管理员逐项放行的高风险能力完整路径"),
-        ),
-    ),
-    PluginGuideEntry(
         entry="notebook",
         title="随身笔记与长期记忆 (Notebook)",
         capability_prefix="me.notebook.*",
         extra=None,
-        summary="提供日记手账、局部编辑、技能发现与附件保存；支持可选后台专题整理与向量混合检索。",
+        summary=(
+            "提供 Markdown 日记手账、局部编辑、技能发现与附件保存；"
+            "可选开启后台增量记忆整理（9 个 CRUD 工具维护 memory/ 专题页）与向量混合检索。"
+        ),
         toml_snippet="""[[plugins]]
 instance_id = "notebook"
 entry = "notebook"
@@ -74,12 +141,19 @@ seed_examples = true""",
             ("skills_dir", "可选，技能子目录（相对 notebook_dir），默认 ''，常用 'skills'"),
             ("seed_examples", "首次启动是否生成示例日记与技能文件，默认 true"),
             (
-                "consolidation.enabled",
-                "是否启用后台专题记忆自动整理，默认 false（启用时需填 consolidation.model）",
+                "consolidation.enabled / model",
+                "是否启用后台增量记忆整理（通过 9 个 CRUD 工具维护 memory/ 专题页），默认 false；"
+                "启用时需填写已声明的生成模型名（如 'main'）",
+            ),
+            (
+                "consolidation.max_rounds",
+                "单次后台整理最多允许的工具迭代轮数，默认 10"
+                "（另有 batch_seconds=300、batch_changes=8）",
             ),
             (
                 "embedding.model",
-                "可选，向量模型名（如 'openai/text-embedding-3-small'），不配则用关键词检索",
+                "可选，向量模型名（如 'openai/text-embedding-3-small'），"
+                "不配则用内置 FTS5 关键词检索",
             ),
         ),
     ),
@@ -87,8 +161,8 @@ seed_examples = true""",
         entry="clock",
         title="世界时钟与闹钟提醒 (Clock)",
         capability_prefix="me.clock.*",
-        extra="time（Windows 下使用非 UTC 时区时需要）",
-        summary="供主体读取当前本地时间，并设置单次或每日定时唤醒闹钟。",
+        extra=None,
+        summary="供主体读取当前本地时间，并设置单次或每日定时唤醒闹钟（Windows 时区数据已内置）。",
         toml_snippet="""[[plugins]]
 instance_id = "clock"
 entry = "clock"
@@ -116,6 +190,29 @@ entry = "bed\"""",
         ),
     ),
     PluginGuideEntry(
+        entry="subagent",
+        title="后台子代理 (Subagent)",
+        capability_prefix="me.activity",
+        extra=None,
+        summary="将调研、草稿或专业委托作为后台活动运行，完成后交回结论与证据。",
+        toml_snippet="""[[plugins]]
+instance_id = "subagent"
+entry = "subagent"
+[plugins.config]
+model = "main\"""",
+        key_fields=(
+            ("model", "引用已声明的生成模型名，建议显式填写 'main' 或专用轻量生成模型"),
+            (
+                "profiles.<名称>",
+                "可选 model、extra_instructions、capabilities；新名称默认继承 research",
+            ),
+            ("max_steps / step_timeout_seconds", "每项活动累计模型轮数与单步秒数，默认 12 / 45"),
+            ("extra_instructions", "所有工种共用的补充规则"),
+            ("denied_capabilities", "在固定禁区外追加禁用路径，可使用通配符"),
+            ("allowed_high_risk_capabilities", "管理员逐项放行的高风险能力完整路径"),
+        ),
+    ),
+    PluginGuideEntry(
         entry="qq",
         title="QQ 消息与空间接入 (OneBot v11)",
         capability_prefix="me.phone.qq.*",
@@ -139,7 +236,7 @@ group_list = []""",
                 "连接方式：'reverse'（Engine 监听等待 OneBot 连入）或 'direct'（主动连 OneBot）",
             ),
             ("host / port", "WebSocket 地址与端口，默认 '127.0.0.1' 与 8095"),
-            ("access_token", "OneBot 鉴权 Token，支持 '${ONEBOT_ACCESS_TOKEN}'，无密码可留空"),
+            ("access_token", "OneBot 鉴权 Token，支持 '${ONEBOT_ACCESS_TOKEN:-}'，免密可留空"),
             (
                 "private_list_type / private_list",
                 "私聊过滤模式（'whitelist' 或 'blacklist'）与 QQ 号数组",
@@ -188,7 +285,7 @@ private_key = ".purrcept/phone/phone-key.pem\"""",
 instance_id = "computer"
 entry = "computer\"""",
         key_fields=(
-            ("computer_id", "设备节点标识，默认 'computer'（供 browser / meme 等子插件挂载）"),
+            ("computer_id", "设备节点标识，默认 'computer'（供 browser / meme / gpt_image 挂载）"),
             ("screenshot_dir", "截图保存目录，默认 '.purrcept/computer-screenshots'"),
             ("preferences", "命令与观察偏好文件路径，默认 '.purrcept/computer.json'"),
         ),
@@ -197,7 +294,7 @@ entry = "computer\"""",
         entry="browser",
         title="网页搜索与自动化浏览 (Browser)",
         capability_prefix="me.computer.browser.*",
-        extra="browser",
+        extra="browser（另需启用 Computer 插件）",
         summary="基于 Patchright 驱动本地 Chrome/Edge 搜索网页、提取正文与交互浏览。",
         toml_snippet="""[[plugins]]
 instance_id = "browser"
@@ -219,8 +316,11 @@ search_engine = "bing\"""",
         entry="meme",
         title="中文梗百科检索与日报 (Meme)",
         capability_prefix="me.computer.meme.*",
-        extra="time（Windows 下使用非 UTC 时区时需要）",
-        summary="检索中文热梗词条详情、管理本地收藏，并支持每日定时向主体推送新梗摘要。",
+        extra=None,
+        summary=(
+            "检索中文热梗词条详情、管理本地收藏，并支持每日定时向主体推送新梗摘要"
+            "（依赖 Computer 插件）。"
+        ),
         toml_snippet="""[[plugins]]
 instance_id = "meme"
 entry = "meme"
@@ -230,6 +330,7 @@ daily_enabled = true
 daily_at = "09:00"
 timezone = "Asia/Shanghai\"""",
         key_fields=(
+            ("computer_id", "所属电脑节点 ID，默认 'computer'"),
             ("daily_enabled", "是否开启每日新梗提醒，默认 true"),
             ("daily_at", "每日推送时刻（HH:MM），默认 '09:00'"),
             ("timezone", "IANA 时区名，默认 'Asia/Shanghai'"),
@@ -264,7 +365,7 @@ model = "gpt-image-2.6-flare\"""",
         entry="microphone",
         title="语音合成与实时播放 (Microphone / TTS)",
         capability_prefix="me.microphone.*",
-        extra="需系统已安装 ffmpeg 与 ffplay",
+        extra="需系统 PATH 已安装 ffmpeg 与 ffplay",
         summary=(
             "调用 TTS 接口将文字合成为语音并播放，支持流式播放、声线预设后处理与联动 Live2D 口型。"
         ),
@@ -340,7 +441,7 @@ def render_plugin_guide(target: str | None = None) -> str:
     """渲染全部内置插件目录，或指定插件的详细配置说明与可直接复制的 TOML 片段。"""
     if target is None or not target.strip():
         lines = [
-            "Purrcept Engine 内置插件配置速查目录",
+            f"Purrcept Engine 内置插件配置速查目录（共 {len(PLUGIN_GUIDES)} 个）",
             "用法：在 purrcept.toml 中添加对应的 [[plugins]] 段落即可启用。",
             "运行 `purrcept-engine plugins <插件名>`"
             "（例如 `purrcept-engine plugins qq`）查看完整配置示例。\n",
@@ -354,8 +455,11 @@ def render_plugin_guide(target: str | None = None) -> str:
     key = target.strip().lower()
     matched = next((item for item in PLUGIN_GUIDES if item.entry == key), None)
     if matched is None:
-        available = ", ".join(item.entry for item in PLUGIN_GUIDES)
-        raise ConfigError(f"未知的内置插件名称 '{target}'；可选内置插件：{available}")
+        names = [item.entry for item in PLUGIN_GUIDES]
+        close = difflib.get_close_matches(key, names, n=3, cutoff=0.5)
+        hint = f"（你是不是想查：{'、'.join(close)}？）" if close else ""
+        available = ", ".join(names)
+        raise ConfigError(f"未知的内置插件名称 '{target}'{hint}；可选内置插件：{available}")
 
     dep_line = matched.extra if matched.extra else "无（开箱即用）"
     field_lines = "\n".join(f"  - {name}: {desc}" for name, desc in matched.key_fields)
@@ -369,16 +473,27 @@ def render_plugin_guide(target: str | None = None) -> str:
     )
 
 
-def _toml_quote(value: str) -> str:
-    """将普通字符串编码为安全的 TOML 双引号字面量。"""
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+def find_config_placeholders(config: EngineConfig) -> list[str]:
+    """扫描已加载配置中尚未替换的模板占位值（如 ``replace-with-*``），供 doctor/check 提示。"""
+    findings: list[str] = []
+    for name, model in config.models.items():
+        if PLACEHOLDER_PREFIX in model.model:
+            findings.append(
+                f"models.{name}.model 仍为模板占位值 '{model.model}'，请改为实际模型 ID"
+            )
+        if isinstance(model, (GenerationModelSettings, DecisionModelSettings)):
+            raw_key = model.api_key.get_secret_value()
+            if PLACEHOLDER_PREFIX in raw_key:
+                findings.append(f"models.{name}.api_key 仍为模板占位值，请填写真实密钥或环境变量")
+    for plugin in config.plugins:
+        if not plugin.enabled:
+            continue
+        for field_name, field_value in plugin.configuration().items():
+            if isinstance(field_value, str) and PLACEHOLDER_PREFIX in field_value:
+                findings.append(
+                    f"plugins[{plugin.instance_id}].config.{field_name} 仍为模板占位值，请按需填写"
+                )
+    return findings
 
 
 def _ask(
@@ -429,42 +544,125 @@ def _tzdata_available() -> bool:
     return importlib.util.find_spec("tzdata") is not None
 
 
+def _load_template_bytes() -> bytes:
+    return files("purrcept_engine.app").joinpath("default.toml").read_bytes()
+
+
+def _as_table(value: object) -> MutableMapping[str, object]:
+    return cast(MutableMapping[str, object], value)
+
+
+def _append_starter_plugins(doc: tomlkit.TOMLDocument, *, include_clock: bool) -> None:
+    """将推荐的基础随身插件以可读 TOML 段落追加到模板末尾。"""
+    divider = "=" * 76
+    doc.add(tomlkit.nl())
+    doc.add(tomlkit.comment(divider))
+    doc.add(tomlkit.comment("已由 `purrcept-engine init` 向导启用的基础插件"))
+    doc.add(tomlkit.comment(divider))
+
+    plugins = tomlkit.aot()
+    entries = cast(MutableSequence[Table], plugins)
+
+    notebook = tomlkit.table()
+    notebook["instance_id"] = "notebook"
+    notebook["entry"] = "notebook"
+    nb_cfg = tomlkit.table()
+    nb_cfg["notebook_dir"] = "notes"
+    nb_cfg["skills_dir"] = "skills"
+    nb_cfg["seed_examples"] = True
+    notebook["config"] = nb_cfg
+    entries.append(notebook)
+
+    bed = tomlkit.table()
+    bed["instance_id"] = "bed"
+    bed["entry"] = "bed"
+    entries.append(bed)
+
+    if include_clock:
+        clock = tomlkit.table()
+        clock["instance_id"] = "clock"
+        clock["entry"] = "clock"
+        clock_cfg = tomlkit.table()
+        clock_cfg["timezone"] = "Asia/Shanghai"
+        clock["config"] = clock_cfg
+        entries.append(clock)
+
+    doc["plugins"] = plugins
+
+
 def run_interactive_init(
     config_path: Path,
     *,
     input_fn: Callable[[str], str] = input,
     output: TextIO = sys.stdout,
 ) -> bytes:
-    """运行交互式命令行初始化向导，返回校验通过的 UTF-8 TOML 配置字节。"""
-    output.write("\n=== Purrcept Engine 初始化配置向导 ===\n")
+    """运行交互式命令行初始化向导，基于 ``default.toml`` 原位填写并返回带完整注释的 UTF-8 TOML。"""
+    output.write("\n=== Purrcept Engine 初始化配置向导 (schema_version = 2) ===\n")
     output.write("按回车可直接采用方括号内的默认值；随时可按 Ctrl+C 取消。\n\n")
-    output.write("请选择模型接入方式：\n")
-    output.write("  1) 云端 OpenAI 兼容 API（DeepSeek / 通义千问百炼 / OpenAI / OpenRouter 等）\n")
-    output.write("  2) 本地免密模型服务（Ollama / vLLM / LM Studio，无需 API Key）\n")
-    output.write("  3) 跳过问答，直接生成带完整插件注释的标准模板文件\n")
+    output.write("请选择主模型服务商：\n")
+    for preset in PROVIDER_PRESETS:
+        output.write(f"  {preset.choice}) {preset.label}\n")
+    skip_choice = str(len(PROVIDER_PRESETS) + 1)
+    output.write(f"  {skip_choice}) 跳过问答，直接生成带完整中文注释的标准模板文件\n")
 
-    mode = _ask("输入选项编号 (1/2/3)", "1", input_fn=input_fn, output=output)
-    if mode == "3":
-        return files("purrcept_engine.app").joinpath("default.toml").read_bytes()
+    preset_map = {preset.choice: preset for preset in PROVIDER_PRESETS}
+    valid_choices = "/".join([*preset_map.keys(), skip_choice])
+    choice = _ask(f"输入选项编号 ({valid_choices})", "1", input_fn=input_fn, output=output)
+    if choice == skip_choice:
+        return _load_template_bytes()
 
-    is_local = mode == "2"
-    default_base = "http://127.0.0.1:11434/v1" if is_local else "https://api.deepseek.com/v1"
-    default_model = "openai/qwen2.5:14b" if is_local else "openai/deepseek-chat"
-
-    api_base = _ask("模型接口地址 (api_base)", default_base, input_fn=input_fn, output=output)
-    raw_model = _ask("模型名称 (model)", default_model, input_fn=input_fn, output=output)
+    preset = preset_map.get(choice, PROVIDER_PRESETS[0])
+    api_base = _ask("模型接口地址 (api_base)", preset.api_base, input_fn=input_fn, output=output)
+    raw_model = _ask("主对话模型名称 (model)", preset.model, input_fn=input_fn, output=output)
     model_name = raw_model if "/" in raw_model else f"openai/{raw_model}"
     if model_name != raw_model:
         output.write(f"  -> 已自动补全协议前缀：{model_name}\n")
 
+    is_local = preset.is_local or is_local_or_private_endpoint(api_base)
     if is_local:
         api_key = _ask(
-            "接口密钥（本地服务可直接回车留空免密）", "", input_fn=input_fn, output=output
+            "接口密钥（本机/局域网服务可直接回车留空免密）",
+            "",
+            input_fn=input_fn,
+            output=output,
         )
     else:
         api_key = _ask(
-            "接口密钥（推荐填环境变量如 ${OPENAI_API_KEY}，或直接填密钥）",
-            "${OPENAI_API_KEY}",
+            f"接口密钥（推荐填环境变量如 {preset.api_key_default}，或直接填密钥）",
+            preset.api_key_default,
+            input_fn=input_fn,
+            output=output,
+        )
+
+    enable_attention = _ask_yes_no(
+        "是否配置专用快速注意判断模型（如 JEV；新手推荐直接回车跳过，消息直连主脑）？",
+        default=False,
+        input_fn=input_fn,
+        output=output,
+    )
+    attention_model: str | None = None
+    attention_base: str | None = None
+    attention_key: str = ""
+    if enable_attention:
+        attention_model = _ask(
+            "专用决策模型名（例如 openrouter/typesafe/jev-1.13 或 eu_jev/...）",
+            "openrouter/typesafe/jev-1.13",
+            input_fn=input_fn,
+            output=output,
+        )
+        raw_att_base = _ask(
+            "决策模型接口地址（使用服务商默认端点可直接输入 none 留空）",
+            "https://openrouter.ai/api",
+            input_fn=input_fn,
+            output=output,
+        )
+        attention_base = None if raw_att_base.lower() in {"none", "-"} else raw_att_base
+        att_local = attention_base is not None and is_local_or_private_endpoint(attention_base)
+        attention_key = _ask(
+            "决策模型密钥（本地免密可回车留空）"
+            if att_local
+            else "决策模型密钥（推荐环境变量如 ${OPENROUTER_API_KEY}）",
+            "" if att_local else "${OPENROUTER_API_KEY}",
             input_fn=input_fn,
             output=output,
         )
@@ -477,9 +675,10 @@ def run_interactive_init(
         output=output,
     )
 
+    include_clock = _tzdata_available()
     enable_starter_plugins = _ask_yes_no(
         "是否默认开启基础随身插件（Notebook 笔记记忆 + Bed 自主休息"
-        + (" + Clock 时钟" if _tzdata_available() else "")
+        + (" + Clock 时钟" if include_clock else "")
         + "）？",
         default=True,
         input_fn=input_fn,
@@ -496,86 +695,46 @@ def run_interactive_init(
             output=output,
         )
 
-    sections: list[str] = [
-        "# 由 `purrcept-engine init` 向导生成",
-        "# 查看全部内置插件配置说明：`uv run purrcept-engine plugins`",
-        "",
-        "console = true",
-        "",
-        "[host]",
-        'data_dir = ".purrcept-engine"',
-        "",
-        "[web]",
-        f"enabled = {'true' if enable_web else 'false'}",
-        "port = 8765",
-        "",
-        "[logging]",
-        'level = "INFO"',
-        "",
-        "[models.main]",
-        f"model = {_toml_quote(model_name)}",
-        f"api_base = {_toml_quote(api_base)}",
-        f"api_key = {_toml_quote(api_key)}",
-        "context_window = 64000",
-        "max_output_tokens = 4096",
-        'supports_contents = ["text"]',
-        "",
-        "[subject]",
-        'foreground = "main"',
-        'reflection = "main"',
-        'attention = "main"',
-        "proactive_thinking = false",
-        "proactive_idle_seconds = 300.0",
-        "",
-        "[subject.character]",
-        f"name = {_toml_quote(char_name)}",
-        f"one_line = {_toml_quote(char_line)}",
-        'speech_style = "用自然、简短的中文交流，像熟人聊天一样直接。"',
-    ]
+    # 基于带完整中文注释的 default.toml 原位填充，保留全部字段说明与插件模板。
+    doc = tomlkit.parse(_load_template_bytes().decode("utf-8"))
+    models_tbl = _as_table(doc["models"])
+    main_tbl = _as_table(models_tbl["main"])
+    main_tbl["model"] = model_name
+    main_tbl["api_base"] = api_base
+    main_tbl["api_key"] = api_key
+    main_tbl["context_window"] = preset.context_window
+    main_tbl["max_output_tokens"] = preset.max_output_tokens
+
+    subject_tbl = _as_table(doc["subject"])
+    if attention_model is not None:
+        att_tbl = tomlkit.table()
+        att_tbl["kind"] = "decision"
+        att_tbl["model"] = attention_model
+        if attention_base is not None:
+            att_tbl["api_base"] = attention_base
+        att_tbl["api_key"] = attention_key
+        att_tbl["input_limit"] = 12000
+        att_tbl["supports_contents"] = ["text", "image"]
+        models_tbl["attention"] = att_tbl
+        subject_tbl["attention"] = "attention"
+
+    character_tbl = _as_table(subject_tbl["character"])
+    character_tbl["name"] = char_name
+    character_tbl["one_line"] = char_line
+
+    web_tbl = _as_table(doc["web"])
+    web_tbl["enabled"] = enable_web
 
     if enable_starter_plugins:
-        sections.extend(
-            [
-                "",
-                "[[plugins]]",
-                'instance_id = "notebook"',
-                'entry = "notebook"',
-                "[plugins.config]",
-                'notebook_dir = "notes"',
-                'skills_dir = "skills"',
-                "seed_examples = true",
-                "",
-                "[[plugins]]",
-                'instance_id = "bed"',
-                'entry = "bed"',
-            ]
-        )
-        if _tzdata_available():
-            sections.extend(
-                [
-                    "",
-                    "[[plugins]]",
-                    'instance_id = "clock"',
-                    'entry = "clock"',
-                    "[plugins.config]",
-                    'timezone = "Asia/Shanghai"',
-                ]
-            )
+        _append_starter_plugins(doc, include_clock=include_clock)
 
-    sections.append("")
-    rendered = "\n".join(sections)
-
-    # 校验结构合法性（若用户使用了尚未设置的 ${ENV_VAR}，用临时占位字典验证其余全部字段无误）
+    rendered = tomlkit.dumps(doc)
     raw_parsed = tomllib.loads(rendered)
-    validation_env = {"OPENAI_API_KEY": "placeholder-for-init-validation"}
-    if api_key.startswith("${") and api_key.endswith("}"):
-        env_key = api_key[2:-1].split(":-", 1)[0].strip()
-        if env_key:
-            validation_env[env_key] = "placeholder-for-init-validation"
+    val_env = build_validation_environ(rendered, None)
     EngineConfig.validate(
         raw_parsed,
         base_dir=config_path.resolve().parent,
         interpolate_env=True,
-        environ=validation_env,
+        environ=val_env,
     )
     return rendered.encode("utf-8")

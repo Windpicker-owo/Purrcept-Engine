@@ -20,9 +20,9 @@ from purrcept_engine.plugin_system import (
     CallContext,
     CallOutcome,
     LateResultPort,
+    SpeechCaption,
     make_fact,
 )
-from purrcept_engine.plugin_system.captions import SpeechCaption
 from purrcept_engine.plugins.audio.dsp import check_program, decode_pcm, process_audio, read_profile
 from purrcept_engine.plugins.audio.models import (
     AudioSettings,

@@ -8,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
-from purrcept_engine.plugin_system.body import BodyIntent
+from purrcept_engine.plugin_system import BodyIntent
 from purrcept_engine.plugins.live2d.models import BodyStyle
 
 

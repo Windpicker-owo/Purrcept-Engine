@@ -1,23 +1,25 @@
-"""声明、插值并校验宿主的启动配置。
+"""声明、插值并校验宿主的启动配置（schema_version = 2）。
 
-支持从 TOML 文件或 Python 字典加载配置，提供以下人性化能力：
+支持从 TOML 文件或 Python 字典加载配置，提供以下能力：
 1. 字符串字段支持 ``${ENV_VAR}`` 与 ``${ENV_VAR:-默认值}`` 环境变量插值（``$$`` 转义字面量 ``$``）。
-2. 本机回环与局域网模型服务（如 Ollama、vLLM、LM Studio）可省略 ``api_key`` 或留空。
-3. 模型默认 ``kind = "generation"`` 及合理的上下文窗口默认值；
-   ``subject.reflection`` 未填时默认复用 ``foreground``。
-4. TOML 语法报错直接指出具体行列号与常见冲突提示，敏感凭据自动脱敏。
+2. 本机回环、局域网地址或免密本地推理服务可省略 ``api_key`` 或留空。
+3. 模型默认 ``kind = "generation"`` 及合理的上下文窗口默认值；``subject.attention`` 省略时消息
+   直接唤醒主脑，填写时仅接受 ``kind = "decision"`` 专用快速判断模型。
+4. 未知字段自动给出最相近的拼写建议或 v1 -> v2 迁移指引；TOML 语法报错定位到具体行列号。
 """
 
 from __future__ import annotations
 
+import difflib
 import ipaddress
+import logging
 import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Literal, Self, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeGuard
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -34,43 +36,70 @@ from pydantic import (
     model_validator,
 )
 
-from purrcept_engine.app.cohabitation import PeerRoom
 from purrcept_engine.domain.execution.settings import ExecutionSettings
-from purrcept_engine.domain.model_requests.contents import ContentKind, validate_supported_contents
+from purrcept_engine.domain.model_requests.models import ContentKind, validate_supported_contents
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.values import JsonObject, decode_object, encode_json
 
+if TYPE_CHECKING:
+    from purrcept_engine.app.cohabitation import PeerRoom
+
 __all__ = [
+    "BUILTIN_PLUGIN_ENTRIES",
+    "CURRENT_SCHEMA_VERSION",
     "ActivitySettings",
     "CharacterSettings",
     "ContextSettings",
+    "DecisionContentKind",
     "DecisionModelSettings",
-    "DiagnosticSettings",
     "EngineConfig",
     "ExecutionSettings",
     "GenerationModelSettings",
     "HostSettings",
     "LogLevel",
     "LoggingSettings",
+    "ModelSettings",
     "PluginSettings",
     "RetrySettings",
+    "StorageSettings",
     "SubjectSettings",
     "TurnSettings",
     "WebSettings",
     "expand_env_vars",
+    "is_local_or_private_endpoint",
     "load_config",
+    "read_config_toml",
+    "suggest_unknown_field",
+    "validate_schema_version_value",
 ]
+
+CURRENT_SCHEMA_VERSION = 2
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveInt = Annotated[int, Field(gt=0)]
+NonNegativeInt = Annotated[int, Field(ge=0)]
 PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Fraction = Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+DecisionContentKind = Literal["text", "image"]
 
 _ENV_TOKEN = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _TOML_LINE_COL = re.compile(r"\(at line (\d+),\s*column (\d+)\)")
 _LOCAL_NO_AUTH_PLACEHOLDER = "local-no-auth"
+_NO_AUTH_DECISION_PROVIDERS = frozenset({"hosted_vllm", "lm_studio", "ollama", "ollama_chat"})
+_LEGACY_SUBJECT_FIELDS = frozenset(
+    {
+        "reflection",
+        "reflection_retry",
+        "reflection_turn",
+        "reflection_batch_seconds",
+        "reflection_batch_turns",
+        "behavior_review_enabled",
+    }
+)
+
+_logger = logging.getLogger(__name__)
 
 
 def _is_list(value: object) -> TypeGuard[list[object]]:
@@ -85,7 +114,7 @@ def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
     return isinstance(value, Mapping)
 
 
-def _is_local_or_private_endpoint(api_base: str) -> bool:
+def is_local_or_private_endpoint(api_base: str) -> bool:
     """判断模型端点是否为本机回环或局域网私有地址（允许免密访问）。"""
     try:
         hostname = (urlsplit(api_base).hostname or "").strip().lower()
@@ -108,19 +137,7 @@ def expand_env_vars(
     environ: Mapping[str, str] | None = None,
     location: str = "config",
 ) -> object:
-    """递归展开配置字符串中的 ``${VAR}`` 与 ``${VAR:-default}`` 环境变量。
-
-    Args:
-        value: 解析后的原始 TOML 或字典配置值。
-        environ: 环境变量映射，默认读取 ``os.environ``。
-        location: 当前字段路径，用于在缺少环境变量时生成精确定位报错。
-
-    Returns:
-        完成环境变量替换的新配置结构，不修改原输入容器。
-
-    Raises:
-        ConfigError: 引用了未设置且未提供默认值的环境变量。
-    """
+    """递归展开配置字符串中的 ``${VAR}`` 与 ``${VAR:-default}`` 环境变量，不修改原容器。"""
     env = os.environ if environ is None else environ
     if isinstance(value, str):
         if "$" not in value:
@@ -166,8 +183,37 @@ def expand_env_vars(
     return value
 
 
+def validate_schema_version_value(value: object) -> int:
+    """校验 schema_version 为受支持的配置版本号，对过旧或过新版本给出明确指引。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("schema_version 必须是正整数（当前版本为 2）。")
+    if value > CURRENT_SCHEMA_VERSION:
+        raise ValueError(
+            f"配置文件版本（schema_version = {value}）高于当前引擎支持的版本"
+            f"（v{CURRENT_SCHEMA_VERSION}），请升级 purrcept-engine。"
+        )
+    if value < CURRENT_SCHEMA_VERSION:
+        raise ValueError(
+            f"配置文件版本过旧（schema_version = {value}），"
+            f"请运行 `purrcept-engine migrate` 自动备份并升级至 v{CURRENT_SCHEMA_VERSION}。"
+        )
+    return value
+
+
+def suggest_unknown_field(location: str, unknown_key: str, valid_fields: Collection[str]) -> str:
+    """为未知配置字段生成带拼写建议的可读报错文案。"""
+    candidates = difflib.get_close_matches(unknown_key, sorted(valid_fields), n=3, cutoff=0.5)
+    if candidates:
+        joined = "、".join(f"`{name}`" for name in candidates)
+        return f"{location}: 未知配置项 '{unknown_key}'（你是不是想写：{joined}？）"
+    return (
+        f"{location}: 未知配置项 '{unknown_key}'"
+        "（请检查拼写或运行 `purrcept-engine init --template` 对照模板）"
+    )
+
+
 class _Settings(BaseModel):
-    """配置基类：冻结实例、禁止未知拼写错误字段并隐藏报错中的原始凭据值。"""
+    """配置基类：冻结实例、禁止未知字段并避免在报错中回显原始输入。"""
 
     model_config = ConfigDict(
         frozen=True,
@@ -209,12 +255,19 @@ class HostSettings(_Settings):
         return value
 
 
-class DiagnosticSettings(_Settings):
-    """SQLite 内模型请求/响应诊断正文的保留天数与容量上限。"""
+class StorageSettings(_Settings):
+    """SQLite 历史记录、外置媒体与调试日志的自动留存与定期清理策略。"""
 
-    retention_days: PositiveInt = 7
-    retained_bytes: PositiveInt = 1_073_741_824
-    max_bytes: Annotated[int, Field(ge=0)] = 1_048_576
+    history_retention_days: PositiveInt = 60
+    evidence_ttl_hours: PositiveInt = 24
+    evidence_max_mb: PositiveInt = 32
+    media_retention_days: PositiveInt = 14
+    audio_retention_days: PositiveInt = 3
+    media_max_mb: PositiveInt = 512
+    debug_trace_max_count: NonNegativeInt = 100
+    debug_trace_max_mb: NonNegativeInt = 32
+    debug_trace_ttl_hours: PositiveInt = 48
+    maintenance_interval_minutes: PositiveInt = 15
 
 
 class LoggingSettings(_Settings):
@@ -235,24 +288,12 @@ class LoggingSettings(_Settings):
 
 
 class _ModelSettings(_Settings):
-    """模型连接公共字段；proxy 显式选择 HTTP 代理，省略时直连服务商。"""
+    """模型连接公共字段；proxy 显式选择 HTTP(S) 代理，省略时直连服务商。"""
 
     model: NonEmptyString
     api_base: NonEmptyString | None = None
     proxy: NonEmptyString | None = None
     api_key: SecretStr = SecretStr("")
-    supports_contents: tuple[ContentKind, ...] = ("text",)
-
-    @field_validator("supports_contents", mode="before")
-    @classmethod
-    def _contents_from_toml(cls, value: object) -> object:
-        return tuple(value) if _is_list(value) else value
-
-    @field_validator("supports_contents")
-    @classmethod
-    def _supported_contents(cls, value: tuple[ContentKind, ...]) -> tuple[ContentKind, ...]:
-        validate_supported_contents(value)
-        return value
 
     @field_validator("api_base", "proxy")
     @classmethod
@@ -283,7 +324,10 @@ class _ModelSettings(_Settings):
     def _check_or_fill_credential(self) -> Self:
         raw_key = self.api_key.get_secret_value().strip()
         if not raw_key:
-            if self.api_base is not None and _is_local_or_private_endpoint(self.api_base):
+            provider = self.model.partition("/")[0].strip().lower()
+            if isinstance(self, DecisionModelSettings) and provider in _NO_AUTH_DECISION_PROVIDERS:
+                return self
+            if self.api_base is not None and is_local_or_private_endpoint(self.api_base):
                 object.__setattr__(self, "api_key", SecretStr(_LOCAL_NO_AUTH_PLACEHOLDER))
             else:
                 raise ValueError(
@@ -297,10 +341,22 @@ class GenerationModelSettings(_ModelSettings):
     """对话生成模型配置（默认上下文窗口 64000、最大输出 4096）。"""
 
     kind: Literal["generation"] = "generation"
+    supports_contents: tuple[ContentKind, ...] = ("text",)
     context_window: PositiveInt = 64000
     max_output_tokens: PositiveInt = 4096
     input_limit: PositiveInt | None = None
     reasoning_effort: NonEmptyString | None = None
+
+    @field_validator("supports_contents", mode="before")
+    @classmethod
+    def _contents_from_toml(cls, value: object) -> object:
+        return tuple(value) if _is_list(value) else value
+
+    @field_validator("supports_contents")
+    @classmethod
+    def _supported_contents(cls, value: tuple[ContentKind, ...]) -> tuple[ContentKind, ...]:
+        validate_supported_contents(value)
+        return value
 
     @model_validator(mode="after")
     def _output_fits_window(self) -> Self:
@@ -313,10 +369,26 @@ class GenerationModelSettings(_ModelSettings):
 
 
 class DecisionModelSettings(_ModelSettings):
-    """专用快速判断模型配置（如 TypeSafe / OpenRouter Decisions 协议）。"""
+    """专用快速判断模型配置（LiteLLM Decisions API，例如 JEV、OpenRouter 或本地判断网关）。"""
 
     kind: Literal["decision"]
-    input_limit: PositiveInt
+    input_limit: PositiveInt = 12000
+    supports_contents: tuple[DecisionContentKind, ...] = ("text", "image")
+
+    @field_validator("supports_contents", mode="before")
+    @classmethod
+    def _contents_from_toml(cls, value: object) -> object:
+        return tuple(value) if _is_list(value) else value
+
+    @field_validator("supports_contents")
+    @classmethod
+    def _supported_contents(
+        cls, value: tuple[DecisionContentKind, ...]
+    ) -> tuple[DecisionContentKind, ...]:
+        validate_supported_contents(value)
+        if any(item not in ("text", "image") for item in value):
+            raise ValueError("专用快速判断模型 supports_contents 仅支持 text 与 image。")
+        return value
 
 
 ModelSettings = Annotated[
@@ -355,44 +427,25 @@ class CharacterSettings(_Settings):
 
 
 class SubjectSettings(_Settings):
-    """主脑、反思与注意的模型绑定及调度预算；省略 reflection 时默认复用 foreground。"""
+    """主脑对话、摘要压缩、可选专用注意门控与主动思考设置。"""
 
     foreground: NonEmptyString
-    reflection: NonEmptyString
     attention: NonEmptyString | None = None
     foreground_retry: RetrySettings = Field(default_factory=RetrySettings)
-    reflection_retry: RetrySettings = Field(default_factory=RetrySettings)
     summary_retry: RetrySettings = Field(default_factory=RetrySettings)
     attention_retry: RetrySettings = Field(
         default_factory=lambda: RetrySettings(attempt_seconds=5.0, total_seconds=8.0)
     )
     foreground_turn: TurnSettings = Field(default_factory=TurnSettings)
-    reflection_turn: TurnSettings = Field(default_factory=TurnSettings)
     character: CharacterSettings = Field(default_factory=CharacterSettings)
     attention_batch_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.1
     attention_batch_size: PositiveInt = 8
     proactive_thinking: bool = False
     proactive_idle_seconds: PositiveSeconds = 300.0
-    reflection_batch_seconds: PositiveSeconds = 60.0
-    reflection_batch_turns: PositiveInt = 8
-    behavior_review_enabled: bool = True
-
-    @model_validator(mode="before")
-    @classmethod
-    def _default_reflection_to_foreground(cls, value: object) -> object:
-        if _is_mapping(value) and "foreground" in value and "reflection" not in value:
-            copied: dict[object, object] = dict(value)
-            copied["reflection"] = copied["foreground"]
-            return copied
-        return value
 
 
 class ContextSettings(_Settings):
-    """配置摘要阈值、媒体清理大小、近期轮数与 unknown 回执的整轮原文保护时长。
-
-    unknown_call_protection_seconds 从最新未知回执起算；过期只撤销自动保护，
-    不将未知效果改记为成功，也不解除计划、活动及监管的独立保护。
-    """
+    """上下文摘要触发阈值、历史媒体清理上限与近期轮次保护时长。"""
 
     summary_trigger: Fraction = 0.8
     summary_target: Fraction = 0.5
@@ -404,7 +457,7 @@ class ContextSettings(_Settings):
 
     @property
     def media_cleanup_threshold_bytes(self) -> int:
-        """将历史媒体清理阈值从 MB 换算为实际请求字节数（1 MB = 1,000,000 字节）。"""
+        """将历史媒体清理阈值从 MB 换算为字节数（1 MB = 1,000,000 字节）。"""
         return self.media_cleanup_threshold_mb * 1_000_000
 
     @model_validator(mode="after")
@@ -429,23 +482,26 @@ class ActivitySettings(_Settings):
         return self
 
 
-_BUILTIN_ENTRIES = {
-    "subagent": "purrcept_engine.plugins.subagent:factory",
-    "phone": "purrcept_engine.plugins.phone.plugin:factory",
-    "notebook": "purrcept_engine.plugins.notebook:factory",
-    "clock": "purrcept_engine.plugins.time:factory",
-    "bed": "purrcept_engine.plugins.rest:factory",
-    "qq": "purrcept_engine.plugins.qq:factory",
-    "computer": "purrcept_engine.plugins.computer:factory",
-    "browser": "purrcept_engine.plugins.browser.plugin:factory",
-    "meme": "purrcept_engine.plugins.meme:factory",
-    "gpt_image": "purrcept_engine.plugins.gpt_image:factory",
-    # 旧配置入口仍加载同一个工厂，能力路径由新版目录声明。
-    "image_generation": "purrcept_engine.plugins.gpt_image:factory",
-    "microphone": "purrcept_engine.plugins.audio.plugin:factory",
-    "live2d": "purrcept_engine.plugins.live2d.plugin:factory",
-    "voice_input": "purrcept_engine.plugins.voice_input:factory",
-}
+BUILTIN_PLUGIN_ENTRIES: Mapping[str, str] = MappingProxyType(
+    {
+        "subagent": "purrcept_engine.plugins.subagent:factory",
+        "phone": "purrcept_engine.plugins.phone.plugin:factory",
+        "notebook": "purrcept_engine.plugins.notebook:factory",
+        "clock": "purrcept_engine.plugins.time:factory",
+        "bed": "purrcept_engine.plugins.rest:factory",
+        "qq": "purrcept_engine.plugins.qq:factory",
+        "computer": "purrcept_engine.plugins.computer:factory",
+        "browser": "purrcept_engine.plugins.browser.plugin:factory",
+        "meme": "purrcept_engine.plugins.meme:factory",
+        "gpt_image": "purrcept_engine.plugins.gpt_image:factory",
+        # 旧配置别名仍加载同一工厂，供迁移前的平滑兼容。
+        "image_generation": "purrcept_engine.plugins.gpt_image:factory",
+        "microphone": "purrcept_engine.plugins.audio.plugin:factory",
+        "live2d": "purrcept_engine.plugins.live2d.plugin:factory",
+        "voice_input": "purrcept_engine.plugins.voice_input:factory",
+    }
+)
+_BUILTIN_ENTRIES = BUILTIN_PLUGIN_ENTRIES
 
 
 class PluginSettings(_Settings):
@@ -485,13 +541,14 @@ class WebSettings(_Settings):
 class EngineConfig(_Settings):
     """完整的宿主不可变启动配置快照。"""
 
+    schema_version: int = CURRENT_SCHEMA_VERSION
     host: HostSettings = Field(default_factory=HostSettings)
     models: Mapping[NonEmptyString, ModelSettings]
     subject: SubjectSettings
     context: ContextSettings = Field(default_factory=ContextSettings)
     execution: ExecutionSettings = Field(default_factory=ExecutionSettings)
     activities: ActivitySettings = Field(default_factory=ActivitySettings)
-    diagnostics: DiagnosticSettings = Field(default_factory=DiagnosticSettings)
+    storage: StorageSettings = Field(default_factory=StorageSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     console: bool = True
     web: WebSettings = Field(default_factory=WebSettings)
@@ -502,6 +559,11 @@ class EngineConfig(_Settings):
     _media_roots: tuple[Path, ...] | None = PrivateAttr(default=None)
 
     _room: tuple[str, PeerRoom] | None = PrivateAttr(default=None)
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _validate_schema_version(cls, value: object) -> int:
+        return validate_schema_version_value(value)
 
     @property
     def room(self) -> tuple[str, PeerRoom] | None:
@@ -550,21 +612,26 @@ class EngineConfig(_Settings):
     @model_validator(mode="after")
     def _check_model_references(self) -> Self:
         declared = ", ".join(sorted(self.models.keys())) or "无"
-        for purpose, name in (
-            ("foreground", self.subject.foreground),
-            ("reflection", self.subject.reflection),
-        ):
-            model = self.models.get(name)
-            if not isinstance(model, GenerationModelSettings):
-                raise ValueError(
-                    f"subject.{purpose} 引用了 '{name}'，"
-                    f"但它不是已声明的生成模型（当前已声明：{declared}）"
-                )
-        if self.subject.attention is not None and self.subject.attention not in self.models:
+        fg_model = self.models.get(self.subject.foreground)
+        if not isinstance(fg_model, GenerationModelSettings):
             raise ValueError(
-                f"subject.attention 引用了未声明的模型 '{self.subject.attention}'"
-                f"（当前已声明：{declared}）"
+                f"subject.foreground 引用了 '{self.subject.foreground}'，"
+                f"但它不是已声明的生成模型（当前已声明：{declared}）"
             )
+        if self.subject.attention is not None:
+            att_model = self.models.get(self.subject.attention)
+            if att_model is None:
+                raise ValueError(
+                    f"subject.attention 引用了未声明的模型 '{self.subject.attention}'"
+                    f"（当前已声明：{declared}）"
+                )
+            if not isinstance(att_model, DecisionModelSettings):
+                raise ValueError(
+                    f"subject.attention 引用了生成模型 '{self.subject.attention}'，"
+                    '但快速注意判断仅支持专用决策模型（kind = "decision"，例如 JEV）；'
+                    "如不需要快速筛选，请省略 subject.attention（消息将直接唤醒主脑），"
+                    "或运行 `purrcept-engine migrate` 自动升级旧配置。"
+                )
         instance_ids = [item.instance_id for item in self.plugins]
         if len(set(instance_ids)) != len(instance_ids):
             raise ValueError("plugins 中存在重复的 instance_id，请确保每个插件实例名称唯一")
@@ -585,40 +652,13 @@ class EngineConfig(_Settings):
         interpolate_env: bool = False,
         environ: Mapping[str, str] | None = None,
     ) -> Self:
-        """校验配置字典并按基准目录解析相对路径。
-
-        Args:
-            value: 待校验的原始配置字典。
-            base_dir: 解析 ``host.data_dir`` 与插件相对路径的绝对基准目录。
-            interpolate_env: 是否在校验前展开 ``${ENV_VAR}`` 环境变量占位符。
-            environ: 可选的自定义环境变量映射（默认读取 ``os.environ``）。
-
-        Returns:
-            已完成校验与路径解析的不可变 ``EngineConfig`` 实例。
-
-        Raises:
-            ConfigError: 字段缺失、类型不匹配、引用关系错误或环境变量未定义。
-        """
+        """校验配置字典并按基准目录解析相对路径，失败时给出拼写建议或迁移指引。"""
         prepared = expand_env_vars(value, environ=environ) if interpolate_env else value
         try:
             config = cls.model_validate(prepared)
         except ValidationError as error:
             issues = error.errors(include_input=False, include_context=False, include_url=False)
-            descriptions: list[str] = []
-            for issue in issues:
-                location = ".".join(str(part) for part in issue["loc"]) or "config"
-                if location == "knowledge":
-                    descriptions.append(
-                        "knowledge 已移除；向量配置请写在 notebook 插件的 "
-                        "[plugins.config.embedding] 中。"
-                    )
-                elif location.startswith("subject.memory_"):
-                    descriptions.append(
-                        f"{location} 已移除；自动记忆整理请写在 "
-                        "notebook 插件的 [plugins.config.consolidation] 中。"
-                    )
-                else:
-                    descriptions.append(f"{location}: {issue['msg']}")
+            descriptions = [_format_validation_issue(issue) for issue in issues]
             raise ConfigError("配置校验未通过：\n  - " + "\n  - ".join(descriptions)) from None
         return config.resolve(base_dir=base_dir)
 
@@ -631,13 +671,14 @@ class EngineConfig(_Settings):
             data_dir = base_dir / data_dir
 
         resolved = type(self)(
+            schema_version=self.schema_version,
             host=HostSettings(data_dir=data_dir.resolve(), close_seconds=self.host.close_seconds),
             models=self.models,
             subject=self.subject,
             context=self.context,
             execution=self.execution,
             activities=self.activities,
-            diagnostics=self.diagnostics,
+            storage=self.storage,
             logging=self.logging,
             console=self.console,
             web=self.web,
@@ -662,6 +703,91 @@ class EngineConfig(_Settings):
         return self.host.data_dir
 
 
+_SECTION_FIELDS: dict[tuple[str, ...], frozenset[str]] = {
+    (): frozenset(EngineConfig.model_fields),
+    ("host",): frozenset(HostSettings.model_fields),
+    ("storage",): frozenset(StorageSettings.model_fields),
+    ("logging",): frozenset(LoggingSettings.model_fields),
+    ("context",): frozenset(ContextSettings.model_fields),
+    ("execution",): frozenset(ExecutionSettings.model_fields),
+    ("activities",): frozenset(ActivitySettings.model_fields),
+    ("web",): frozenset(WebSettings.model_fields),
+    ("subject",): frozenset(SubjectSettings.model_fields),
+    ("subject", "character"): frozenset(CharacterSettings.model_fields),
+    ("subject", "foreground_retry"): frozenset(RetrySettings.model_fields),
+    ("subject", "summary_retry"): frozenset(RetrySettings.model_fields),
+    ("subject", "attention_retry"): frozenset(RetrySettings.model_fields),
+    ("subject", "foreground_turn"): frozenset(TurnSettings.model_fields),
+}
+_GENERATION_MODEL_FIELDS = frozenset(GenerationModelSettings.model_fields)
+_DECISION_MODEL_FIELDS = frozenset(DecisionModelSettings.model_fields)
+_PLUGIN_FIELDS = frozenset({"instance_id", "entry", "enabled", "config"})
+
+
+def _valid_fields_for_parent(parent_loc: tuple[str | int, ...]) -> frozenset[str] | None:
+    """根据 Pydantic 错误路径推断该表允许的字段集合，供未知字段拼写纠错使用。"""
+    str_parts = tuple(str(part) for part in parent_loc)
+    if str_parts in _SECTION_FIELDS:
+        return _SECTION_FIELDS[str_parts]
+    if len(str_parts) == 3 and str_parts[0] == "models":
+        if str_parts[2] == "generation":
+            return _GENERATION_MODEL_FIELDS
+        if str_parts[2] == "decision":
+            return _DECISION_MODEL_FIELDS
+    if len(str_parts) == 2 and str_parts[0] == "models":
+        return _GENERATION_MODEL_FIELDS | _DECISION_MODEL_FIELDS
+    if len(parent_loc) == 2 and parent_loc[0] == "plugins" and isinstance(parent_loc[1], int):
+        return _PLUGIN_FIELDS
+    return None
+
+
+def _extract_loc(raw_loc: object) -> tuple[str | int, ...]:
+    if _is_tuple(raw_loc) or _is_list(raw_loc):
+        return tuple(part for part in raw_loc if isinstance(part, (str, int)))
+    return ()
+
+
+def _format_validation_issue(issue: Mapping[str, object]) -> str:
+    loc = _extract_loc(issue.get("loc", ()))
+    display_parts = [
+        str(part)
+        for index, part in enumerate(loc)
+        if not (
+            index == 2
+            and len(loc) >= 3
+            and loc[0] == "models"
+            and part in {"generation", "decision"}
+        )
+    ]
+    location = ".".join(display_parts) or "config"
+    msg = str(issue.get("msg", "配置字段无效"))
+    issue_type = str(issue.get("type", ""))
+
+    if location == "knowledge":
+        return "knowledge 已移除；向量配置请写在 notebook 插件的 [plugins.config.embedding] 中。"
+    if location.startswith("subject.memory_"):
+        return (
+            f"{location} 已移除；"
+            "自动记忆整理请写在 notebook 插件的 [plugins.config.consolidation] 中。"
+        )
+    if location == "diagnostics":
+        return (
+            "diagnostics 已在 schema_version = 2 中替换为 [storage]；"
+            "请运行 `purrcept-engine migrate` 自动备份并迁移。"
+        )
+    if len(loc) == 2 and loc[0] == "subject" and str(loc[1]) in _LEGACY_SUBJECT_FIELDS:
+        return (
+            f"{location} 已随后台行为审查一起移除；"
+            "请运行 `purrcept-engine migrate` 自动备份并清理旧字段。"
+        )
+    if issue_type == "extra_forbidden" and loc:
+        bad_key = str(loc[-1])
+        valid = _valid_fields_for_parent(loc[:-1])
+        if valid is not None:
+            return suggest_unknown_field(location, bad_key, valid)
+    return f"{location}: {msg}"
+
+
 def _detect_toml_conflict_hint(raw_bytes: bytes) -> str:
     """检测常见的 TOML 新手陷阱（如同时保留了 plugins = [] 与 [[plugins]]）。"""
     text = raw_bytes.decode("utf-8", errors="ignore")
@@ -675,19 +801,33 @@ def _detect_toml_conflict_hint(raw_bytes: bytes) -> str:
     return ""
 
 
-def load_config(path: Path, *, environ: Mapping[str, str] | None = None) -> EngineConfig:
+def load_config(
+    path: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    auto_migrate: bool = False,
+) -> EngineConfig:
     """读取并校验 TOML 配置文件，自动展开 ``${ENV_VAR}`` 并以文件所在目录解析路径。
 
-    Args:
-        path: TOML 配置文件路径。
-        environ: 可选的环境变量映射，默认使用 ``os.environ``。
-
-    Returns:
-        已解析路径并通过完整校验的 ``EngineConfig``。
-
-    Raises:
-        ConfigError: 文件无法读取、TOML 语法错误（附行列号）或配置字段校验失败。
+    当 ``auto_migrate=True`` 且检测到旧版（v1）配置时，先自动备份并原位迁移至 v2 再加载。
     """
+    if auto_migrate:
+        from purrcept_engine.app.config_migration import migrate_config_file
+
+        result = migrate_config_file(path, dry_run=False, environ=environ, recursive=False)
+        if result.migrated:
+            backup_note = f"（原文件已备份至 {result.backup_path}）" if result.backup_path else ""
+            _logger.info(
+                "已自动将配置 %s 从 v%d 迁移至 v%d%s：%s",
+                path,
+                result.from_version,
+                result.to_version,
+                backup_note,
+                "；".join(result.changes),
+            )
+            for warning in result.warnings:
+                _logger.warning("配置迁移提示：%s", warning)
+
     return EngineConfig.validate(
         read_config_toml(path),
         base_dir=path.absolute().parent,
