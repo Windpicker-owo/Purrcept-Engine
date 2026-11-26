@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 from purrcept_engine import ConfigError, EngineHost, load_config
@@ -14,7 +15,8 @@ from purrcept_engine import ConfigError, EngineHost, load_config
 
 async def main() -> None:
     """读取本地 v2 配置，执行一次明确控制台行动并优雅关闭宿主。"""
-    config = load_config(Path("purrcept.toml"))
+    config_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("purrcept.toml")
+    config = load_config(config_path)
     if not config.console:
         raise ConfigError("本示例要求配置 console = true。")
     host = EngineHost(config)

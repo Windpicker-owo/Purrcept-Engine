@@ -19,7 +19,7 @@ from typing import cast
 
 import tomlkit
 from tomlkit.exceptions import ParseError
-from tomlkit.items import AoT, Table
+from tomlkit.items import AoT, Comment, Item, Table, Whitespace
 
 from purrcept_engine.app.config import (
     CURRENT_SCHEMA_VERSION,
@@ -129,6 +129,18 @@ def has_legacy_v1_fields(data: Mapping[str, object]) -> bool:
     return False
 
 
+def _replace_document(doc: tomlkit.TOMLDocument, rendered: str) -> None:
+    """用重排后的 TOML 文本原位刷新文档，避免 doc.clear() 残留顶层注释导致重复。"""
+    fresh = tomlkit.parse(rendered)
+    dict_cls = cast(type[dict[str, object]], dict)
+    doc_map = cast(dict[str, object], doc)
+    fresh_map = cast(dict[str, object], fresh)
+    dict_cls.clear(doc_map)
+    dict_cls.update(doc_map, dict_cls.items(fresh_map))
+    doc.__dict__.clear()
+    doc.__dict__.update(fresh.__dict__)
+
+
 def _insert_top_schema_version(doc: tomlkit.TOMLDocument, version: int) -> None:
     """将 schema_version 置于文件顶部（保留开头注释与空行），确保位于根表且索引同步。"""
     if "schema_version" in doc:
@@ -139,7 +151,7 @@ def _insert_top_schema_version(doc: tomlkit.TOMLDocument, version: int) -> None:
     while insert_at < len(entries) and entries[insert_at][0] is None:
         insert_at += 1
 
-    rebuilt = tomlkit.document()
+    rebuilt = tomlkit.TOMLDocument(parsed=True)
     for key, item in entries[:insert_at]:
         rebuilt.append(key, item)
     rebuilt.add("schema_version", version)
@@ -148,9 +160,50 @@ def _insert_top_schema_version(doc: tomlkit.TOMLDocument, version: int) -> None:
     for key, item in entries[insert_at:]:
         rebuilt.append(key, item)
 
-    doc.clear()
-    for key, item in rebuilt.body:
-        doc.append(key, item)
+    _replace_document(doc, tomlkit.dumps(rebuilt))
+
+
+def _extract_trailing_table_trivia(table: Table) -> list[Item]:
+    """提取表体末尾附着的独立注释与空行，避免删除旧表时误吞紧随其后的用户注释。"""
+    body = table.value.body
+    idx = len(body)
+    while idx > 0:
+        key, item = body[idx - 1]
+        if key is None and isinstance(item, (Comment, Whitespace)):
+            idx -= 1
+            continue
+        break
+    trailing = [item for _, item in body[idx:]]
+    if any(isinstance(item, Comment) for item in trailing):
+        return trailing
+    # 若表末是嵌套子表（如 [diagnostics.extra]），注释会附着在最后一个子表的末尾。
+    if idx > 0:
+        last_item = body[idx - 1][1]
+        if isinstance(last_item, Table):
+            return _extract_trailing_table_trivia(last_item)
+    return []
+
+
+def _remove_table_preserving_comments(doc: tomlkit.TOMLDocument, table_key: str) -> None:
+    """删除文档顶层表，并将附着在其末尾的独立注释留在原位置。"""
+    entries = list(doc.body)
+    rebuilt = tomlkit.TOMLDocument(parsed=True)
+    for key, item in entries:
+        if key is not None and key.key == table_key:
+            trailing = _extract_trailing_table_trivia(item) if isinstance(item, Table) else []
+            if trailing:
+                prev_text = tomlkit.dumps(rebuilt)
+                if not prev_text or prev_text.endswith(("\n\n", "\r\n\r\n")):
+                    while trailing and isinstance(trailing[0], Whitespace):
+                        trailing.pop(0)
+                for trivia in trailing:
+                    rebuilt.append(None, trivia)
+                if not tomlkit.dumps(rebuilt).endswith("\n"):
+                    rebuilt.append(None, tomlkit.nl())
+            continue
+        rebuilt.append(key, item)
+
+    _replace_document(doc, tomlkit.dumps(rebuilt))
 
 
 def _migrate_diagnostics_to_storage(
@@ -209,7 +262,7 @@ def _migrate_diagnostics_to_storage(
         storage["debug_trace_max_count"] = 0
         mapped_notes.append("debug_trace_max_count = 0")
 
-    del doc["diagnostics"]
+    _remove_table_preserving_comments(doc, "diagnostics")
     detail = f"（已映射：{', '.join(mapped_notes)}）" if mapped_notes else ""
     changes.append(f"已将旧版 [diagnostics] 迁移为 [storage]{detail}")
 

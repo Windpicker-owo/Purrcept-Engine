@@ -107,7 +107,7 @@ class PanelController:
             invoke: 借用共享目录与执行器调用单能力的有限入口。
             activities: 此宿主唯一的活动状态提交服务。
             proactive: 主体拥有的空闲思考开关，不取得模型或世界能力。
-            human_feedback: 同库人工评价端口，复用原反馈与反思消费者。
+            human_feedback: 同库人工评价账本，保存评价并直接投递至前台主脑。
 
         Raises:
             ControlError: 插件面板重复操作或借用了其他插件能力；

@@ -179,6 +179,46 @@ retained_bytes = 67108864
     assert parsed["storage"]["debug_trace_max_mb"] == 64
 
 
+def test_migrate_v1_preserves_standalone_comment_between_diagnostics_and_plugins() -> None:
+    text = """# 顶部注释不应重复
+
+[models.main]
+model = "openai/qwen2.5:14b"
+api_base = "http://127.0.0.1:11434/v1"
+
+[subject]
+foreground = "main"
+
+[diagnostics]
+retention_days = 3
+retained_bytes = 1073741824
+
+# 图片生成旧插件入口测试
+# 第二行插件说明注释
+[[plugins]]
+instance_id = "img"
+entry = "image_generation"
+[plugins.config]
+computer_id = "computer"
+api_key = "${OPENAI_API_KEY}"
+"""
+    doc = tomlkit.parse(text)
+    migrate_v1_to_v2(doc)
+
+    rendered = tomlkit.dumps(doc)
+    assert rendered.count("# 顶部注释不应重复") == 1
+    assert rendered.count("# 图片生成旧插件入口测试") == 1
+    assert "# 图片生成旧插件入口测试\n# 第二行插件说明注释\n[[plugins]]" in rendered
+
+    parsed = tomllib.loads(rendered)
+    assert "diagnostics" not in parsed
+    assert parsed["storage"] == {
+        "debug_trace_ttl_hours": 72,
+        "debug_trace_max_mb": 32,
+    }
+    assert parsed["plugins"][0]["entry"] == "gpt_image"
+
+
 def test_migrate_config_file_dry_run_and_idempotent_upgrade_with_unset_env_vars(
     tmp_path: Path,
 ) -> None:
