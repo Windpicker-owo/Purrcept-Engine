@@ -1,9 +1,4 @@
-"""保留网页正文抽取语义，完整结果交宿主分页，不在抽取层截断。
-
-Markdown沿用trafilatura及无正文识别时的基础HTML转换；plain text保留可见
-标签文本。基础转换是原有呈现方式，返回明确renderer，缺依赖或实际抽取
-异常不降级。HTML原始材料由BrowserSession另外保存并关联，不从本文反造。
-"""
+"""将完整网页 HTML 抽取为 Markdown（trafilatura 优先，回退基础 HTML 解析）或纯文本。"""
 
 from __future__ import annotations
 
@@ -20,17 +15,7 @@ _HEADINGS = {f"h{level}": level for level in range(1, 7)}
 
 
 def html_to_markdown(html: str) -> tuple[str, str]:
-    """完整Markdown及实际renderer。
-
-    Args:
-        html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-
-    Returns:
-        基于完整 HTML 抽取得到的 Markdown 正文，未按模型页长截断。
-
-    Note:
-        未识别主体时使用原有基础转换。
-    """
+    """将完整 HTML 转为 Markdown，返回 (正文, renderer 名称)。"""
     from trafilatura import extract
 
     extracted = extract(
@@ -49,14 +34,7 @@ def html_to_markdown(html: str) -> tuple[str, str]:
 
 
 def html_to_text(html: str) -> str:
-    """完整可见文本，保留换行，不提前取前8000字符。
-
-    Args:
-        html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-
-    Returns:
-        基于完整 HTML 抽取得到的纯文本正文。
-    """
+    """从完整 HTML 提取可见纯文本并保留块级换行。"""
     parser = _TextParser()
     parser.feed(html)
     parser.close()
@@ -64,10 +42,9 @@ def html_to_text(html: str) -> str:
 
 
 class _MarkdownParser(HTMLParser):
-    """保留基础块级/链接呈现；跳过区域用深度计数，防止内部文本混入正文。"""
+    """基础 HTML 到 Markdown 转换器，跳过 script/style 等不可见标签。"""
 
     def __init__(self) -> None:
-        """为一次 HTML 转 Markdown 创建独立的标签和正文收集状态。"""
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
         self._skip_depth = 0
@@ -75,12 +52,6 @@ class _MarkdownParser(HTMLParser):
         self._link_text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """按文档顺序采用当前开始标签，更新抽取器的嵌套状态。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-            attrs: 当前 HTML 开始标签的属性列表。
-        """
         if tag in _SKIP_TAGS:
             self._skip_depth += 1
             return
@@ -107,11 +78,6 @@ class _MarkdownParser(HTMLParser):
             self._chunks.append("`")
 
     def handle_endtag(self, tag: str) -> None:
-        """按文档顺序闭合当前标签，结束对应文本收集范围。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-        """
         if tag in _SKIP_TAGS and self._skip_depth:
             self._skip_depth -= 1
             return
@@ -134,11 +100,6 @@ class _MarkdownParser(HTMLParser):
             self._chunks.append("\n")
 
     def handle_data(self, data: str) -> None:
-        """收集当前允许范围内的正文，不采用被跳过标签的内容。
-
-        Args:
-            data: HTMLParser 解码字符实体后交付的当前正文片段。
-        """
         if self._skip_depth:
             return
         if self._href is not None:
@@ -147,7 +108,6 @@ class _MarkdownParser(HTMLParser):
         self._chunks.append(data)
 
     def text(self) -> str:
-        """合并已收集正文，规范段落空白后返回完整文本。"""
         joined = "".join(self._chunks)
         joined = _WHITESPACE.sub("\n", joined)
         joined = _MULTI_BLANK.sub("\n\n", joined)
@@ -155,21 +115,14 @@ class _MarkdownParser(HTMLParser):
 
 
 class _TextParser(HTMLParser):
-    """保留可见标签文本和块换行，嵌套跳过区域必须完整结束才恢复收集。"""
+    """可见文本提取器，跳过嵌套的不可见标签。"""
 
     def __init__(self) -> None:
-        """为一次 HTML 纯文本抽取创建独立的跳过范围和正文缓冲。"""
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
         self._skip_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """按文档顺序采用当前开始标签，更新抽取器的嵌套状态。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-            attrs: 当前 HTML 开始标签的属性列表。
-        """
         del attrs
         if tag in _SKIP_TAGS:
             self._skip_depth += 1
@@ -180,26 +133,15 @@ class _TextParser(HTMLParser):
             self._chunks.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        """按文档顺序闭合当前标签，结束对应文本收集范围。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-        """
         if tag in _SKIP_TAGS and self._skip_depth:
             self._skip_depth -= 1
 
     def handle_data(self, data: str) -> None:
-        """收集当前允许范围内的正文，不采用被跳过标签的内容。
-
-        Args:
-            data: HTMLParser 解码字符实体后交付的当前正文片段。
-        """
         if self._skip_depth:
             return
         self._chunks.append(data)
 
     def text(self) -> str:
-        """合并已收集正文，规范段落空白后返回完整文本。"""
         joined = "".join(self._chunks)
         joined = _WHITESPACE.sub("\n", joined)
         joined = _MULTI_BLANK.sub("\n\n", joined)

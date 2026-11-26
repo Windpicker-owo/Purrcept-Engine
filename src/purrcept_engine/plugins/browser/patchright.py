@@ -1,57 +1,134 @@
-"""真实Patchright单页资源、逐跳文档导航保护与最近快照句柄。
-
-SDK只在start加载，所有取得的资源立即保存；close逆序收回监听、上下文和
-SDK。目标程序解析见locate，不安装软件。普通_blank链接仍保留click handler
-并改成当前页；脚本popup被阻止。内部错误不伪造空树、旧标题或成功请求。
-"""
+"""Patchright 单页浏览器驱动：解析本机浏览器路径、安装 CDP 导航策略并执行页面交互。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserError,
     BrowserInputError,
+    BrowserSettings,
     ImageCapture,
+    NavigationPolicy,
     PageView,
     SnapshotResult,
 )
-from purrcept_engine.plugins.browser.navigation import NavigationPolicy
-from purrcept_engine.plugins.browser.settings import BrowserSettings
 from purrcept_engine.values import JsonObject
 
 if TYPE_CHECKING:
     from patchright.async_api import Browser, BrowserContext, Locator, Page, Playwright, Route
 
 
+@dataclass(frozen=True, slots=True)
+class BrowserLaunch:
+    """解析后的浏览器启动参数（可执行文件路径或渠道名）。"""
+
+    executable_path: str | None
+    channel: str | None
+    kind: str
+
+
+def resolve_launch(
+    settings: BrowserSettings, *, environ: Mapping[str, str] | None = None
+) -> BrowserLaunch:
+    """按显式路径、本机 Chrome/Edge 安装位置、缓存或内置 Chromium 顺序解析浏览器启动方式。"""
+    configured = settings.executable_path
+    if configured is not None:
+        if not configured.is_file():
+            raise FileNotFoundError("配置的浏览器executable_path不是文件。")
+        return BrowserLaunch(str(configured), None, "custom")
+    channel = settings.channel.strip().lower()
+    if not channel:
+        return BrowserLaunch(None, None, "bundled-chromium")
+    env = os.environ if environ is None else environ
+    families = (channel, "msedge") if channel == "chrome" else (channel,)
+    for family in families:
+        if family.startswith("chrome"):
+            folder = {
+                "chrome": "Chrome",
+                "chrome-beta": "Chrome Beta",
+                "chrome-dev": "Chrome Dev",
+                "chrome-canary": "Chrome SxS",
+            }.get(family)
+            suffix = None if folder is None else ("Google", folder, "Application", "chrome.exe")
+        elif family.startswith("msedge"):
+            folder = {
+                "msedge": "Edge",
+                "msedge-beta": "Edge Beta",
+                "msedge-dev": "Edge Dev",
+                "msedge-canary": "Edge SxS",
+            }.get(family)
+            suffix = None if folder is None else ("Microsoft", folder, "Application", "msedge.exe")
+        else:
+            return BrowserLaunch(None, channel, channel)
+        if suffix is None:
+            return BrowserLaunch(None, channel, channel)
+        candidates = tuple(
+            Path(env[key]).joinpath(*suffix)
+            for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432")
+            if env.get(key)
+        )
+        if environ is None:
+            candidates += _registry_paths(suffix[-1])
+        if family.startswith("chrome"):
+            candidates += _cache_paths(env)
+        for path in dict.fromkeys(candidates):
+            if path.is_file():
+                return BrowserLaunch(str(path), None, family)
+    return BrowserLaunch(None, None, "bundled-chromium")
+
+
+def _registry_paths(executable: str) -> tuple[Path, ...]:
+    import winreg
+
+    found: list[Path] = []
+    key_path = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{executable}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, key_path) as key:
+                value: object = winreg.QueryValueEx(key, "")[0]
+        except FileNotFoundError:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("已安装浏览器的注册表路径无效。")
+        found.append(Path(value))
+    return tuple(found)
+
+
+def _cache_paths(environ: Mapping[str, str]) -> tuple[Path, ...]:
+    configured = environ.get("PLAYWRIGHT_BROWSERS_PATH") or environ.get("PATCHRIGHT_BROWSERS_PATH")
+    local = environ.get("LOCALAPPDATA")
+    if configured:
+        cache = Path(configured)
+    elif local:
+        cache = Path(local) / "ms-playwright"
+    else:
+        return ()
+    if not cache.is_dir():
+        return ()
+    return tuple(
+        child / directory / "chrome.exe"
+        for child in sorted(cache.glob("chrome-*"), reverse=True)
+        for directory in ("chrome-win64", "chrome-win")
+    )
+
+
 class _DocumentSession(Protocol):
-    """SDK的CDP标注不完整，只声明实际使用的JSON/ACK接缝，不另造传输层。"""
+    """CDP 会话回调与指令发送接口。"""
 
-    def on(self, event: str, callback: Callable[[dict[str, object]], None]) -> None:
-        """登记当前文档会话的原生事件回调。
+    def on(self, event: str, callback: Callable[[dict[str, object]], None]) -> None: ...
 
-        Args:
-            event: 当前协议实际交付的事件，不从状态猜测事件发生。
-            callback: 底层库调用的同步回调，跨线程状态交回所属事件循环。
-        """
-        ...
+    async def send(self, method: str, params: JsonObject | None = None) -> object: ...
 
-    async def send(self, method: str, params: JsonObject | None = None) -> object:
-        """向当前文档会话发送一次明确协议方法。
-
-        Args:
-            method: 底层文档协议的方法名。
-            params: 当前原生协议方法使用的显式参数。
-        """
-        ...
-
-    async def detach(self) -> None:
-        """释放当前文档协议会话与页面的借用关系。"""
-        ...
+    async def detach(self) -> None: ...
 
 
 _LOG = logging.getLogger(__name__)
@@ -167,14 +244,9 @@ class _DocumentGuard:
 
 
 class PatchrightDriver:
-    """由BrowserSession创建的单页驱动，配置/句柄都不进入行动Worker。"""
+    """基于 Patchright 的单页浏览器驱动，维护页面、CDP 文档保护与快照句柄。"""
 
     def __init__(self, settings: BrowserSettings) -> None:
-        """构造不加载SDK、不找程序或建立网络连接。
-
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-        """
         self.settings = settings
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
@@ -189,18 +261,12 @@ class PatchrightDriver:
 
     @property
     def alive(self) -> bool:
-        """只查实际页面资源状态，不重新读取页面。"""
+        """返回当前页面是否仍打开。"""
         return self._page is not None and not self._page.is_closed()
 
     async def start(self) -> None:
-        """原有CDP或持久上下文选择，失败不自动重发另一会话。
-
-        Raises:
-            BrowserError: 浏览器资源已开始关闭；CDP浏览器没有可借用的上下文。
-        """
+        """按配置连接 CDP 浏览器或启动持久化 Chromium 上下文。"""
         from patchright.async_api import async_playwright
-
-        from purrcept_engine.plugins.browser.locate import resolve_launch
 
         if self._close_task is not None:
             raise BrowserError("浏览器资源已开始关闭。")
@@ -235,17 +301,7 @@ class PatchrightDriver:
         self._handles.clear()
 
     async def set_navigation_policy(self, policy: NavigationPolicy) -> None:
-        """CDP Fetch逐跳暂停Document。
-
-        Args:
-            policy: 覆盖文档请求、逐跳重定向及弹窗的站点访问规则。
-
-        Raises:
-            BrowserError: 浏览器尚未取得上下文。
-
-        Note:
-            上下文路由拒绝衍生或归属未知的新页面。
-        """
+        """安装上下文弹窗拦截与 CDP Fetch 逐跳文档导航策略。"""
         context = self._context
         if context is None or self._page is None:
             raise BrowserError("浏览器尚未取得上下文。")
@@ -342,18 +398,7 @@ class PatchrightDriver:
         return result
 
     async def open(self, url: str, *, timeout_seconds: float) -> PageView:
-        """导航前的session预检之外，每一次请求仍由已安装策略核验。
-
-        Args:
-            url: 本次明确访问的资源 URL，实际请求仍须通过对应策略。
-            timeout_seconds: 本次操作的等待上限（秒），不得扩大所属行动或活动期限。
-
-        Returns:
-            此次操作实际取得的页面 URL、标题与可用的状态信息。
-
-        Raises:
-            BrowserActionError: 导航已完成，但页面状态取得失败。
-        """
+        """导航至目标 URL 并返回页面视图（逐跳请求仍由 CDP 策略校验）。"""
         from patchright.async_api import Error
 
         await self._restore_page(replace=self._error_page_pending)
@@ -445,13 +490,18 @@ class PatchrightDriver:
         try:
             return await self._view()
         except Error as error:
+            detail = redact_secrets(str(error)).strip()
             facts: JsonObject = {
                 "operation": operation,
                 "interaction": "confirmed",
                 "page_state": "failed",
                 "error_type": type(error).__name__,
+                **({"error": detail} if detail else {}),
             }
-            raise BrowserActionError("实际交互已完成，但后续页面状态取得失败。", facts) from error
+            suffix = f"（{detail}）" if detail else ""
+            raise BrowserActionError(
+                f"实际交互已完成，但后续页面状态取得失败{suffix}。", facts
+            ) from error
 
     async def click(self, handle: str) -> PageView:
         """只修改_blank目标，不用goto代替真实click handler。
@@ -476,23 +526,7 @@ class PatchrightDriver:
         return await self._after_action("click")
 
     async def type_text(self, handle: str, text: str, *, delay_ms: float, submit: bool) -> PageView:
-        """实际清空/输入/Enter分阶段。
-
-        Args:
-            handle: 当前所有者持有的原生句柄。
-            text: 本次明确传输、输入或呈现的完整文本。
-            delay_ms: 逐字输入的延迟毫秒数。
-            submit: 是否在完成文字输入后明确发送 Enter。
-
-        Returns:
-            此次操作实际取得的页面 URL、标题与可用的状态信息。
-
-        Raises:
-            BrowserActionError: 浏览器输入部分步骤失败，实际效果见回执。
-
-        Note:
-            不因后续状态失败重做输入。
-        """
+        """聚焦、清空并输入文本，可选按 Enter 提交；中途失败在 facts 中记录各步状态。"""
         from patchright.async_api import Error
 
         locator = self._handle(handle)
@@ -569,14 +603,7 @@ class PatchrightDriver:
         return ImageCapture(data, "image/jpeg", "page-screenshot")
 
     async def save(self, handle: str) -> ImageCapture:
-        """原图不可取得时沿用元素截图，但明确保留原图失败原因。
-
-        Args:
-            handle: 当前所有者持有的原生句柄。
-
-        Returns:
-            实际取得的完整图像、编码与获取方式。
-        """
+        """优先下载 img 元素的原图，失败时降级为元素截图并保留原图失败原因。"""
         from patchright.async_api import Error
 
         locator, page = self._handle(handle), self._require_page()
@@ -595,7 +622,9 @@ class PatchrightDriver:
                         f"原图响应不可用：status={response.status}，type={media_type}。"
                     )
                 except Error as error:
-                    original_error = f"原图取得失败：{type(error).__name__}。"
+                    detail = redact_secrets(str(error)).strip()
+                    suffix = f"：{detail}" if detail else "。"
+                    original_error = f"原图取得失败（{type(error).__name__}）{suffix}"
             else:
                 original_error = "img没有可取得的src。"
         data = await locator.screenshot(type="jpeg", quality=self.settings.screenshot_quality)

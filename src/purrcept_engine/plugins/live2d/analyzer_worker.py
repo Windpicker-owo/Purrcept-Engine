@@ -19,21 +19,12 @@ from purrcept_engine.values import JsonObject, decode_object, encode_json
 
 
 class _Function(Protocol):
-    """已经按OVR公开C ABI登记的函数指针，整数状态码须在边界校验。"""
+    """已绑定 OVRLipSync C ABI 签名的 ctypes 函数指针。"""
 
     argtypes: list[object]
     restype: object
 
-    def __call__(self, *arguments: object) -> object:
-        """按已绑定的 C ABI 执行一次原生文件操作。
-
-        Args:
-            arguments: 按已装配参数模型校验的能力关键字参数。
-
-        Note:
-            传入C ABI对象并交回待核验原生值。
-        """
-        ...
+    def __call__(self, *arguments: object) -> object: ...
 
 
 def _function(library: ct.CDLL, name: str, arguments: list[object], result: object) -> _Function:

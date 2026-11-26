@@ -1,9 +1,4 @@
-"""拥有梗收藏文件、每日扫描任务和可靠的刺激交接。
-
-MemeRuntime 串行修改本地 JSON 状态；HTTP 由独占 MemeClient 完成，输入只经
-InputPort 接管。先保存待投提醒再提交宿主，最后推进已见版本和日期。崩溃窗口
-内重投完全相同的事件，由宿主原生身份去重；不发送 QQ 或其他外部消息。
-"""
+"""梗百科运行时：管理本地收藏持久化、每日更新扫描与刺激提交。"""
 
 from __future__ import annotations
 
@@ -40,19 +35,7 @@ _MIB = 1024 * 1024
 
 
 def load_state(path: Path, *, max_mib: int = DEFAULT_STATE_MAX_MIB) -> MemeState:
-    """读取插件独占的完整状态；损坏时拒绝启动，不能覆盖成空收藏。
-
-    Args:
-        path: 工厂确定的实例状态文件绝对路径。
-        max_mib: 本实例读取和写入使用的同一状态大小上限。
-
-    Returns:
-        已校验状态；首次使用时为空状态。
-
-    Raises:
-        OSError: 文件读取失败或超过大小上限。
-        ValueError: 文件结构或版本无效。
-    """
+    """读取并校验本地梗收藏 JSON 状态；文件不存在时返回空状态。"""
     max_bytes = max_mib * _MIB
     try:
         with path.open("rb") as source:
@@ -65,7 +48,7 @@ def load_state(path: Path, *, max_mib: int = DEFAULT_STATE_MAX_MIB) -> MemeState
 
 
 def _write_state(path: Path, state: MemeState, max_mib: int) -> None:
-    """同目录原子发布；只替换完整文件，失败保留旧状态并清理临时文件。"""
+    """同目录写临时文件并原子替换状态文件。"""
     data = state.model_dump_json().encode("utf-8")
     if len(data) > max_mib * _MIB:
         raise OSError(f"梗收藏状态超过 {max_mib} MiB，请提高 state_max_mib 或备份归档。")
@@ -82,18 +65,12 @@ def _write_state(path: Path, state: MemeState, max_mib: int) -> None:
 
 
 def _fingerprint(item: Meme) -> str:
-    """列表版本包含时间和实际内容，更新时间缺失时仍能识别可观察变化。"""
+    """计算词条快照的内容指纹，用于识别更新。"""
     return hashlib.sha256(item.model_dump_json().encode()).hexdigest()
 
 
 class MemeRuntime:
-    """由插件 build 创建的单事件循环资源所有者。
-
-    Note:
-        所有写入和刺激提交都有独立任务持有，即使能力观察者取消也继续完成。
-        stop_inputs 停止定时接入并等待在途检查；close 等待能力归还后关闭 HTTP。
-        状态文件仅供本实例写入，不支持外部编辑器或多宿主并发修改。
-    """
+    """梗百科插件运行时：串行维护本地状态文件与每日扫描定时循环。"""
 
     def __init__(
         self,
@@ -106,17 +83,6 @@ class MemeRuntime:
         *,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        """借用有限输入端口，接收已经校验的本地状态，不启动任务。
-
-        Args:
-            instance_id: 用于刺激去重范围的稳定插件身份。
-            settings: 工厂已校验的扫描、时区和日程配置。
-            client: 转交本实例独占和关闭的公开 API 客户端。
-            inputs: 宿主的正式输入接管端口。
-            path: 本实例独占的状态文件。
-            state: 从该文件取得的完整状态。
-            now: 带时区的墙钟采样函数，测试可显式替换。
-        """
         self.instance_id, self.settings = instance_id, settings
         self.client, self.inputs = client, inputs
         self.path, self.state, self.now = path, state, now
@@ -129,12 +95,11 @@ class MemeRuntime:
         self._failure: JsonObject | None = None
 
     def _finished[T](self, task: asyncio.Task[T]) -> None:
-        """收取被取消观察者留下的异常，并把实际故障交给状态投影。"""
         if not task.cancelled() and (error := task.exception()) is not None:
             self._failure = {"error_type": type(error).__name__, "error": str(error)}
 
     async def _owned(self, operation: Callable[[], Awaitable[JsonObject]]) -> JsonObject:
-        """观察取消不撤销已开始的文件发布或宿主接管，关闭仍收回实际任务。"""
+        """Note: 屏蔽调用方取消以免中断写盘或刺激入库，由 close 统一等待完成。"""
         if self._closing:
             raise HostStateError("梗百科插件已关闭。")
 
@@ -148,28 +113,14 @@ class MemeRuntime:
         return await asyncio.shield(task)
 
     async def _save(self, state: MemeState) -> None:
-        """写线程完成后才发布内存状态；调用者须持有本实例操作锁和任务所有权。"""
         await asyncio.to_thread(_write_state, self.path, state, self.settings.state_max_mib)
         self.state = state
 
     async def favorite(self, slug: str) -> JsonObject:
-        """从远端读取详情后收藏；重复收藏保持原快照，不依赖网络。
-
-        Args:
-            slug: 搜索或详情返回的词条身份。
-
-        Returns:
-            收藏快照及 added，重复收藏时 added 为 False。
-
-        Raises:
-            MemeAPIError: 新收藏的词条无法读取。
-            OSError: 收藏无法完整保存。
-            HostStateError: 本实例已关闭。
-        """
+        """拉取词条详情并收藏到本地（已收藏的词条直接离线返回原快照）。"""
         return await self._owned(lambda: self._favorite(slug))
 
     async def _favorite(self, slug: str) -> JsonObject:
-        """先取得详情再原子发布，避免网络失败留下只有身份的半份收藏。"""
         async with self._lock:
             existing = self.state.favorites.get(slug)
             if existing is not None:
@@ -180,15 +131,7 @@ class MemeRuntime:
             return {"added": True, "item": item.as_json()}
 
     async def list_favorites(self, limit: int, offset: int) -> JsonObject:
-        """分页读取本地收藏，离线可用，顺序固定为收藏先后。
-
-        Args:
-            limit: 本页最多返回的收藏数。
-            offset: 跳过的收藏数。
-
-        Returns:
-            收藏快照、总数和 has_more；快照不代表远端当前版本。
-        """
+        """分页读取本地已收藏的词条列表。"""
         async with self._lock:
             items = list(self.state.favorites.values())
             return {
@@ -200,21 +143,7 @@ class MemeRuntime:
             }
 
     async def refresh_updates(self) -> JsonObject:
-        """立即检查最近更新并提交至多一条 bot 刺激；成功后计作当天检查。
-
-        Returns:
-            changed_count、扫描窗口是否截断及实际 input_id；无变化时不提交输入。
-
-        Raises:
-            MemeAPIError: 远端不可用或响应无效。
-            OSError: 本地待投状态无法保存。
-            StorageError: 宿主拒收；待投原文保留，下次继续交接。
-            HostStateError: 本实例或宿主已关闭。
-
-        Note:
-            首次检查提醒最近窗口中的词条，后续仅提醒该窗口内新增或变化的版本。
-            最多扫描 max_pages * 30 条；不承诺穷尽两次检查之间的所有历史变更。
-        """
+        """扫描最近公开词条变更，有变化时先落盘 pending 再提交每日提醒刺激。"""
         return await self._owned(self._refresh_updates)
 
     async def _deliver_pending(self) -> JsonObject:

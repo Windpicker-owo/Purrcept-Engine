@@ -35,10 +35,11 @@ from purrcept_engine.infrastructure.audio.wav import encode_wav
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system.contracts import PluginPorts
 from purrcept_engine.plugins.qq import media as qq_media
+from purrcept_engine.plugins.qq.messages import event_digest
 from purrcept_engine.plugins.qq.parameters import Read
-from purrcept_engine.plugins.qq.ports import ConnectionRejected
 from purrcept_engine.plugins.qq.service import QQService
 from purrcept_engine.plugins.qq.settings import QQSettings
+from purrcept_engine.plugins.qq.websocket import ConnectionRejected
 from purrcept_engine.values import JsonObject, JsonValue, decode_object, encode_json
 
 _png = io.BytesIO()
@@ -309,8 +310,10 @@ async def test_real_raw_input_keeps_image_reference_without_claiming_pixels_and_
     assert record is not None
     assert record.context.minimum_wake and "999" in record.text
     assert record.media == ()
-    assert decode_object(record.context.details_json.encode())["pixels_acquired"] is False
-    assert decode_object(record.context.details_json.encode())["raw_event"] == payload
+    details = decode_object(record.context.details_json.encode())
+    assert details["pixels_acquired"] is False
+    assert details["raw_event_sha256"] == event_digest(payload)
+    assert "raw_event" not in details
     assert record.source.account_id == "100" and record.source.conversation_id == "group:123"
     assert record.source.native_event_id == "-1"
     assert rig.service.cache.read("100", "group", "123", 20)[0] is not None

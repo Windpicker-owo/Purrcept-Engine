@@ -1,9 +1,4 @@
-"""Live2D 纯声明工厂，只保留已批准 me.live2d.apply(intent) 模型能力。
-
-明确启用插件后 start 登记独立有限恢复任务，外围离线保留可查询事实；音频
-端口由 app 在全部构造后接线。设备状态进入动态快照，不随连接改变目录。
-校准在 build 读取，令牌由连接所有者读取；纯 prepare 不请求 VTS 或加载设备 SDK。
-"""
+"""Live2D 插件声明与运行时装配，暴露 me.live2d.apply 能力。"""
 
 from __future__ import annotations
 
@@ -51,14 +46,7 @@ class Live2DSettings(BaseModel):
 
     @model_validator(mode="after")
     def local_endpoint(self) -> Live2DSettings:
-        """VTS只使用本机显式连接，不把配置凭据或远程地址混入输出。
-
-        Returns:
-            已校验并固定资源路径的身体配置。
-
-        Raises:
-            ValueError: VTS必须使用不带凭据/查询串的本机ws端点。
-        """
+        """校验 VTS 地址为不含凭据或查询串的本机 ws 端点。"""
         url = urlsplit(self.vts_url)
         if (
             url.scheme != "ws"
@@ -82,18 +70,9 @@ def make_factory(
     *,
     required_modules: tuple[str, ...] = (),
 ) -> PluginFactory:
-    """将生产或离线驱动接入同一纯声明与 BodyPort 生命周期。
-
-    Args:
-        driver_factory: 为当前插件实例创建独立设备驱动的工厂。
-        required_modules: 显式启用插件时必须安装的可选模块名，不自动安装。 默认不附加此类条目。
-
-    Returns:
-        接收实例身份、原始配置及基准目录的纯配置工厂。
-    """
+    """构造可注入驱动实现的 Live2D 插件工厂。"""
 
     def declare(instance_id: str, settings: Live2DSettings, base_dir: Path) -> PluginBlueprint:
-        """解析已校验配置，生成对象、能力和资源构造声明。"""
         object_id = instance_id + ":live2d"
         apply = CapabilityDeclaration(
             instance_id + ":live2d.apply",

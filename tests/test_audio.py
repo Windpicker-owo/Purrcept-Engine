@@ -817,10 +817,10 @@ async def test_fish_file_contract_uses_explicit_credentials_and_one_paid_request
 
 @pytest.mark.parametrize("stage", ["能力目录查询", "音色查询", "文件合成", "流式合成"])
 @pytest.mark.parametrize("failure", ["status", "connect", "deadline"])
-async def test_fish_failures_retain_stage_without_remote_details(
+async def test_fish_failures_retain_stage_and_redact_credentials(
     stage: str, failure: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """错误回执能定位阶段，HTTP 正文及异常内的凭据不能进入持久短消息。"""
+    """错误回执保留阶段、上游原因与 HTTP 错误体，同时对凭据字段精确脱敏。"""
     calls: list[httpx.Request] = []
     streaming = stage == "流式合成"
 
@@ -834,9 +834,13 @@ async def test_fish_failures_retain_stage_without_remote_details(
             current = "流式合成" if streaming else "文件合成"
         if current == stage:
             if failure == "status":
-                return httpx.Response(503, text="remote-secret-body")
+                return httpx.Response(
+                    503, text='{"error":"upstream overloaded","token":"Bearer secret-key"}'
+                )
             if failure == "connect":
-                raise httpx.ConnectTimeout("secret-key-in-provider-error", request=request)
+                raise httpx.ConnectTimeout(
+                    "connect timed out with Bearer secret-key", request=request
+                )
             await asyncio.Event().wait()
         return metadata(request)
 
@@ -859,8 +863,7 @@ async def test_fish_failures_retain_stage_without_remote_details(
             else:
                 await source.synthesize(RecordParameters(text="语音"), "call")
         detail = str(captured.value)
-        assert "secret" not in detail
-        assert "https://" not in detail
+        assert "secret-key" not in detail
         assert captured.value.__cause__ is not None
         expected = {
             "status": "HTTPStatusError；HTTP 503",
@@ -868,6 +871,10 @@ async def test_fish_failures_retain_stage_without_remote_details(
             "deadline": "TimeoutError",
         }
         assert expected[failure] in detail
+        if failure == "status":
+            assert "upstream overloaded" in detail
+        elif failure == "connect":
+            assert "connect timed out" in detail
         assert sum(request.method == "POST" for request in calls) == int("合成" in stage)
     finally:
         await source.close()

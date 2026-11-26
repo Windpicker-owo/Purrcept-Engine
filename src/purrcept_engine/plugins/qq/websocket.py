@@ -1,8 +1,7 @@
-"""沿既有 Python websockets asyncio API 实现 OneBot 的实际传输。
+"""OneBot WebSocket 传输契约与基于 `websockets` 的默认实现。
 
-QQ 工厂声明不导入本模块；仅启用后的 build 选择此适配器。direct 一次 await
-建连，不使用 SDK 的无限恢复迭代器；恢复次数归 client。reverse Bearer 只校验
-传输接入，不建立发言人权限。停止监听保留既有连接，最终 close 再收回连接。
+支持 direct（主动连接）与 reverse（反向监听）两种模式；`websockets` 仅在
+实际建连或监听时按需导入，避免纯配置声明阶段强依赖可选包。
 """
 
 from __future__ import annotations
@@ -10,58 +9,135 @@ from __future__ import annotations
 import asyncio
 import hmac
 from collections.abc import Awaitable, Callable
-from typing import cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from urllib.parse import parse_qs, urlsplit
 
-from websockets.asyncio.client import connect
-from websockets.asyncio.connection import Connection as WebSocketConnection
-from websockets.asyncio.server import Server, ServerConnection, serve
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
-
-from purrcept_engine.plugins.qq.ports import (
-    Connection,
-    ConnectionRejected,
-    ConnectionUnavailable,
-    Listener,
-)
+from purrcept_engine.errors import EngineError
 from purrcept_engine.plugins.qq.settings import QQSettings
+from purrcept_engine.values import JsonObject, JsonValue, encode_json
+
+if TYPE_CHECKING:
+    from websockets.asyncio.connection import Connection as WebSocketConnection
+    from websockets.asyncio.server import Server, ServerConnection
+
+
+def encode_request(action: str, params: JsonObject, *, echo: str = "0" * 32) -> bytes:
+    """编码 OneBot 请求帧；容量预估时默认预留 32 字节 echo 长度。"""
+    return encode_json({"action": action, "params": params, "echo": echo})
+
+
+def message_request(chat: str, target_id: str, message: JsonValue) -> tuple[str, JsonObject]:
+    """根据群聊或私聊生成 OneBot 发送动作名与参数。"""
+    if chat == "group":
+        return "send_group_msg", {"group_id": int(target_id), "message": message}
+    return "send_private_msg", {"user_id": int(target_id), "message": message}
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    """同一连接代次内收到的原始 OneBot RPC 回包。"""
+
+    action: str
+    generation: int
+    echo: str
+    response: JsonObject
+    received_at: float
+
+
+class ConnectionUnavailable(EngineError):
+    """临时网络或服务不可用错误，可由重连循环按有限退避重试。"""
+
+
+class ConnectionRejected(EngineError):
+    """凭据、配置或协议错误，重试同一配置无法恢复，应立即停止重连。"""
+
+
+class QQCallError(EngineError):
+    """单次 OneBot RPC 调用失败或超时，记录调用阶段、连接代次与原始响应。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        action: str,
+        phase: Literal["not_started", "unknown", "rejected"],
+        generation: int,
+        echo: str | None = None,
+        response: JsonObject | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.action = action
+        self.phase = phase
+        self.generation = generation
+        self.echo = echo
+        self.response = response
+
+
+class Connection(Protocol):
+    """单条 OneBot WebSocket 连接的收发与关闭边界。"""
+
+    async def send(self, data: str) -> None:
+        """发送单帧 JSON 文本，不做内部重试。"""
+        ...
+
+    async def receive(self) -> str | bytes:
+        """读取下一帧消息，断线或协议错误时抛出明确异常。"""
+        ...
+
+    async def close(self) -> None:
+        """关闭连接并解除正在等待的读取。"""
+        ...
+
+
+class Listener(Protocol):
+    """reverse 模式 WebSocket 监听句柄。"""
+
+    @property
+    def port(self) -> int:
+        """返回实际绑定的监听端口。"""
+        ...
+
+    async def stop_accepting(self) -> None:
+        """停止接收新连接，同时保留已在处理的既有连接。"""
+        ...
+
+    async def close(self) -> None:
+        """关闭监听及所有仍存活的连接。"""
+        ...
+
+
+class Connector(Protocol):
+    """OneBot 传输连接器，生产环境为 `WebSocketConnector`，测试可注入替身。"""
+
+    async def connect(self, settings: QQSettings) -> Connection:
+        """发起一次 direct 模式连接。"""
+        ...
+
+    async def listen(
+        self, settings: QQSettings, accepted: Callable[[Connection], Awaitable[None]]
+    ) -> Listener:
+        """启动 reverse 模式监听，鉴权通过的连接交由 `accepted` 接管。"""
+        ...
 
 
 class _Connection:
-    """借用一个实际 SDK 连接，仅翻译可识别的外部传输错误。"""
+    """对 `websockets` 单条连接的薄适配，翻译断线与协议关闭异常。"""
 
     def __init__(self, connection: WebSocketConnection) -> None:
-        """借用已完成握手的 SDK 对象，不重新连接。
-
-        Args:
-            connection: 当前所有者实际取得的协议连接。
-        """
         self.connection = connection
 
     async def send(self, data: str) -> None:
-        """一次完整 SDK 帧发送，断线保留为发送阶段未知。
+        from websockets.exceptions import ConnectionClosed
 
-        Args:
-            data: 当前边界接收的原始协议或媒体内容。
-
-        Raises:
-            ConnectionUnavailable: QQ WebSocket 在发送阶段断开。
-        """
         try:
             await self.connection.send(data)
         except ConnectionClosed as error:
             raise ConnectionUnavailable("QQ WebSocket 在发送阶段断开。") from error
 
     async def receive(self) -> str | bytes:
-        """识别明确协议/凭据关闭，其余网络结束交有限连接恢复。
+        from websockets.exceptions import ConnectionClosed
 
-        Returns:
-            当前原生连接实际交付的文本或二进制消息。
-
-        Raises:
-            ConnectionRejected: 参数、材料或当前状态不满足此入口的约束。
-            ConnectionUnavailable: QQ WebSocket 已断开。
-        """
         try:
             return await self.connection.recv()
         except ConnectionClosed as error:
@@ -72,28 +148,17 @@ class _Connection:
             raise ConnectionUnavailable("QQ WebSocket 已断开。") from error
 
     async def close(self) -> None:
-        """等待 SDK 真正完成关闭，不以取消读取表示连接已归还。"""
         await self.connection.close()
 
 
 class _Listener:
-    """SDK close(False) 只执行一次，最终须显式关闭它仍持有的实际连接。"""
+    """对 `websockets` 反向服务端的薄适配，分离停止握手与彻底关停。"""
 
     def __init__(self, server: Server) -> None:
-        """保存由 SDK 已取得的真实监听。
-
-        Args:
-            server: 当前所有者创建的 WebSocket 服务端资源。
-        """
         self.server = server
 
     @property
     def port(self) -> int:
-        """只从实际绑定 socket 查询端口，不返回配置值伪造监听成功。
-
-        Raises:
-            RuntimeError: QQ reverse 监听缺少实际绑定套接字；QQ reverse 监听地址形状异常。
-        """
         sockets = tuple(self.server.sockets or ())
         if not sockets:
             raise RuntimeError("QQ reverse 监听缺少实际绑定套接字。")
@@ -106,11 +171,9 @@ class _Listener:
         return parts[1]
 
     async def stop_accepting(self) -> None:
-        """停止新握手，已开始调用仍可使用当前连接收 echo。"""
         self.server.close(close_connections=False)
 
     async def close(self) -> None:
-        """显式关闭剩余连接后等待服务器的真实结束。"""
         self.server.close(close_connections=False)
         if self.server.connections:
             await asyncio.gather(*(connection.close() for connection in self.server.connections))
@@ -118,26 +181,12 @@ class _Listener:
 
 
 class WebSocketConnector:
-    """QQ build 创建的冻结 SDK 适配器，只沿同一套 SnowLuma OneBot WebSocket 契约。"""
+    """基于 `websockets` asyncio API 的 OneBot WebSocket 传输实现。"""
 
     async def connect(self, settings: QQSettings) -> Connection:
-        """连接配置端点，显式停用环境代理。
+        from websockets.asyncio.client import connect
+        from websockets.exceptions import InvalidHandshake, InvalidStatus
 
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-
-        Returns:
-            当前尝试实际取得的原生连接，由创建它的所有者最终关闭。
-
-        Raises:
-            ConnectionUnavailable: QQ direct 网络或服务暂时不可用；参数、
-                材料或当前状态不满足此入口的约束。
-            ConnectionRejected: 参数、材料或当前状态不满足此入口的约束；QQ direct WebSocket
-                协议握手无效。
-
-        Note:
-            协议与凭据错误不被包装成临时离线。
-        """
         host = settings.host
         if ":" in host and not host.startswith("["):
             host = "[" + host + "]"
@@ -167,22 +216,11 @@ class WebSocketConnector:
     async def listen(
         self, settings: QQSettings, accepted: Callable[[Connection], Awaitable[None]]
     ) -> Listener:
-        """reverse 只建立监听。
+        from websockets.asyncio.server import serve
 
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-            accepted: 接受新连接时移交实际连接所有权的异步函数。
-
-        Returns:
-            当前所有者创建的反向连接监听资源。
-
-        Note:
-            成功监听不能声明外部 QQ 已经接入。
-        """
         token = settings.access_token.get_secret_value()
 
         async def received(socket: ServerConnection) -> None:
-            """校验反向连接的实际请求，再交给当前连接所有者。"""
             request = socket.request
             if request is None:
                 raise RuntimeError("QQ reverse SDK 缺少完成握手的 request。")

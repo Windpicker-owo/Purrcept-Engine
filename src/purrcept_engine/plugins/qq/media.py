@@ -1,65 +1,92 @@
-"""宿主侧 QQ 附件、入站语音和发送临时文件，不向 Worker 暴露文件句柄。
-
-相对路径固定以主配置目录解释，发送路径须在明确允许根中；解析后的外部
-symlink 不因为原字符串位于根内而获准。文件工作由本所有者持有的 to_thread
-任务完成，取消调用等待不能把实际读写留成无人收尾的线程。
-"""
+"""QQ 媒体资源管理：本地附件校验、临时文件暂存、图片读取与入站语音 WAV 解码。"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import binascii
+import io
 import os
 import tempfile
+import wave
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+import av
 import httpx
+from av.error import FFmpegError
 
 from purrcept_engine.infrastructure.files import DownloadError, download_file
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.plugin_system import MediaAsset
 from purrcept_engine.plugins.qq.parameters import Send
-from purrcept_engine.plugins.qq.ports import encode_request, message_request
 from purrcept_engine.plugins.qq.settings import QQSettings, resolve_path
-from purrcept_engine.plugins.qq.voice import MAX_VOICE_BYTES, VoiceError, decode_voice
+from purrcept_engine.plugins.qq.websocket import encode_request, message_request
 from purrcept_engine.values import JsonObject, JsonValue, encode_json
+
+MAX_VOICE_BYTES = 20 * 1024 * 1024
+MAX_VOICE_SECONDS = 600
+_VOICE_RATE = 16000
 
 
 class QQMediaError(ValueError):
-    """路径、类型、容量或预期媒体获取失败；不接管为完整原生材料。"""
+    """媒体路径越界、格式不受支持、超限或下载失败。"""
 
 
 class MediaBusy(QQMediaError):
-    """实际文件工作名额已满；既有线程继续归资源所有者持有。"""
+    """媒体后台文件工作并发名额已满。"""
+
+
+class VoiceError(ValueError):
+    """入站 QQ 语音不完整、格式不受支持或超过体积/时长限制。"""
+
+
+def decode_voice(data: bytes) -> bytes:
+    """将 AMR/WAV/MP3 语音解码为 16 kHz 单声道 WAV，并限制解压后的体积和时长。"""
+    if not data or len(data) > MAX_VOICE_BYTES:
+        raise VoiceError("QQ 语音为空或超过 20 MiB。")
+    pcm = bytearray()
+    limit = min(MAX_VOICE_BYTES - 44, MAX_VOICE_SECONDS * _VOICE_RATE * 2)
+    try:
+        # 禁用嵌套协议，防止解码器跟随外部引用读取文件或网络
+        with av.open(io.BytesIO(data), mode="r", options={"protocol_whitelist": ""}) as source:
+            formats = set(source.format.name.split(","))
+            if not formats.intersection({"amr", "wav", "mp3"}) or not source.streams.audio:
+                raise VoiceError("QQ 语音格式不受支持或没有音轨。")
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=_VOICE_RATE)
+            for frame in source.decode(audio=0):
+                for converted in resampler.resample(frame):
+                    pcm.extend(bytes(converted.planes[0])[: converted.samples * 2])
+                    if len(pcm) > limit:
+                        raise VoiceError("QQ 语音解码后超过大小或时长限制。")
+            for converted in resampler.resample(None):
+                pcm.extend(bytes(converted.planes[0])[: converted.samples * 2])
+                if len(pcm) > limit:
+                    raise VoiceError("QQ 语音解码后超过大小或时长限制。")
+    except (FFmpegError, OSError, ValueError) as error:
+        if isinstance(error, VoiceError):
+            raise
+        raise VoiceError(f"QQ 语音无法完整解码：{error}") from error
+    if not pcm:
+        raise VoiceError("QQ 语音没有可解码的音频。")
+    output = io.BytesIO()
+    with wave.open(output, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(_VOICE_RATE)
+        wav.writeframes(pcm)
+    return output.getvalue()
 
 
 def is_url(value: str) -> bool:
-    """仅接受有实际主机且无用户凭据的 http(s) 媒体来源。
-
-    Args:
-        value: 待判断的原始媒体来源，只有含真实主机且无用户凭据的 HTTP(S) URL 才成立。
-
-    Returns:
-        仅当来源为含真实主机且无用户凭据的 HTTP(S) URL 时为 True。
-    """
+    """判断来源是否为包含主机且不含内嵌凭据的 HTTP(S) URL。"""
     parsed = urlparse(value)
     return parsed.scheme in {"http", "https"} and bool(parsed.hostname) and parsed.username is None
 
 
 def sniff_type(data: bytes) -> str:
-    """按已验证字节签名辨识常用图片，不把 HTTP 声明当成像素证明。
-
-    Args:
-        data: 已经读取并受大小限制的媒体原始字节。
-
-    Returns:
-        按已知字节签名辨识的图片 MIME 类型。
-
-    Raises:
-        QQMediaError: 媒体字节不是支持的 PNG/GIF/JPEG/WebP 图片。
-    """
+    """根据文件魔数识别常见图片格式（PNG/GIF/JPEG/WebP）。"""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith((b"GIF87a", b"GIF89a")):
@@ -72,19 +99,14 @@ def sniff_type(data: bytes) -> str:
 
 
 class MediaOwner:
-    """build 创建的文件/HTTP 所有者，close 只回收本次登记的临时文件。
+    """管理单个 QQ 实例的媒体下载、允许目录校验、文件线程及临时发送文件。
 
-    未确认发送的临时附件保留到真实 echo 或传输关闭；不删除用户提供的文件。
-    临时文件最多 pending_calls 个，未知请求不能无界扩张磁盘暂存。
+    Note:
+        文件操作通过独立后台任务执行，`asyncio.shield` 避免调用取消时丢弃仍在运行
+        的文件线程；临时文件在对应发送回包确认或关闭时统一清理。
     """
 
     def __init__(self, settings: QQSettings, base_dir: Path) -> None:
-        """固定根目录和有限 HTTP 客户端，不探测媒体或创建目录。
-
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-            base_dir: 解析相对配置路径的基准目录。
-        """
         self.settings = settings
         self.base_dir = base_dir
         self.media_dir = resolve_path(settings.media_dir, base_dir)
@@ -102,28 +124,13 @@ class MediaOwner:
         self._closed = False
 
     async def io[Result](self, operation: Callable[[], Result]) -> Result:
-        """实际文件操作由独立任务拥有。
-
-        Args:
-            operation: 当前所有者负责推进并回收结果的操作。
-
-        Returns:
-            同步操作完成后的真实返回值，异常保持原类型。
-
-        Raises:
-            RuntimeError: QQ 媒体资源已关闭。
-            MediaBusy: QQ 实际文件工作名额已满。
-
-        Note:
-            取消等待不取消已运行的线程。
-        """
+        """在串行受限的后台线程任务中执行文件操作，受 `pending_calls` 并发名额约束。"""
         if self._closed:
             raise RuntimeError("QQ 媒体资源已关闭。")
         if len(self._threads) >= self.settings.pending_calls:
             raise MediaBusy("QQ 实际文件工作名额已满。")
 
         async def run() -> Result:
-            """将已校验参数交给当前冻结能力绑定的真实实现。"""
             async with self._file_lock:
                 return await asyncio.to_thread(operation)
 
@@ -131,7 +138,6 @@ class MediaOwner:
         self._threads.add(task)
 
         def finished(owner: asyncio.Task[Result]) -> None:
-            """收回已结束的工作所有者，并保留原任务中的真实故障。"""
             self._threads.discard(owner)
             if not owner.cancelled():
                 error = owner.exception()
@@ -151,17 +157,7 @@ class MediaOwner:
             raise
 
     async def voice(self, url: str) -> bytes:
-        """有界下载并解码平台语音；线程由此媒体所有者持有到实际归还。
-
-        Args:
-            url: 平台提供的 HTTP(S) 语音地址。
-
-        Returns:
-            解码后的完整 WAV 字节。
-
-        Raises:
-            QQMediaError: 下载、格式或容量不满足语音读取要求。
-        """
+        """下载平台语音链接并在后台线程解码为 WAV 字节。"""
         try:
             data = await download_file(
                 self._http, url, max_bytes=MAX_VOICE_BYTES, timeout_seconds=15
@@ -171,20 +167,7 @@ class MediaOwner:
             raise QQMediaError(str(error)) from error
 
     def path(self, raw: str) -> Path:
-        """验证完整实际路径和大小。
-
-        Args:
-            raw: 需要完整读取的本地文件路径；HTTP URI 不是本地路径。
-
-        Returns:
-            沿显式基准目录解析的实际路径。
-
-        Raises:
-            QQMediaError: 媒体路径、真实格式、大小或贴纸身份不满足当前读取与保存要求。
-
-        Note:
-            HTTP URI 不能充当本地文件。
-        """
+        """解析本地文件路径并校验其位于允许目录内（防 symlink 逃逸）且大小合规。"""
         if raw.startswith("file:"):
             parsed = urlparse(raw)
             if parsed.netloc:
@@ -199,14 +182,7 @@ class MediaOwner:
         return path
 
     def read(self, raw: str) -> bytes:
-        """按实际流再次约束大小，避免 stat 后文件增长绕过容量。
-
-        Args:
-            raw: 需要完整读取的本地文件路径；HTTP URI 不是本地路径。
-
-        Raises:
-            QQMediaError: QQ 文件读取时为空或已超过容量。
-        """
+        """读取已校验本地文件字节，按流上限复核体积。"""
         path = self.path(raw)
         with path.open("rb") as stream:
             content = stream.read(self.settings.file_max_bytes + 1)
@@ -215,21 +191,7 @@ class MediaOwner:
         return content
 
     async def image(self, raw: str) -> MediaAsset:
-        """取得完整有限图片后才构造原生媒体。
-
-        Args:
-            raw: 明确的 HTTP(S) 图片 URL 或允许路径内的本地图片来源。
-
-        Returns:
-            包含完整原始字节和内容引用的媒体素材。
-
-        Raises:
-            QQMediaError: QQ 图片下载超过 file_max_bytes；参数、
-                材料或当前状态不满足此入口的约束。
-
-        Note:
-            获取故障不伪造像素。
-        """
+        """从 HTTP(S) URL、base64 或允许目录内的本地路径加载并识别图片。"""
         if is_url(raw):
             try:
                 async with self._http.stream("GET", raw) as response:
@@ -243,7 +205,9 @@ class MediaOwner:
                         parts.append(part)
                     content = b"".join(parts)
             except (httpx.HTTPError, TimeoutError) as error:
-                raise QQMediaError("QQ 图片未取得：" + type(error).__name__) from error
+                detail = redact_secrets(str(error)).strip()
+                suffix = f"：{detail}" if detail else ""
+                raise QQMediaError(f"QQ 图片未取得（{type(error).__name__}）{suffix}") from error
         elif raw.startswith("base64://"):
             content = self.decode_base64(raw.removeprefix("base64://"))
         else:
@@ -251,14 +215,7 @@ class MediaOwner:
         return MediaAsset(content, sniff_type(content))
 
     def decode_base64(self, raw: str) -> bytes:
-        """标准 base64 在解码前后均有界，不把任意路径探测失败当成编码。
-
-        Args:
-            raw: 待解码的标准 base64 字符串，编码与解码字节均受预算限制。
-
-        Raises:
-            QQMediaError: 媒体路径、真实格式、大小或贴纸身份不满足当前读取与保存要求。
-        """
+        """解码标准 base64 媒体内容，在解码前后检查容量上限。"""
         if len(raw) > (self.settings.file_max_bytes + 2) // 3 * 4 + 4096:
             raise QQMediaError("QQ 内联媒体编码超过容量。")
         try:
@@ -270,17 +227,7 @@ class MediaOwner:
         return data
 
     def prepare(self, parameters: Send) -> tuple[JsonValue, tuple[Path, ...]]:
-        """在文件线程构造原 OneBot 消息段，纯文字仍为字符串。
-
-        Args:
-            parameters: 已通过能力参数模型校验的调用参数。
-
-        Returns:
-            可发送的原生消息分段及其需要保留到真实调用结束的临时文件。
-
-        Raises:
-            BaseExceptionGroup: QQ 附件准备与临时文件收回失败。
-        """
+        """组装待发送的 OneBot 消息段；若准备中途失败则自动清理本次新建临时文件。"""
         previous = set(self._temporary)
         try:
             return self._prepare(parameters)
@@ -294,7 +241,6 @@ class MediaOwner:
             raise
 
     def _prepare(self, parameters: Send) -> tuple[JsonValue, tuple[Path, ...]]:
-        """同一个文件任务持有全部准备阶段，避免取消释放串行锁后遗留线程写入。"""
         if not any(
             (parameters.images, parameters.files, parameters.voice, parameters.at, parameters.reply)
         ):
@@ -304,7 +250,6 @@ class MediaOwner:
         prepared_bytes = len(encode_request(action, params))
 
         def add(segment: JsonValue) -> None:
-            """记录段的实际 UTF-8 字节，最终以完整请求预算决定图片来源。"""
             nonlocal prepared_bytes
             prepared_bytes += len(encode_json(segment)) + int(bool(segments))
             segments.append(segment)
@@ -323,7 +268,6 @@ class MediaOwner:
             elif raw.startswith(("file:", ".", "/", "\\")) or (len(raw) >= 2 and raw[1] == ":"):
                 source = self.path(raw).as_uri()
             else:
-                # 明确文件存在时仍保留普通相对文件名的原习惯；长编码不调用 stat。
                 candidate = resolve_path(raw, self.base_dir) if len(raw) < 240 else None
                 if candidate is not None and candidate.is_file():
                     source = self.path(raw).as_uri()
@@ -340,7 +284,7 @@ class MediaOwner:
                 text = " " + text
             add({"type": "text", "data": {"text": text}})
 
-        # 先为全部附件和信封预留空间，避免前面的图片内联后挤掉后续段。
+        # 先按最小引用尺寸核算总帧预算，再视剩余空间决定哪些图片内联 base64
         local_images: list[tuple[JsonObject, Path, int]] = []
         encoded_images: list[tuple[JsonObject, str, bytes]] = []
         for raw in parameters.images or []:
@@ -352,7 +296,6 @@ class MediaOwner:
                 path = self.path(raw)
                 uri = path.as_uri()
                 reference_bytes = len(encode_json(uri))
-                # 极小图片的内联编码可能比长路径更短，把它也计入最小可发送帧。
                 inline = self._inline_image(path, capacity=reference_bytes)
                 image_data["file"] = inline or uri
                 if inline is None:
@@ -364,7 +307,6 @@ class MediaOwner:
             path = self.path(raw)
             add({"type": "file", "data": {"file": path.as_uri(), "name": path.name}})
 
-        # 直接给出的 Base64 原样保留，只有帧装不下时才暂存为文件引用。
         limit = self.settings.frame_bytes
         for image_data, raw, content in sorted(
             encoded_images, key=lambda image: len(image[1]), reverse=True
@@ -374,7 +316,6 @@ class MediaOwner:
             try:
                 suffix = "." + sniff_type(content).split("/")[1]
             except QQMediaError:
-                # 保留可由平台自行解释的内联格式，继续寻找能换成文件的图片。
                 continue
             path = self._stage_media(content, prefix="image-", suffix=suffix)
             uri = path.as_uri()
@@ -391,7 +332,6 @@ class MediaOwner:
                 f"需要 {prepared_bytes} 字节，上限 {limit} 字节。"
             )
 
-        # 对能放进余量的小图片保留原先的内联行为。先按文件大小估算，读完再核验。
         for image_data, path, reference_bytes in local_images:
             capacity = limit - prepared_bytes + reference_bytes
             source = self._inline_image(path, capacity=capacity)
@@ -401,7 +341,6 @@ class MediaOwner:
         return segments, tuple(temporary)
 
     def _stage_media(self, content: bytes, *, prefix: str, suffix: str) -> Path:
-        """登记临时文件后再写入，准备失败或实际发送结束时可统一回收。"""
         if len(self._temporary) >= self.settings.pending_calls:
             raise QQMediaError("QQ 未确认附件的临时文件名额已满。")
         self.media_dir.mkdir(parents=True, exist_ok=True)
@@ -413,14 +352,7 @@ class MediaOwner:
         return path
 
     def image_source(self, raw: str) -> str:
-        """为小图片构造内联来源，较大图片使用受限本地 file URI。
-
-        Args:
-            raw: 明确的 HTTP(S) 图片 URL 或允许路径内的本地图片来源。
-
-        Note:
-            URL 仅交给平台。
-        """
+        """为小图返回 base64 内联串，大图返回本地 file URI，URL 原样返回。"""
         if is_url(raw):
             return raw
         if raw.startswith("base64://"):
@@ -430,7 +362,6 @@ class MediaOwner:
         return self._inline_image(path) or path.as_uri()
 
     def _inline_image(self, path: Path, *, capacity: int | None = None) -> str | None:
-        """先估算 Base64 编码尺寸，文件读取后按实际编码复核剩余帧预算。"""
         size = path.stat().st_size
         if size > self.settings.image_max_bytes:
             return None
@@ -440,14 +371,7 @@ class MediaOwner:
         return source if capacity is None or len(encode_json(source)) <= capacity else None
 
     def qzone_sources(self, values: list[str]) -> list[JsonValue]:
-        """逐项核验空间图片组合容量，不先把全部本地图片展开到内存。
-
-        Args:
-            values: 待校验、编码或构造数组的原始值集合。
-
-        Raises:
-            QQMediaError: QZone 图片组合超过请求帧容量，尚未发送。
-        """
+        """校验空间图片列表并控制总体积不超过请求帧上限。"""
         sources: list[JsonValue] = []
         size = 2
         for raw in values:
@@ -459,30 +383,18 @@ class MediaOwner:
         return sources
 
     def release(self, paths: tuple[Path, ...]) -> None:
-        """只删除本所有者实际登记的临时附件，不接收任意路径清理。
-
-        Args:
-            paths: 当前端口允许关联的冻结能力路径集合。
-        """
+        """删除由本实例创建的指定临时附件文件。"""
         for path in paths:
             if path in self._temporary:
                 path.unlink(missing_ok=True)
                 self._temporary.remove(path)
 
     def resources_released(self) -> bool:
-        """确认文件工作、临时文件和 HTTP 池均已实际归还。
-
-        Returns:
-            完成清理后为 True；取消观察留下的历史文件错误不撤销归还事实。
-        """
+        """返回文件线程、临时文件与 HTTP 客户端是否均已关闭释放。"""
         return self._closed
 
     async def close(self) -> None:
-        """等文件工作归还后释放 HTTP 与本次临时文件，用户媒体和贴纸保留。
-
-        Raises:
-            BaseExceptionGroup: 取消等待后的 QQ 文件工作失败。
-        """
+        """等待在途文件任务完成，清理残留临时文件并关闭 HTTP 客户端。"""
         if self._closed:
             return
         if self._threads:

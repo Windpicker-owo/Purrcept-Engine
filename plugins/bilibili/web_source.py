@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.values import JsonObject, JsonValue, decode_object
 
 from .source import (
@@ -335,9 +336,12 @@ class WebSource:
                     await reply.aclose()
         except (httpx.HTTPError, TimeoutError) as error:
             content.close()
-            # 媒体地址的查询串可能是临时凭据，报告类型而非远端全地址。
+            # 媒体地址的查询串可能含临时签名参数，脱敏 query 与凭据后保留真实错误说明。
+            sanitized = re.sub(r"(https?://[^\s?]+)\?[^\s'\"]+", r"\1?<redacted>", str(error))
+            detail = redact_secrets(sanitized.strip())
+            suffix = f"：{detail[:240]}" if detail else ""
             raise SourceError(
-                "network_error", f"B 站网络请求失败（{type(error).__name__}）。"
+                "network_error", f"B 站网络请求失败（{type(error).__name__}）{suffix}"
             ) from error
         except BaseException:
             content.close()

@@ -1,9 +1,4 @@
-"""把 QQ 入站事实投影成必要字段，再渲染为稳定的 YAML 刺激。
-
-QQService 在正式接管前调用 render_qq_input，并冻结结果到 InputContext。
-渲染只使用本次事件、已完成的消息投影和同账号同会话的有限缓存，不查询网络、
-不读取设备、不按名字合并身份。昵称缺失时使用账号，原始平台帧仍由 Service 保存。
-"""
+"""将 QQ 入站事件与消息投影渲染为供主脑阅读的稳定 YAML 刺激文本。"""
 
 from collections.abc import Sequence
 from datetime import datetime
@@ -108,27 +103,7 @@ def parse_qq_input(
     *,
     known_messages: Sequence[JsonValue] = (),
 ) -> JsonObject:
-    """解析 QQ 入站语义，只选择会影响注意判断和行动定位的必要字段。
-
-    Args:
-        payload: 已通过入站过滤的本次原始 QQ 事件。
-        message: 完成引用关系核验和转发展开的完整消息投影。
-        occurred_at: 已校验的带时区发生时间，按宿主本地时区显示 HH:MM。
-        known_messages: 同账号同会话的已知消息快照，只用于补齐实际取得的群名和昵称。
-
-    Returns:
-        含 group/private 和 messages 的独立对象。事件统一保留 type、time、sender、
-        text；消息原生身份只在确实存在时保留。poke 的 target 是用户，reply/reaction
-        的 target 是 message:<原生消息标识>；不把回应目标伪装成事件自身的 message_id。
-
-    Raises:
-        ValueError: 发生时间没有时区，或消息投影缺少完整字符串正文。
-
-    Note:
-        只把实际 target_id 等于 self_id 的目标称为“你”。本次消息的名称优先于
-        同会话缓存；没有已知名称时显示账号，不伪造用户举例中的昵称，也不发起
-        额外 QQ 查询。展示结果由调用方接管后冻结，重放不受后来的缓存变化影响。
-    """
+    """将单条 QQ 入站事件整理为含 group/private 与 messages 的结构化字典。"""
     if occurred_at.utcoffset() is None:
         raise ValueError("QQ 展示时间必须带时区。")
 
@@ -205,23 +180,6 @@ def render_qq_input(
     *,
     known_messages: Sequence[JsonValue] = (),
 ) -> str:
-    """把提供方选定的 QQ 必要字段渲染为 YAML，供接管时冻结。
-
-    Args:
-        payload: 已通过入站过滤的本次原始 QQ 事件。
-        message: 完成关系核验和转发展开的完整消息投影。
-        occurred_at: 已校验的带时区发生时间。
-        known_messages: 同账号同会话的已知消息快照，仅用于实际名称。
-
-    Returns:
-        含明确字段语义的 YAML 文本；所有外部字符串安全引用，不注入原始平台帧。
-
-    Raises:
-        ValueError: 时间或完整消息正文不符合 parse_qq_input 契约。
-        ActionProtocolError: 选择后的材料不能表示为严格 JSON 值。
-
-    Note:
-        语义与身份约束集中在 parse_qq_input；此函数只决定展示格式，不发起 I/O。
-    """
+    """将 QQ 入站事件序列化为供主脑展示的 YAML 文本。"""
     fields = parse_qq_input(payload, message, occurred_at, known_messages=known_messages)
     return render_yaml(fields)

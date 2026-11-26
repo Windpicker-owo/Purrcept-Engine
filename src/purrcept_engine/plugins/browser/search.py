@@ -1,31 +1,18 @@
-"""从搜索结果页 HTML 抽出标题、链接和摘要。
-
-默认引擎是 Bing。没有识别出格式时返回空列表；Session同时保存完整HTML，
-并明确有限解析不代表远端全部结果，实际解析异常不以空列表代替。
-"""
+"""从 Bing / DuckDuckGo 搜索结果页 HTML 中提取标题、链接与摘要。"""
 
 from __future__ import annotations
 
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
-from purrcept_engine.plugins.browser.settings import BrowserSettings, SearchEngine
+from purrcept_engine.plugins.browser.driver import BrowserSettings, SearchEngine
 
 _BING = "https://www.bing.com/search?q={query}"
 _DUCKDUCKGO = "https://html.duckduckgo.com/html/?q={query}"
 
 
 def build_search_url(settings: BrowserSettings, query: str) -> str:
-    """把查询填进配置的模板。
-
-    Args:
-        settings: 当前组件已校验的配置或纯声明。
-        query: 用于关键词或语义检索的意图文本。
-
-    Returns:
-        按明确引擎和完整查询构造的搜索 URL。
-    """
-
+    """根据搜索引擎配置与查询词构造搜索 URL。"""
     encoded = quote_plus(query.strip())
     template = settings.search_url.strip() if settings.search_url else ""
     if not template:
@@ -37,17 +24,7 @@ def build_search_url(settings: BrowserSettings, query: str) -> str:
 
 
 def parse_search_results(html: str, *, engine: SearchEngine, limit: int) -> list[dict[str, str]]:
-    """解析 Bing 或 DuckDuckGo HTML 结果。
-
-    Args:
-        html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-        engine: 显式选择的搜索引擎。
-        limit: 本次读取或更新的最大条目数。
-
-    Returns:
-        包含标题、链接和摘要的顺序结果，不宣称已读取目标网页。
-    """
-
+    """解析搜索引擎结果页 HTML 并去重截断至 limit 条。"""
     if engine is SearchEngine.DUCKDUCKGO:
         hits = _DuckDuckGoParser.collect(html)
     else:
@@ -66,10 +43,9 @@ def parse_search_results(html: str, *, engine: SearchEngine, limit: int) -> list
 
 
 class _BingParser(HTMLParser):
-    """抽取 ``li.b_algo`` 里的标题链接和相邻段落。"""
+    """提取 Bing 搜索页 ``li.b_algo`` 中的标题、链接与摘要。"""
 
     def __init__(self) -> None:
-        """创建单次 Bing 结果解析的标题、链接和摘要缓冲。"""
         super().__init__(convert_charrefs=True)
         self.hits: list[dict[str, str]] = []
         self._in_algo = 0
@@ -81,26 +57,12 @@ class _BingParser(HTMLParser):
 
     @classmethod
     def collect(cls, html: str) -> list[dict[str, str]]:
-        """用一次独立解析收集搜索结果的链接、标题与摘要。
-
-        Args:
-            html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-
-        Returns:
-            本次解析得到的结果条目，含标题、链接及摘要。
-        """
         parser = cls()
         parser.feed(html)
         parser.close()
         return parser.hits
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """按文档顺序采用当前开始标签，更新抽取器的嵌套状态。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-            attrs: 当前 HTML 开始标签的属性列表。
-        """
         mapping = {key: value or "" for key, value in attrs}
         classes = mapping.get("class", "")
         if tag == "li" and "b_algo" in classes.split():
@@ -121,11 +83,6 @@ class _BingParser(HTMLParser):
             self._in_snippet = True
 
     def handle_endtag(self, tag: str) -> None:
-        """按文档顺序闭合当前标签，结束对应文本收集范围。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-        """
         if tag in {"h2", "h3"} and self._in_title:
             self._in_title = False
             return
@@ -137,18 +94,12 @@ class _BingParser(HTMLParser):
             self._in_algo -= 1
 
     def handle_data(self, data: str) -> None:
-        """收集当前允许范围内的正文，不采用被跳过标签的内容。
-
-        Args:
-            data: 当前搜索结果标题或摘要范围内的正文片段。
-        """
         if self._in_title:
             self._title.append(data)
         elif self._in_snippet:
             self._snippet.append(data)
 
     def _flush(self) -> None:
-        """只在当前搜索结果边界汇总已收集字段，避免跨结果拼接标题或链接。"""
         title = "".join(self._title).strip()
         url = _clean_bing_url(self._href)
         snippet = "".join(self._snippet).strip()
@@ -157,10 +108,9 @@ class _BingParser(HTMLParser):
 
 
 class _DuckDuckGoParser(HTMLParser):
-    """抽取 ``result__a`` / ``result__snippet``。"""
+    """提取 DuckDuckGo 结果页中的 ``result__a`` 与 ``result__snippet``。"""
 
     def __init__(self) -> None:
-        """创建单次 DuckDuckGo 结果解析的标题、链接和摘要缓冲。"""
         super().__init__(convert_charrefs=True)
         self.hits: list[dict[str, str]] = []
         self._in_title = False
@@ -171,14 +121,6 @@ class _DuckDuckGoParser(HTMLParser):
 
     @classmethod
     def collect(cls, html: str) -> list[dict[str, str]]:
-        """用一次独立解析收集搜索结果的链接、标题与摘要。
-
-        Args:
-            html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-
-        Returns:
-            本次解析得到的结果条目，含标题、链接及摘要。
-        """
         parser = cls()
         parser.feed(html)
         parser.close()
@@ -186,12 +128,6 @@ class _DuckDuckGoParser(HTMLParser):
         return parser.hits
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """按文档顺序采用当前开始标签，更新抽取器的嵌套状态。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-            attrs: 当前 HTML 开始标签的属性列表。
-        """
         mapping = {key: value or "" for key, value in attrs}
         classes = mapping.get("class", "")
         tokens = classes.split()
@@ -206,11 +142,6 @@ class _DuckDuckGoParser(HTMLParser):
             self._snippet = []
 
     def handle_endtag(self, tag: str) -> None:
-        """按文档顺序闭合当前标签，结束对应文本收集范围。
-
-        Args:
-            tag: HTMLParser 按文档顺序交付的标签名。
-        """
         if tag == "a" and self._in_title:
             self._in_title = False
             return
@@ -218,18 +149,12 @@ class _DuckDuckGoParser(HTMLParser):
             self._in_snippet = False
 
     def handle_data(self, data: str) -> None:
-        """收集当前允许范围内的正文，不采用被跳过标签的内容。
-
-        Args:
-            data: 当前搜索结果标题或摘要范围内的正文片段。
-        """
         if self._in_title:
             self._title.append(data)
         elif self._in_snippet:
             self._snippet.append(data)
 
     def _flush(self) -> None:
-        """在下一结果边界前采用当前完整标题与链接，随后清空局部收集状态。"""
         title = "".join(self._title).strip()
         url = _clean_ddg_url(self._href)
         snippet = "".join(self._snippet).strip()
@@ -241,7 +166,7 @@ class _DuckDuckGoParser(HTMLParser):
 
 
 def _clean_bing_url(url: str) -> str:
-    """只展开原格式已知的跳转参数，不发送请求或猜未知编码。"""
+    """展开 Bing 已知跳转参数中的目标链接。"""
     stripped = url.strip()
     if not stripped:
         return ""
@@ -256,7 +181,7 @@ def _clean_bing_url(url: str) -> str:
 
 
 def _clean_ddg_url(url: str) -> str:
-    """保留原DuckDuckGo uddg解码，其他地址按取得值交给调用者。"""
+    """展开 DuckDuckGo 跳转链接中的 uddg 参数。"""
     stripped = url.strip()
     if not stripped:
         return ""

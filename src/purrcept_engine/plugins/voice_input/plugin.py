@@ -1,9 +1,4 @@
-"""声明本机收音的有限控制，生产与替身经过同一 factory/build 边界。
-
-默认不收音，开始才加载声卡/VAD；状态查询不采集。停止只释放输入，显式
-停止输出属于 me.microphone.interrupt。自动停播开关只改变后续人声确认的策略，
-不重启收音。纯声明没有网络、人员权限或旧租约。
-"""
+"""本机收音插件声明与控制面板装配。"""
 
 from __future__ import annotations
 
@@ -69,21 +64,9 @@ def make_factory(
     *,
     required_modules: tuple[str, ...] = (),
 ) -> PluginFactory:
-    """注入有限设备与转写实现，替身不绕过真实配置、接管或生命周期规则。
-
-    Args:
-        capture_factory: 为当前插件实例创建独立捕获驱动的工厂。
-        vad_factory: 为会话及采集缺口创建独立 VAD 状态的工厂；缺口恢复可在线程调用，
-            不得复用有状态实例或打开声卡、网络资源。
-        transcriber_factory: 按当前收音配置创建流式转写客户端的工厂。
-        required_modules: 显式启用插件时必须安装的可选模块名，不自动安装。 默认不附加此类条目。
-
-    Returns:
-        接收实例身份、原始配置及基准目录的纯配置工厂。
-    """
+    """构造可注入采集、VAD 与转写实现的收音插件工厂。"""
 
     def declare(instance_id: str, settings: VoiceInputSettings, base_dir: Path) -> PluginBlueprint:
-        """解析已校验配置，生成对象、能力和资源构造声明。"""
         model = settings.vad_model_path
         if not model.is_absolute():
             settings = settings.model_copy(update={"vad_model_path": base_dir / model})

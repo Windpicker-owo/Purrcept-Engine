@@ -1,12 +1,9 @@
-"""完整消息原文的有限投影与会话缓存，不取得宿主权威存储权限。
-
-过滤在媒体读取和正式接管前执行，只检查推送本身的来源；引用和转发保持原文。
-缓存限制会话数量及总字节，只为预期历史读取故障提供明确标记的已有范围。
-消息正文与原始 OneBot 段均保留，图片链接不代表已经取得像素。
-"""
+"""QQ 消息投影、入站过滤、转发 ID 解析、精简元数据提取与会话历史缓存。"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -20,19 +17,11 @@ from purrcept_engine.values import (
     encode_json,
 )
 
+_MAX_META_FIELD_LEN = 256
+
 
 def id_text(value: JsonValue) -> str:
-    """原生整数/字符串身份保留符号。
-
-    Args:
-        value: 平台实际返回的整数或字符串身份，拒绝将 bool 解释为号码。
-
-    Returns:
-        平台原始身份的字符串表示；缺失或不支持的值返回空字符串。
-
-    Note:
-        bool 不能充当 QQ 号或消息身份。
-    """
+    """将平台整数或字符串身份统一转为字符串；拒绝将 bool 视为数字。"""
     if isinstance(value, str):
         return value
     if type(value) is int:
@@ -41,26 +30,18 @@ def id_text(value: JsonValue) -> str:
 
 
 def object_value(value: JsonValue) -> JsonObject:
-    """仅把实际 JSON 对象视为字段集合，不从字符串或序列猜对象。
-
-    Args:
-        value: 待核验的原生 JSON 值，仅真实对象可展开字段。
-
-    Returns:
-        原生 JSON 对象本身；其他 JSON 值返回空映射。
-    """
+    """若值为 JSON 对象则原样返回，否则返回空字典。"""
     return value if isinstance(value, dict) else {}
 
 
+def event_digest(payload: JsonObject) -> str:
+    """计算原始 OneBot 事件规范 JSON 的 SHA-256 摘要，用于重放冲突检测。"""
+    canonical = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def message_text(value: JsonValue) -> str:
-    """保留完整文字和非文字段的可辨识位置，不裁剪正文或声明已看媒体。
-
-    Args:
-        value: 平台实际返回的原生消息值，包含文字或 OneBot 消息分段。
-
-    Returns:
-        包含完整文字与非文字段位置提示的消息文本。
-    """
+    """将 OneBot 消息段展开为可读文本，保留非文字段的占位标记。"""
     if isinstance(value, str):
         return value
     if not isinstance(value, list):
@@ -90,14 +71,7 @@ def message_text(value: JsonValue) -> str:
 
 
 def image_references(value: JsonValue) -> list[JsonValue]:
-    """返回实际图片段原字段，既不下载也不补造 URL/id。
-
-    Args:
-        value: 平台实际返回的原生消息值，包含文字或 OneBot 消息分段。
-
-    Returns:
-        实际图片分段的原字段，不下载或补造 URL 与身份。
-    """
+    """提取消息段中的图片/商城表情引用元数据（不下载像素）。"""
     result: list[JsonValue] = []
     if isinstance(value, list):
         for segment in value:
@@ -114,12 +88,7 @@ def image_references(value: JsonValue) -> list[JsonValue]:
 
 
 def filter_reason(payload: JsonObject, settings: QQSettings) -> str | None:
-    """只过滤自动推送的会话/直接发送者，不能递归屏蔽引用或限制能力调用。
-
-    Args:
-        payload: 当前平台推送的完整原生消息事件。
-        settings: 当前组件已校验的配置或纯声明。
-    """
+    """按黑/白名单与屏蔽用户过滤入站推送；允许时返回 None。"""
     group = id_text(payload.get("group_id"))
     sender = id_text(payload.get("user_id"))
     if sender in settings.ban_user_id:
@@ -134,20 +103,7 @@ def filter_reason(payload: JsonObject, settings: QQSettings) -> str | None:
 
 
 def project_message(payload: JsonObject, *, chat: str, target_id: str) -> JsonObject:
-    """投影消息公开字段，并保留平台实际返回的原生分段。
-
-    Args:
-        payload: 当前平台推送的完整原生消息事件。
-        chat: 原生会话身份，私聊与群聊按 QQ 协议区分。
-        target_id: 能力绑定的目标对象身份。
-
-    Returns:
-        业务对象，按实际结果提供 chat、target_id、target_name、sender_id、sender_name、
-        message_id、text、self_id、time、images 等 字段。
-
-    Note:
-        欠缺平台字段为空值并列出覆盖未知。
-    """
+    """从原始 OneBot 消息事件提取公开字段、@与回复关系及原生段。"""
     sender = object_value(payload.get("sender"))
     raw = payload.get("message", payload.get("raw_message"))
     self_id = id_text(payload.get("self_id"))
@@ -189,15 +145,69 @@ def project_message(payload: JsonObject, *, chat: str, target_id: str) -> JsonOb
     }
 
 
+def compact_message_metadata(message: JsonObject, payload: JsonObject) -> JsonObject:
+    """提取写入 `inputs.context_json` 的精简元数据，剔除原始 OneBot 段、转发大包和 base64。"""
+    sender = object_value(payload.get("sender"))
+    meta: JsonObject = {
+        "chat": message.get("chat"),
+        "target_id": message.get("target_id"),
+        "target_name": message.get("target_name"),
+        "sender_id": message.get("sender_id"),
+        "sender_name": message.get("sender_name"),
+        "message_id": message.get("message_id"),
+        "self_id": message.get("self_id"),
+        "time": message.get("time"),
+        "mentioned_self": message.get("mentioned_self"),
+        "reply_message_id": message.get("reply_message_id"),
+        "reply_to_self": message.get("reply_to_self"),
+    }
+    role = sender.get("role")
+    if isinstance(role, str) and role:
+        meta["sender_role"] = role
+
+    images = message.get("images")
+    if isinstance(images, list) and images:
+        compact_images: list[JsonValue] = []
+        for raw_img in images:
+            if not isinstance(raw_img, dict):
+                continue
+            item: JsonObject = {}
+            for key in ("kind", "file_id", "sticker_id", "tag", "pixels_acquired"):
+                value = raw_img.get(key)
+                if value is None:
+                    continue
+                if isinstance(value, (bool, int)):
+                    item[key] = value
+                elif isinstance(value, str) and not value.startswith("base64://"):
+                    item[key] = value[:_MAX_META_FIELD_LEN]
+            if item:
+                compact_images.append(item)
+        if compact_images:
+            meta["images"] = compact_images
+
+    forward = message.get("forward")
+    if isinstance(forward, dict):
+        raw_nodes = forward.get("nodes")
+        ids: list[JsonValue] = (
+            [
+                node["id"]
+                for node in raw_nodes
+                if isinstance(node, dict) and isinstance(node.get("id"), str)
+            ]
+            if isinstance(raw_nodes, list)
+            else []
+        )
+        raw_issues = forward.get("issues")
+        meta["forward"] = {
+            "ids": ids,
+            "complete": bool(forward.get("complete", False)),
+            "issue_count": len(raw_issues) if isinstance(raw_issues, list) else 0,
+        }
+    return meta
+
+
 def forward_ids(value: JsonValue) -> tuple[str, ...]:
-    """保留 Runtime 的 forward/JSON/XML resid 识别，不把普通链接当作转发。
-
-    Args:
-        value: 平台实际返回的原生消息值，包含文字或 OneBot 消息分段。
-
-    Returns:
-        按实际出现顺序取得的原生转发身份。
-    """
+    """从消息段（含 forward/JSON/XML 卡片）中提取合并转发的 resid/id 列表。"""
     if not isinstance(value, list):
         return ()
     found: list[str] = []
@@ -216,7 +226,7 @@ def forward_ids(value: JsonValue) -> tuple[str, ...]:
             try:
                 card = decode_object(raw.encode())
             except ActionProtocolError:
-                continue  # 原卡片仍保存；无法识别并不授权猜测转发身份。
+                continue
             marker = id_text(card.get("app")) + " " + id_text(card.get("view"))
             if not any(
                 name in marker.lower()
@@ -244,15 +254,7 @@ def forward_ids(value: JsonValue) -> tuple[str, ...]:
 
 
 def directory(data: JsonValue, *, kind: str) -> JsonObject:
-    """保留好友/群/成员公开字段及字符串身份，异常条目按实际位置报告。
-
-    Args:
-        data: 好友、群或成员列表接口实际返回的原生 data。
-        kind: 此业务值所属的稳定种类。
-
-    Returns:
-        业务对象，按实际结果提供 issues 字段。
-    """
+    """将好友/群/成员列表接口的原生 data 规范化为结构化条目与异常清单。"""
     if not isinstance(data, list):
         return {kind: None, "issues": [{"position": None, "reason": "平台未提供实际列表"}]}
     rows: list[JsonValue] = []
@@ -278,42 +280,20 @@ def directory(data: JsonValue, *, kind: str) -> JsonObject:
 
 @dataclass(slots=True)
 class _Conversation:
-    """保存当前 QQ 会话的有限消息关系索引。"""
-
     messages: list[JsonObject]
     size: int
 
 
 class HistoryCache:
-    """一个 QQ 实例拥有的有限缓存，按账号和会话区分，不伪造平台覆盖。
-
-    只在已确认取得/接管消息后 remember；超界丢弃缓存并报告范围未知，不删除
-    Store 已接管经历。新账号不会借用旧账号材料，未确认账号不跨连接代次使用。
-    """
+    """按账号和会话隔离的 LRU 消息缓存，用于回复关系核对与平台历史读取降级。"""
 
     def __init__(self, settings: QQSettings) -> None:
-        """只配置内存额度，不读取磁盘或构造额外权威数据库。
-
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-        """
         self._settings = settings
         self._conversations: OrderedDict[tuple[str, str, str], _Conversation] = OrderedDict()
         self._bytes = 0
 
     def remember(self, scope: str, message: JsonObject) -> None:
-        """同一消息身份替换投影，额度只覆盖有限的历史与回复关系材料。
-
-        Args:
-            scope: 当前账号下明确区分私聊或群聊的会话范围。
-            message: 已解码的原生协议对象。
-
-        Raises:
-            ValueError: QQ 缓存消息缺少实际会话。
-
-        Note:
-            原生重放由宿主已接管原文核对，不能依赖本缓存的存在或淘汰顺序。
-        """
+        """记录单条消息投影，按会话数和总字节数淘汰最旧会话。"""
         chat, target = message.get("chat"), message.get("target_id")
         if not isinstance(chat, str) or not isinstance(target, str):
             raise ValueError("QQ 缓存消息缺少实际会话。")
@@ -339,26 +319,12 @@ class HistoryCache:
             self._bytes -= removed.size
 
     def read(self, scope: str, chat: str, target_id: str, count: int) -> list[JsonValue]:
-        """只返回当前已知范围，缺缓存由调用者报告故障而不是空历史。
-
-        Args:
-            scope: 当前账号下明确区分私聊或群聊的会话范围。
-            chat: 原生会话身份，私聊与群聊按 QQ 协议区分。
-            target_id: 能力绑定的目标对象身份。
-            count: 原生缓冲区或句柄数组的有效元素数量。
-        """
+        """读取指定会话最近 `count` 条缓存消息。"""
         value = self._conversations.get((scope, chat, target_id))
         return [] if value is None else list(value.messages[-count:])
 
     def find(self, scope: str, chat: str, target_id: str, message_id: str) -> JsonObject | None:
-        """回复关系只在同账号同会话的已取得消息中核验，不跨会话猜发送者。
-
-        Args:
-            scope: 当前账号下明确区分私聊或群聊的会话范围。
-            chat: 原生会话身份，私聊与群聊按 QQ 协议区分。
-            target_id: 能力绑定的目标对象身份。
-            message_id: 平台返回的原生消息身份，不由请求文本推断。
-        """
+        """按消息 ID 在同账号同会话缓存中查找原消息（用于判断 reply_to_self）。"""
         value = self._conversations.get((scope, chat, target_id))
         if value is None:
             return None

@@ -9,14 +9,14 @@ import pytest
 
 from purrcept_engine.domain.execution.providers import CallContext
 from purrcept_engine.plugins.qq.client import QQClient
-from purrcept_engine.plugins.qq.ports import (
+from purrcept_engine.plugins.qq.settings import QQSettings
+from purrcept_engine.plugins.qq.websocket import (
     Connection,
     ConnectionRejected,
     ConnectionUnavailable,
     QQCallError,
     Reply,
 )
-from purrcept_engine.plugins.qq.settings import QQSettings
 from purrcept_engine.values import JsonObject, decode_object, encode_json
 
 

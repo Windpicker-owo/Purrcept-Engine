@@ -35,11 +35,7 @@ class BodyDriver(Protocol):
         ...
 
     async def send(self, channels: dict[str, float]) -> None:
-        """提交当下最新帧并取得匹配回执。
-
-        Args:
-            channels: 原生音频的通道数或显式身体参数通道映射。
-        """
+        """向 VTS 注入当前帧的参数通道映射并等待回执。"""
         ...
 
     async def close(self) -> None:
@@ -102,7 +98,15 @@ class VTSDriver:
                     if not isinstance(payload, dict):
                         raise BodyError("VTS 响应缺少 data。")
                     if response.get("messageType") == "APIError":
-                        raise BodyError("VTS API 明确拒绝请求。")
+                        error_id = payload.get("errorID")
+                        detail = payload.get("message")
+                        parts: list[str] = []
+                        if error_id is not None:
+                            parts.append(f"errorID={error_id}")
+                        if isinstance(detail, str) and detail.strip():
+                            parts.append(detail.strip())
+                        suffix = f"（{'，'.join(parts)}）" if parts else ""
+                        raise BodyError(f"VTS API 明确拒绝请求{suffix}。")
                     if response.get("messageType") != kind.removesuffix("Request") + "Response":
                         raise BodyError("VTS 响应类型与请求不符。")
                     return payload
@@ -238,14 +242,7 @@ class VTSDriver:
         self._token_path.write_text(token, encoding="utf-8")
 
     async def send(self, channels: dict[str, float]) -> None:
-        """真实 VTS 注入响应确认视觉采用，不向另一模型静默输出。
-
-        Args:
-            channels: 原生音频的通道数或显式身体参数通道映射。
-
-        Raises:
-            BodyError: VTS 当前模型已变化。
-        """
+        """核验当前加载模型未变化后，向 VTS 注入一帧身体参数通道值。"""
         model = await self._request("CurrentModelRequest", {})
         if model.get("modelLoaded") is not True or model.get("modelID") != self._profile.model_id:
             raise BodyError("VTS 当前模型已变化。")

@@ -1,8 +1,4 @@
-"""读取梗百科公开 v1 API，并在实例内串行限流、缓存有限响应。
-
-MemeClient 由插件 build 创建、close 释放；不读取网站账号或携带 Cookie。
-网络和协议错误保留为 MemeAPIError，交互调用不自动重试，日更任务决定退避。
-"""
+"""梗百科公开 v1 API 客户端：提供串行请求、退避限流与有界响应缓存。"""
 
 from __future__ import annotations
 
@@ -17,27 +13,22 @@ import httpx
 from pydantic import ValidationError
 
 from purrcept_engine.errors import EngineError
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.plugins.meme.models import BASE_URL, Meme, MemeDetail, MemePage
 
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class MemeAPIError(EngineError):
-    """公开 API 的网络、HTTP 或正文契约失败，retry_after 为服务器建议等待秒数。"""
+    """公开 API 请求或响应校验失败，retry_after 为建议退避秒数。"""
 
     def __init__(self, message: str, *, retry_after: float = 0) -> None:
-        """保存可供日更任务退避的明确错误。
-
-        Args:
-            message: 不含原生 HTML 错误页的失败说明。
-            retry_after: 下次请求前至少等待的秒数。
-        """
         super().__init__(message)
         self.retry_after = retry_after
 
 
 def _retry_after(value: str | None) -> float:
-    """Retry-After 支持秒数或 HTTP 日期；坏头不掩盖原 HTTP 失败。"""
+    """解析 Retry-After（秒数或 HTTP 日期），无效头返回 0。"""
     if value is None:
         return 0
     if value.isdecimal():
@@ -52,19 +43,9 @@ def _retry_after(value: str | None) -> float:
 
 
 class MemeClient:
-    """每个插件独占一个 HTTP 客户端和最多 64 个缓存条目。
-
-    Note:
-        调用在一个事件循环内串行，缓存使用完整编码路径作为键。
-        服务端缓存期内仍可能看到已撤下的资料；收藏只是本地快照。
-    """
+    """梗百科只读 HTTP 客户端，内置串行锁、退避窗口与最多 64 条响应缓存。"""
 
     def __init__(self, timeout: float) -> None:
-        """创建尚未联网的客户端。
-
-        Args:
-            timeout: 每次 HTTP 操作的超时秒数。
-        """
         self._http = httpx.AsyncClient(
             timeout=timeout,
             trust_env=False,
@@ -77,7 +58,7 @@ class MemeClient:
         self._not_before = 0.0
 
     async def _get(self, path: str, ttl: float) -> bytes:
-        """只缓存成功响应，并限制解压后的正文；限流期间禁止交互绕过退避。"""
+        """串行请求公开接口并缓存 200 响应，限流期间拒绝绕过退避。"""
         async with self._lock:
             now = time.monotonic()
             cached = self._cache.get(path)
@@ -107,7 +88,11 @@ class MemeClient:
                         if len(body) > _MAX_RESPONSE_BYTES:
                             raise MemeAPIError("梗百科响应超过 2 MiB 上限。")
             except httpx.HTTPError as error:
-                raise MemeAPIError(f"梗百科网络请求失败：{type(error).__name__}。") from error
+                detail = redact_secrets(str(error).strip())
+                suffix = f"：{detail[:240]}" if detail else ""
+                raise MemeAPIError(
+                    f"梗百科网络请求失败（{type(error).__name__}）{suffix}"
+                ) from error
             except TimeoutError as error:
                 raise MemeAPIError("梗百科请求超过完整响应期限。") from error
 
@@ -121,20 +106,7 @@ class MemeClient:
     async def search(
         self, query: str = "", tag: str = "", limit: int = 10, offset: int = 0
     ) -> MemePage:
-        """按公开 API 子串匹配检索，空 query 用于浏览最近更新。
-
-        Args:
-            query: 标题、标签和正文关键词，最多 80 字符。
-            tag: 单个完整标签，最多 40 字符。
-            limit: 每页 1 到 30 条。
-            offset: 非负分页偏移，下一页使用 offset + limit。
-
-        Returns:
-            含 has_more 的最新优先列表；没有总数承诺。
-
-        Raises:
-            MemeAPIError: 网络、HTTP 状态或公开响应结构无效。
-        """
+        """按关键词或标签分页检索公开词条，空 query 浏览最近更新。"""
         path = "/api/v1/public/memes?" + urlencode(
             {"q": query.strip(), "tag": tag.strip(), "limit": limit, "offset": offset}
         )
@@ -149,17 +121,7 @@ class MemeClient:
         return page
 
     async def detail(self, slug: str) -> Meme:
-        """读取原生 slug 的详情，路径分隔符会编码而不会改变请求路由。
-
-        Args:
-            slug: 检索或收藏返回的词条身份。
-
-        Returns:
-            含 content_html 的远端资料快照。
-
-        Raises:
-            MemeAPIError: 词条不可见、请求失败或返回身份不匹配。
-        """
+        """按 slug 读取词条详情与正文。"""
         path = "/api/v1/public/memes/" + quote(slug, safe="")
         data = await self._get(path, 120)
         try:
@@ -172,5 +134,5 @@ class MemeClient:
         return item
 
     async def close(self) -> None:
-        """归还当前实例的 HTTP 资源；由宿主结束能力借用后调用。"""
+        """关闭底层 HTTP 客户端。"""
         await self._http.aclose()

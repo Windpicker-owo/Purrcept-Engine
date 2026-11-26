@@ -12,7 +12,7 @@ from purrcept_engine.domain.context.materials import input_message
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite.store import Store
-from purrcept_engine.plugins.qq.messages import project_message
+from purrcept_engine.plugins.qq.messages import event_digest, project_message
 from purrcept_engine.plugins.qq.presentation import parse_qq_input, render_qq_input
 from purrcept_engine.values import JsonObject, decode_object
 
@@ -169,7 +169,9 @@ async def test_service_freezes_poke_text_with_raw_record_in_the_same_store(rig: 
     assert 'sender: "456"' in readable
     assert 'target: "100（你）"' in readable
     assert 'text: "捏了捏"' in readable
-    assert decode_object(record.context.details_json.encode("utf-8"))["raw_event"] == payload
+    details = decode_object(record.context.details_json.encode("utf-8"))
+    assert details["raw_event_sha256"] == event_digest(payload)
+    assert "raw_event" not in details
     text = (await input_message(rig.store, (record,))).text
     assert "捏了捏" in text and "raw_event" not in text and "media_delivery" not in text
     assert "decoration.jpg" not in text and "### 关系与平台记录" not in text

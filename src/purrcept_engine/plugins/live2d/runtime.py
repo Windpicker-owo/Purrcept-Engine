@@ -1,13 +1,4 @@
-"""身体最新语义、自然运动与视觉确认，不拥有任何声音资源。
-
-音频实际开始才登记同身份姿态；进度只更新该关联。MotionController 分别维护
-有期限的情绪、注视与动作；SpeechPerformance 从 PCM 准备韵律候选，只有
-实际播放进度和首帧确认之后才选择语音动作。本模块拥有发送确认和口型对齐，
-MouthController 将媒体时刻上的口型目标变成有惯性的最终开合。
-连续帧采用平滑目标，
-离散手势只在首次真实发送的身份开始，过期/结束/断开撤销联动。VTS 离线
-只影响身体，恢复创建新连接和基线，不补演旧手势或旧语音。
-"""
+"""Live2D 运行时：管理 VTS 连接与有限重连、30 Hz 帧循环、口型对齐与 BodyPort 联动。"""
 
 from __future__ import annotations
 
@@ -63,14 +54,7 @@ class _PCM:
 
 
 class Live2DRuntime:
-    """app 构造的独立视觉所有者，同时提供 BodyPort 的轻量事实接缝。
-
-    构造不连接；start 登记唯一有限恢复任务，connect 可以等待同一任务。
-    每轮最多五次建连，首帧实际确认后才完成本轮；后续失联开启新轮，
-    没有历史帧队列。
-    apply 用宿主 CallContext 身份并收紧为配置期限。VTS 预期故障保存离线
-    状态，程序异常原样由后台任务及 close 报告，不能假装外围暂不可用。
-    """
+    """Live2D 视觉运行时，实现 BodyPort 并管理 VTS 驱动、OVR 音素分析与帧发送循环。"""
 
     def __init__(
         self,
@@ -90,24 +74,6 @@ class Live2DRuntime:
         preferences_path: Path | None = None,
         model_id: str = "unbound",
     ) -> None:
-        """冻结视觉工厂和宿主期限，不取得音频或数据库所有权。
-
-        Args:
-            instance_id: 本次装配中唯一的插件或宿主实例身份。
-            driver_factory: 为当前插件实例创建独立设备驱动的工厂。
-            duration_seconds: 本次身体姿态允许采用的时长（秒）。 默认 4.0。
-            frame_hz: 视觉帧发送频率（Hz）。 默认 30.0。
-            monotonic: 本实例使用的单调时钟，不与持久化墙钟混用。
-            analyzer_factory: 创建本实例音素分析资源的工厂；None 不启用分析。
-            sample_rate: PCM 的明确采样率（Hz）。 默认 32000。
-            lip_sync_offset_ms: 实际播放与口型对齐采用的毫秒偏移。 默认 0.0。
-            style: 可选身体样式参数，缺省采用当前运行配置。
-            gaze_calibration: 归一化头身到注视偏移的模型校准。
-            motion_seed: 动作事件随机种子，固定值用于离线复现。
-            focus_layout: 语境注视对象的模型校准坐标。
-            preferences_path: 可选模型偏好文件；连接期间每秒检查，在工作线程有界读取。
-            model_id: 偏好必须匹配的校准模型身份。
-        """
         self.instance_id, self._factory = instance_id, driver_factory
         self._duration, self._frame_hz, self._clock = duration_seconds, frame_hz, monotonic
         self._analyzer_factory, self._rate = analyzer_factory, sample_rate
@@ -151,17 +117,7 @@ class Live2DRuntime:
         self._preferences = Preferences(model_id=model_id)
 
     def configure(self, preferences: Preferences) -> None:
-        """在同一循环采用完整偏好，姿态与口型保持运动连续。
-
-        Args:
-            preferences: 与构造时模型一致的已校验偏好。
-
-        Raises:
-            ValueError: 模型身份不符。
-
-        Note:
-            不写磁盘、不改变语音所有权；独立调节页用此入口预览草稿。
-        """
+        """热更新模型表演偏好（姿态偏移与口型响应），保持运动连续。"""
         if preferences.model_id != self._model_id:
             raise ValueError("偏好模型身份不符。")
         self._preferences = preferences
@@ -169,10 +125,7 @@ class Live2DRuntime:
         self._mouth.configure(preferences)
 
     async def _reload_preferences(self, now: float) -> None:
-        """读取不占用帧循环；坏文件保留最后有效版本并在快照显式报告。
-
-        由唯一发送循环串行调用，关闭时随该循环收尾；没有独立无限轮询任务。
-        """
+        """每秒检查一次磁盘偏好文件并热加载，读取失败时保留上一有效版本。"""
         if self._preferences_path is None or now < self._preferences_at:
             return
         self._preferences_at = now + 1.0
@@ -190,29 +143,11 @@ class Live2DRuntime:
 
     @property
     def resources_released(self) -> bool:
-        """证明连接/分析器实际关闭，且连接与后台任务已结束借用。
-
-        Note:
-            只在唯一 close 任务取得全部释放确认后为真。旧帧任务的内部异常
-            仍由 close 报告；关闭操作失败保持假，不能以离线快照推断释放。
-        """
+        """返回驱动、音素分析器与全部后台任务是否已释放。"""
         return self._resources_released
 
     async def connect(self) -> CallOutcome:
-        """等待唯一恢复轮。
-
-        Returns:
-            实际确认、失败或未知结论，以及可 JSON 化的业务值和原生媒体引用。
-
-        Raises:
-            HostStateError: 身体已经停止新连接。
-
-        Note:
-            取消观察者不取消已登记的连接所有者。
-
-            宿主通过 stop_inputs 撤销所有者。耗尽或协议拒绝后不会自行重开；
-            显式 connect 可以新开一轮，但程序异常必须原样报告。
-        """
+        """建立或等待当前一轮 VTS 连接与首帧确认（每轮最多重试 5 次）。"""
         if self._stopping:
             raise HostStateError("身体已经停止新连接。")
         self._recovery_enabled = True
@@ -226,11 +161,7 @@ class Live2DRuntime:
         return await asyncio.shield(self._begin_recovery())
 
     async def start(self) -> None:
-        """登记外围连接后归还插件启动，不让原生授权阻塞宿主退出。
-
-        Raises:
-            HostStateError: 身体已经停止新连接。
-        """
+        """在后台启动首轮 VTS 连接恢复任务，不阻塞宿主启动。"""
         if self._stopping:
             raise HostStateError("身体已经停止新连接。")
         task = self._recovery
@@ -401,19 +332,7 @@ class Live2DRuntime:
     def observe_expression(
         self, assessment: ExpressionAssessment, *, deadline: float, urgent: bool
     ) -> None:
-        """接收协调者已经采用的短期语境，离线或关闭时直接丢弃。
-
-        Args:
-            assessment: 已校验的情绪与注视选择，各自带独立置信度。
-            deadline: 宿主单调时钟中的绝对失效时间，恢复连接不能续期。
-            urgent: 可以打断语境停留，不覆盖显式动作或改变力度。
-
-        Raises:
-            ValueError: 宿主交付非有限期限。
-
-        Note:
-            同步更新本地帧目标，不等待 VTS 确认，也不影响注意提交或声音播放。
-        """
+        """接收低频语境表情与注视评估，在线时同步更新动作控制器的背景层。"""
         if not math.isfinite(deadline):
             raise ValueError("语境判断期限必须有限。")
         now = self._clock()
@@ -425,19 +344,7 @@ class Live2DRuntime:
     def playback_started(
         self, playback_id: str, intent: BodyIntent | None, deadline: float
     ) -> JsonObject:
-        """只接受当前在线实际播放。
-
-        Args:
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-            intent: 有明确期限的身体语义姿态。
-            deadline: 所属事件循环的绝对单调截止时间，不是 Unix 时间戳。
-
-        Returns:
-            业务对象，按实际结果提供 accepted、adopted、status、playback_id 字段。
-
-        Note:
-            离线不留下未来可复活的表达。
-        """
+        """在音频实际开始播放时绑定本次语音的口型、韵律与可选表演姿态。"""
         if not self._connected or self._stopping or deadline <= self._clock():
             return {
                 "accepted": False,
@@ -469,16 +376,7 @@ class Live2DRuntime:
         return {**self._playback_result, "status": "accepted"}
 
     def playback_progress(self, playback_id: str, elapsed_seconds: float, energy: float) -> None:
-        """同身份实际媒体进度驱动口型与韵律；重复或倒退进度不重放动作。
-
-        Args:
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-            elapsed_seconds: 实际播放器报告的已播放秒数。
-            energy: 实际 PCM 片段的音量能量，用于驱动视觉反馈。
-
-        Note:
-            旧进度不覆盖新播放。
-        """
+        """接收当前播放的媒体时钟进度与音量能量，驱动口型与语音手势同步。"""
         if self._connected and self._playback == playback_id:
             if not math.isfinite(elapsed_seconds) or elapsed_seconds < 0 or not 0 <= energy <= 1:
                 self._error = {
@@ -493,18 +391,7 @@ class Live2DRuntime:
     def playback_pcm(
         self, playback_id: str, sample_rate: int, sample_offset: int, pcm: bytes
     ) -> None:
-        """接管20ms视觉采样；本地韵律只保存候选，OVR队列最多保留2秒。
-
-        Args:
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-            sample_rate: PCM 的明确采样率（Hz）。
-            sample_offset: 当前 PCM 片段在本次播放中的起始采样位置。
-            pcm: 已解码的 PCM 字节或按播放顺序产生的字节流。
-
-        Note:
-            PCM可以先于播放器时钟到达，只准备分析，不采用姿态或口型。
-            当前关联和播放结束门槛另行核验，恢复不会保留旧准备材料。
-        """
+        """接收 20 ms 单声道 PCM 块，送入韵律分析与有界 OVR 视素队列（最多缓存 2 秒）。"""
         if not self._connected or self._stopping:
             return
         if sample_rate != self._rate or len(pcm) != self._rate // 50 * 2 or sample_offset < 0:
@@ -607,16 +494,7 @@ class Live2DRuntime:
         return result
 
     async def apply(self, intent: BodyIntent, context: CallContext) -> CallOutcome:
-        """在配置期限内采用局部身体更新，真实帧确认才返回 adopted=true。
-
-        Args:
-            intent: 只更新非空字段；其他字段与已开始的动作保留原有期限。
-                delivery 需要 speak 的实际播放时间轴，本入口明确返回失败。
-            context: 宿主或 Core 注入的可信调用上下文，不由模型自行填写。
-
-        Returns:
-            实际确认、失败或未知结论，以及可 JSON 化的业务值和原生媒体引用。
-        """
+        """提交独立的身体语义姿态并等待 VTS 帧发送确认（超时返回 unknown）。"""
         if intent.delivery is not None:
             return CallOutcome(
                 "failed",

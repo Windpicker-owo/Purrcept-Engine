@@ -404,3 +404,26 @@ async def test_web_selected_part_reaches_model_with_subtitles_and_pixels(
         assert seen[-2:] == ["/x/player/playurl", "/part2.mp4"]
     finally:
         await host.close()
+
+
+async def test_web_network_error_preserves_detail_and_redacts_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout(
+            "timed out fetching https://sample.bilivideo.com/part.m4s?sign=secret123&expires=999",
+            request=request,
+        )
+
+    _transport(monkeypatch, httpx.MockTransport(handle))
+    source = WebSource(WebSettings())
+    try:
+        with pytest.raises(SourceError) as caught:
+            await source.feed("recommend", None, None, 2)
+        message = str(caught.value)
+        assert caught.value.code == "network_error"
+        assert "ConnectTimeout" in message
+        assert "timed out fetching https://sample.bilivideo.com/part.m4s?<redacted>" in message
+        assert "secret123" not in message
+    finally:
+        await source.close()

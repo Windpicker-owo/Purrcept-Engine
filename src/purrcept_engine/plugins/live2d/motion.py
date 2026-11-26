@@ -1,19 +1,4 @@
-"""将有期限的局部身体意图变成协调的连续姿态，不拥有设备或声音。
-
-Live2DRuntime 为每个连接创建/重置 MotionController，先 submit 更新字段，
-实际发送确认后 confirm 启动一次动作，再用 sample 生成最新帧。情绪字段、
-注视目标与动作各自失效；revoke 只撤销同播放拥有的状态。
-ContextController 提供低优先级语境基线，显式字段覆盖同名语义；语境的期限
-在被遮挡时照常推进，语音结束不会将它一并清空。
-
-每次动作冻结自己的力度：放松动作平滑往返，强调动作才加入起势与短暂停留。
-主动头部动作使用有限时长轨迹，身体使用临界阻尼跟随；不把主动动作再次
-送入弹簧过滤。内部以固定 120 Hz 推进运动和事件抽样，输出频率不改变随机序列。
-顺序是期限、注意调度、姿态与手势、头身动力学、眼球补偿、表情与眨眼。
-speech_cue 只接受已经到达播放器时刻的机会；自动手势阶段由 advance_speech
-推进，媒体暂停时保持，显式动作优先。终止后的收势重新使用本地时间。
-超过半秒的停顿跳过旧事件，最多追赶半秒，不在恢复后补演历史动作。
-"""
+"""Live2D 同步动作状态机：以 120 Hz 固定步长合成语境情绪、显式意图、手势、眼头补偿与眨眼。"""
 
 from __future__ import annotations
 
@@ -183,12 +168,7 @@ def _ease(value: float) -> float:
 
 
 class MotionController:
-    """由视觉运行时独占的同步动作状态机，可用注入时间与种子离线回放。
-
-    所有方法在同一事件循环串行调用，不等待网络。sample 返回独立字典，
-    口型由运行时在其后加入。实例不保存完整事件历史；每个字段至多一个目标，
-    手势至多一个。连接恢复必须 reset，不能继承旧速度或过期表达。
-    """
+    """纯同步动作合成器，支持注入单调时钟与随机种子进行离线回放。"""
 
     def __init__(
         self,
@@ -198,14 +178,6 @@ class MotionController:
         seed: int | None = None,
         focus: FocusLayout | None = None,
     ) -> None:
-        """冻结风格与模型补偿参数，不读取系统时钟。
-
-        Args:
-            style: 动作幅度、响应时间与基线。
-            gaze: 模型归一化坐标中的眼头补偿系数。
-            seed: 固定时可重放同一事件序列；None 使用独立随机序列。
-            focus: 语境目标坐标，未提供时采用默认虚拟布局。
-        """
         self._style, self._calibration = style, gaze
         self._preferences = Preferences(model_id="unbound")
         self._context = ContextController(style, focus or FocusLayout())
@@ -238,11 +210,7 @@ class MotionController:
         self._origin = 0.0
 
     def reset(self, now: float) -> None:
-        """从新连接的基线开始，撤销所有旧字段、动作、速度和事件期限。
-
-        Args:
-            now: 与 sample 相同的单调时钟秒数。
-        """
+        """重连时清空全部意图、手势、速度与定时器并恢复基线姿态。"""
         self._time = self._origin = now
         self._context.reset(now)
         self._targets.clear()
@@ -294,41 +262,20 @@ class MotionController:
         )
 
     def configure(self, preferences: Preferences) -> None:
-        """采用新偏好，保留当前速度、语义期限与随机序列。
-
-        Args:
-            preferences: 已按当前模型校验的姿态和空闲调度偏好。
-
-        Note:
-            下一固定步长重定向目标；不 reset，避免滑块使动作跳回正面。
-        """
+        """热更新姿态偏移与待机偏好，不重置当前运动状态。"""
         self._preferences = preferences
 
     def observe(
         self, assessment: ExpressionAssessment, *, now: float, deadline: float, urgent: bool
     ) -> None:
-        """更新低优先级语境，不撤销显式字段、手势或播放所有权。
-
-        Args:
-            assessment: 已采用批次附带的身体判断。
-            now: 与帧循环一致的单调时刻。
-            deadline: 宿主限定的语义失效时间。
-            urgent: 是否允许提前切换语境注视，力度仍使用放松基线。
-        """
+        """接入低优先级语境情绪与注视评估，不覆盖已生效的显式意图。"""
         self.sample(now)
         self._context.observe(assessment, now=now, deadline=deadline, urgent=urgent)
 
     def submit(
         self, intent: BodyIntent, *, now: float, expires: float, playback: str | None
     ) -> None:
-        """更新明确给出的字段，其他字段和已经启动的动作保持自己的期限。
-
-        Args:
-            intent: 局部更新；gesture=none 明确取消当前动作。
-            now: 受理时的单调时钟。
-            expires: 宿主收紧后的绝对截止；已到期更新不采用。
-            playback: 关联播放身份，独立调用为 None。
-        """
+        """登记局部身体意图更新（各字段独立维护有效期，gesture=none 取消当前手势）。"""
         self.sample(now)
         if expires <= now:
             return
@@ -351,14 +298,7 @@ class MotionController:
     def confirm(
         self, intent: BodyIntent, *, now: float, expires: float, playback: str | None
     ) -> None:
-        """在首次发送确认时启动手势；冷却中的新手势丢弃，不延期补演。
-
-        Args:
-            intent: 运行时仍确认有效的原始意图；每次身份只能调用一次。
-            now: 首次确认的单调时刻。
-            expires: 动作不得超过的宿主期限。
-            playback: 动作所属播放；None 表示独立动作。
-        """
+        """首次发送确认后启动显式手势（冷却期内忽略，自动手势可被显式手势抢占）。"""
         if intent.gesture in (None, "none") or expires <= now:
             return
         automatic = self._gesture is not None and self._gesture.automatic
@@ -372,12 +312,7 @@ class MotionController:
         self._last_gesture = now
 
     def advance_speech(self, playback: str, elapsed: float) -> None:
-        """只推进同身份自动动作的媒体时钟；没有新进度时姿态保持。
-
-        Args:
-            playback: 当前真实播放身份。
-            elapsed: 播放器报告的非递减秒数，不由墙钟外推。
-        """
+        """按播放器媒体时钟推进同身份自动语音手势的进度。"""
         gesture = self._gesture
         if gesture is not None and gesture.automatic and gesture.playback == playback:
             self._speech_time = max(self._speech_time, elapsed)
@@ -385,19 +320,7 @@ class MotionController:
     def speech_cue(
         self, cue: SpeechCue, *, playback: str, elapsed: float, now: float, expires: float
     ) -> None:
-        """采用当前语音机会，显式手势占用时直接略过自动动作。
-
-        Args:
-            cue: 调度器已消费的一次候选，不允许因占用而重新排队。
-            playback: 当前实际播放身份，用于结束时撤销。
-            elapsed: 机会被采用时的实际媒体秒数。
-            now: 当前单调时刻，用于截止、冷却和眨眼调度。
-            expires: 本次发言允许表演的绝对截止。
-
-        Note:
-            语音动作使用媒体时钟，停止后转为本地连续收势。停顿仅提高眨眼
-            机会，并保留两秒最短间隔，不把每个停顿都转换成眨眼。
-        """
+        """响应语音韵律机会触发停顿眨眼或自动手势（已有手势或冷却期内略过）。"""
         self.sample(now)
         if now >= expires:
             return
@@ -429,12 +352,7 @@ class MotionController:
         self._last_gesture = now
 
     def revoke(self, playback: str, now: float) -> None:
-        """撤销指定播放仍拥有的目标与动作，保留当前位置和速度用于平滑回落。
-
-        Args:
-            playback: 已结束或被替换的播放身份。
-            now: 撤销时单调时刻；旧播放不能清除后来独立更新的字段。
-        """
+        """撤销指定播放持有的目标、手势与交流表情，保留速度以便平滑回落。"""
         self.sample(now)
         self._targets = {
             key: value for key, value in self._targets.items() if value.playback != playback
@@ -445,17 +363,7 @@ class MotionController:
             self._speech_expression = None
 
     def sample(self, now: float) -> dict[str, float]:
-        """按真实经过时间生成一帧，调用本身不证明设备采用。
-
-        Args:
-            now: 有限、非递减的单调秒数。
-
-        Returns:
-            情绪、头身、眼球、眼睑和表情通道，不含口型开合或视素。
-
-        Raises:
-            ValueError: 时钟非有限或倒退。
-        """
+        """推进模拟时钟到 now 并返回当前归一化身体参数字典（不含口型通道）。"""
         if not math.isfinite(now) or (self._time is not None and now < self._time - 1e-8):
             raise ValueError("动作时钟必须有限且单调。")
         if self._time is None:

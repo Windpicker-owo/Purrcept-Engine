@@ -1,9 +1,4 @@
-"""把低频语境判断保持为短期情绪和注视，不调用模型或控制设备。
-
-ContextController 由 MotionController 独占，同一单调时钟上 observe 后 sample。
-情绪连续进入并在期限后衰减；注视只保留一个当前目标和一个候选，通过停留
-门槛抑制来回扫视。显式字段的优先级由 MotionController 合成，不在此抢占。
-"""
+"""将低频语境表情与注意对象评估转换为平滑衰减的背景情绪与注视目标。"""
 
 import math
 from dataclasses import dataclass
@@ -34,19 +29,9 @@ class _Focus:
 
 
 class ContextController:
-    """每个视觉连接一个实例；仅存有限状态，reset 撤销所有旧判断。
-
-    observe 的时间与外层 sample 一致。置信度只作为可调接纳门槛，不解释为
-    准确率；低置信字段既不改值也不续期。情绪与注视独立接纳和失效。
-    """
+    """语境情绪与注视控制器：按置信度接纳评估并按指数曲线进入与自然衰减。"""
 
     def __init__(self, style: BodyStyle, layout: FocusLayout) -> None:
-        """冻结本地策略与语境坐标，构造不读取时钟或启动任务。
-
-        Args:
-            style: 置信门槛、停留时间和情绪响应尺度。
-            layout: 人工可校准的六个语境目标。
-        """
         self._style = style
         self._points = {
             "audience": layout.audience,
@@ -60,11 +45,7 @@ class ContextController:
         self.reset(0.0)
 
     def reset(self, now: float) -> None:
-        """断开或重连时清空判断，恢复基线而不重演历史。
-
-        Args:
-            now: 当前连接的单调时钟秒数。
-        """
+        """重连时清空历史评估并恢复基线姿态。"""
         self._from = self._goal = self._baseline
         self._emotion_started = self._emotion_expires = now
         self._focus = _Focus("audience", now, False)
@@ -74,14 +55,7 @@ class ContextController:
     def observe(
         self, assessment: ExpressionAssessment, *, now: float, deadline: float, urgent: bool
     ) -> None:
-        """分别接纳有依据的新字段，所有期限都收紧到宿主交付的 deadline。
-
-        Args:
-            assessment: 同一次评估的情绪与注意对象。
-            now: 交付时刻，不是模型输出中的时间。
-            deadline: 绝对单调失效时间；到期即拒绝。
-            urgent: 只允许注视候选提前结束停留，不改变动作力度。
-        """
+        """接纳满足置信度门槛的情绪与注视评估，并将有效期收紧到 deadline。"""
         if deadline <= now:
             return
         style = self._style
@@ -104,28 +78,14 @@ class ContextController:
         self._advance_focus(now)
 
     def sample(self, now: float) -> dict[str, float]:
-        """返回当前低优先级姿态，时钟跳跃不补演候选切换。
-
-        Args:
-            now: 外层控制器固定步长使用的单调时刻。
-
-        Returns:
-            情绪、额外眉眼和目标坐标；调用方再覆盖显式字段并做头眼协调。
-        """
+        """返回当前时刻的背景情绪通道与目标注视坐标。"""
         self._advance_focus(now)
         values: dict[str, float] = dict(zip(_CHANNELS, self._emotion(now), strict=True))
         values["gaze_x"], values["gaze_y"] = self._points[self._focus.name]
         return values
 
     def has_focus(self, now: float) -> bool:
-        """返回当前是否有未失效的语境注视，包括明确看向观众。
-
-        Args:
-            now: 与 sample 一致的单调时刻。
-
-        Note:
-            调度器据此让空闲扫视让位，不用目标是否为零猜测所有权。
-        """
+        """返回当前是否存在未过期的语境注视目标（含 audience）。"""
         return self._focus.expires > now
 
     def _emotion(self, now: float) -> tuple[float, ...]:

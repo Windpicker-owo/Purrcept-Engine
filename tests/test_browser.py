@@ -33,15 +33,17 @@ from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserError,
     BrowserInputError,
+    BrowserSettings,
     ImageCapture,
+    NavigationPolicy,
     PageView,
+    SearchEngine,
     SnapshotResult,
+    normalize_and_authorize_url,
 )
-from purrcept_engine.plugins.browser.locate import resolve_launch
-from purrcept_engine.plugins.browser.navigation import NavigationPolicy, normalize_and_authorize_url
+from purrcept_engine.plugins.browser.patchright import resolve_launch
 from purrcept_engine.plugins.browser.search import build_search_url, parse_search_results
 from purrcept_engine.plugins.browser.session import BrowserSession
-from purrcept_engine.plugins.browser.settings import BrowserSettings, SearchEngine
 from purrcept_engine.values import JsonObject, decode_object
 
 

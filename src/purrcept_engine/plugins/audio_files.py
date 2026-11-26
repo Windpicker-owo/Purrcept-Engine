@@ -1,11 +1,4 @@
-"""显式读取 WAV/MP3 文件，把完整音频接管为后续模型请求的原生材料。
-
-audio_files_blueprint 声明默认 me.listen_audio；构造声明不读取文件、加载解码器
-或建立连接。AudioFileRuntime 拥有 HTTP 客户端和读取任务，先在工作线程核验
-实际容器与解码时长，再通过 EvidencePort 保存原字节、来源及调用因果关系。
-不播放声音、不采集麦克风或进行 ASR。取消观察不遗弃已经开始的读取或提交；
-关闭等待它们结束后才释放客户端，原生音频仍须经过后续请求容量与呈现核验。
-"""
+"""主体默认音频读取能力（me.listen_audio）：读取校验 WAV/MP3 并存入 EvidencePort。"""
 
 from __future__ import annotations
 
@@ -104,13 +97,7 @@ def _audio_properties(data: bytes) -> tuple[str, float, int, int]:
 
 
 class AudioFileRuntime:
-    """应用默认音频读取资源；每次调用的真实工作由本实例持有直到结束。
-
-    Note:
-        由 Blueprint 构造，宿主在同一事件循环调用能力、观察状态及关闭。
-        并发读取共用客户端，工作线程只读取文件与解码，不修改实例状态。
-        证据端口借自宿主；本实例只归还自己的任务和客户端，不关闭存储。
-    """
+    """管理音频文件读取的 HTTP 客户端与在途任务，关闭时统一收回。"""
 
     def __init__(
         self,
@@ -119,13 +106,6 @@ class AudioFileRuntime:
         client: httpx.AsyncClient,
         media_roots: tuple[Path, ...] | None = None,
     ) -> None:
-        """借入明确的路径基准与证据端口，取得客户端的唯一关闭责任。
-
-        Args:
-            base_dir: 本地相对路径使用的主配置目录。
-            evidence: 宿主借出的同库原文和媒体接管入口。
-            client: 当前实例独占、由 close 释放的 HTTP 客户端。
-        """
         self.media_roots = media_roots
         self.base_dir, self.evidence, self.client = base_dir, evidence, client
         self._tasks: set[asyncio.Task[CallOutcome]] = set()
@@ -134,17 +114,9 @@ class AudioFileRuntime:
         self._close_task: asyncio.Task[None] | None = None
 
     async def listen_audio(self, parameters: _ListenAudio, context: CallContext) -> CallOutcome:
-        """保存明确文件的实际音频，不把路径、回执或转写当作已听到内容。
+        """读取并解码校验 WAV/MP3 音频，写入 EvidencePort 后返回媒体引用。
 
-        Args:
-            parameters: 已按能力 schema 校验的来源及可选归因。
-            context: 执行器冻结的真实调用和行动身份。
-
-        Returns:
-            已接管的完整音频引用和格式、大小、时长等元信息。
-
-        Raises:
-            HostStateError: 本实例正在关闭，拒绝新的读取。
+        Note: 屏蔽调用方取消以免中途中断写库，由 close 统一收回。
         """
         if self._closing:
             raise HostStateError("音频文件读取资源正在关闭。")
@@ -217,47 +189,29 @@ class AudioFileRuntime:
         )
 
     def snapshot(self) -> JsonObject:
-        """只读取资源阶段和实际在途数，不读取文件或触发音频播放。
-
-        Returns:
-            即时资源事实；ready 仅表示可接受读取，不表示模型已接收任何音频。
-        """
+        """返回当前运行阶段与在途读取数。"""
         return {
             "state": "closed" if self._closed else "closing" if self._closing else "ready",
             "pending_reads": len(self._tasks),
         }
 
     async def prepare_request(self) -> JsonObject:
-        """提供读取资源的当前可用阶段，不向提示词写入在途文件路径。
-
-        Returns:
-            供宿主冻结进请求上下文的轻量状态，不包含音频或原始证据正文。
-        """
+        """返回供请求上下文使用的轻量状态。"""
         return {"state": self.snapshot()["state"]}
 
     @property
     def resources_released(self) -> bool:
-        """报告客户端已实际关闭，不以在途数量推断资源已经归还。
-
-        Returns:
-            True 表示真实任务已经结束且客户端关闭成功，可由宿主归还借出的端口。
-        """
+        """返回 HTTP 客户端是否已关闭。"""
         return self._closed
 
     async def close(self) -> None:
-        """等待同一次收尾；取消观察不关闭仍被读取任务借用的资源。
-
-        Note:
-            先拒绝新读取，再等待真实读取和证据提交。重复调用观察同一收尾任务；
-            内部或存储故障以异常组报告，不能用成功关闭客户端掩盖原始失败。
-        """
+        """拒绝新读取、等待在途任务完成后关闭 HTTP 客户端。"""
         self._closing = True
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(), name="audio-file-close")
         await asyncio.shield(self._close_task)
 
     async def _close(self) -> None:
-        """等待读取及提交归还后关闭客户端，内部或权威故障仍向宿主报告。"""
         results = await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
         failures = [
             r
@@ -280,18 +234,7 @@ def audio_files_blueprint(
     media_roots: tuple[Path, ...] | None = None,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> PluginBlueprint:
-    """声明主体默认音频文件读取能力，检查目录时不取得实际资源。
-
-    Args:
-        base_dir: 必须为绝对路径的主配置目录。
-        client_factory: 显式测试传输接缝；缺省创建无代理、无自动重试的客户端。
-
-    Returns:
-        由应用与 subject 对象一起装配的纯能力声明。
-
-    Raises:
-        ConfigError: 主配置目录不是绝对路径。
-    """
+    """构造宿主默认 me.listen_audio 能力蓝图。"""
     if not base_dir.is_absolute():
         raise ConfigError("音频文件读取必须提供绝对的主配置基准目录。")
     declaration = CapabilityDeclaration(

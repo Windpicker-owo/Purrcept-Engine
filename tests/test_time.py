@@ -393,11 +393,12 @@ async def test_capacity_rejection_keeps_alarm_then_real_admission_after_space_re
         await asyncio.wait_for(attempted.wait(), 1)
         await clock.stop_inputs()
         assert attempts == 1
-        assert clock.snapshot()["failure"] == {
-            "error_type": "StorageError",
-            "code": "input_capacity",
-            "state": "waiting_capacity",
-        }
+        failure = clock.snapshot()["failure"]
+        assert isinstance(failure, dict)
+        assert failure["error_type"] == "StorageError"
+        assert failure["code"] == "input_capacity"
+        assert failure["state"] == "waiting_capacity"
+        assert isinstance(failure["error"], str) and failure["error"]
         assert await port.alarms("clock") == (scheduled,)
         assert len(await database.pending()) == 1
         await database.complete_input(existing.input_id)

@@ -316,3 +316,32 @@ async def test_native_query_authority_failure_remains_fatal(
                 await service.close()
         finally:
             await store.close()
+
+
+async def test_bloated_onebot_payload_persists_only_compact_details_json(rig: Rig) -> None:
+    """超大 OneBot 卡片和内联数据不再原样写入 inputs.context_json，同时保留重放冲突检测。"""
+    payload = message(message_id=-70)
+    payload["sender"] = {"nickname": "例", "role": "member", "extra_blob": "X" * 10000}
+    payload["message"] = [
+        {"type": "text", "data": {"text": "看这个大卡片"}},
+        {"type": "image", "data": {"file": "base64://" + "A" * 50000, "file_id": "img-1"}},
+        {"type": "json", "data": {"data": '{"desc":"' + "B" * 50000 + '"}'}},
+    ]
+    await rig.service.event(payload, 1)
+    record = await rig.store.get_input(rig.inputs.admitted[0].input_id)
+    assert record is not None
+    details = decode_object(record.context.details_json.encode("utf-8"))
+    assert "raw_event" not in details
+    assert isinstance(details["raw_event_sha256"], str)
+    pure_meta = {k: v for k, v in details.items() if k != "engine.input_presentation"}
+    serialized_meta = encode_json(pure_meta).decode("utf-8")
+    assert len(serialized_meta) < 2048
+    assert "base64://" not in serialized_meta
+    assert "extra_blob" not in serialized_meta
+    assert "raw_message" not in serialized_meta
+    await rig.service.event(payload, 2)
+    assert rig.inputs.admitted[-1].duplicate
+    mutated = decode_object(encode_json(payload))
+    mutated["time"] = 1700009999
+    await rig.service.event(mutated, 2)
+    assert rig.service.snapshot()["gap_counts"] == {"source_conflict": 1}
