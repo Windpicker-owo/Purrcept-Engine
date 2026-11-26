@@ -104,10 +104,16 @@ src/purrcept_engine/
   - 延后处理：`defer_work`
 - 系统内部自动维护文件乐观锁版本与 `S1 -> slice:<sha256>` 来源映射，模型无需记忆或手写哈希，也不会动辄重写整篇文件。
 
-### 4.6 SQLite v19 瘦身存储
+### 4.6 WebUI 人工行为审查与直接反馈（无后台自动评审）
 
-- 采用 WAL 日志模式与 `auto_vacuum = INCREMENTAL`，所有媒体原字节按 SHA-256 去重外置存储在 `<data_dir>/media/<前两位>/<sha256>.<ext>`，SQLite 中仅保留轻量元数据与引用状态（固定媒体如贴纸、头像、活跃会话永不误删；临时截图、语音按 TTL 与总容量自动淘汰）。
-- 模型请求与响应调试正文以 zlib 压缩存于有界环形表 `model_debug_traces`，在线维护定时执行硬删除与增量空间回收。
+- **保留人工行为审查**：本机 Web 管理后台保留「审查」工作台（`GET /api/reviews`、`GET /api/reviews/{action_id}`、`GET /api/reviews/{action_id}/media/{media_id}` 与 `POST /api/controls` `operation="review"`）。用户可按「行动 / 轮次 / 能力调用」查阅当时收到的完整刺激、原始媒体与实际回执，并提交「好 / 坏」评分与留言。
+- **直达前台主脑**：人工评价持久化写入证据快照与 `human_feedback_links` 表后，由 `domain/subject/feedback_service.py` 直接桥接送入前台连续会话（配合稳定系统前缀中的 `HUMAN_FEEDBACK_PROMPT`）。
+- **彻底移除后台自动 LLM 行为评审**：旧版在后台周期性调用 LLM 对历史轮次打分/监督的反思服务与相关数据表已全部删除，不再产生后台评审模型开销。
+
+### 4.7 SQLite v19 瘦身存储
+
+- 采用 WAL 日志模式与 `auto_vacuum = INCREMENTAL`，所有媒体原字节按 SHA-256 去重外置存储在 `<data_dir>/media/<前两位>/<sha256>.<ext>`，SQLite 中仅保留轻量元数据与引用状态（固定媒体如贴纸、头像、活跃会话永不误删；临时截图、语音按 TTL 与总容量自动淘汰；人工审查读取已过期媒体时会优雅降级，不报错崩溃）。
+- 模型请求与响应调试正文以 zlib 压缩存于有界环形表 `model_debug_traces`，在线维护定时执行硬删除与增量空间回收，也可在 WebUI「设置」页或 CLI `db clean` / `db vacuum` 随时手动触发。
 
 ---
 
@@ -142,5 +148,5 @@ submission = InputSubmission(
 admission = await ports.inputs.submit(submission)
 ```
 
-- 第三方插件可在 `purrcept.toml` 中通过 `entry = "local/包名:factory"`（放入配置目录旁的 `plugins/包名/`）或已安装 Python 包的 `entry = "pkg.mod:factory"` 显式启用。
-- 若要在外部 Python 程序中直接嵌入调用引擎，可参考最小示例 [`examples/action.py`](../examples/action.py)。
+- 第三方插件可在 `purrcept.toml` 中通过 `entry = "local/包名:factory"`（放入配置目录旁的 `plugins/包名/`）或已安装 Python 包的 `entry = "pkg.mod:factory"` 显式启用。完整可离线运行的自定义插件最小范例见 [`examples/custom_plugin.py`](../examples/custom_plugin.py)。
+- 若要在外部 Python 程序中直接嵌入调用本地配置与宿主，可参考最小示例 [`examples/action.py`](../examples/action.py)。

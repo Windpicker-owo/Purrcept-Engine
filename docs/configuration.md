@@ -45,15 +45,16 @@ speech_style = "用自然、简短的中文交流。"
 
 ```powershell
 uv run purrcept-engine check               # 检查语法与待迁移项（不修改磁盘）
+uv run purrcept-engine check --migrate     # 检测到旧版 v1 时先自动备份迁移，再执行校验
 uv run purrcept-engine migrate --dry-run   # 预览 v1 -> v2 的全部变更
 uv run purrcept-engine migrate             # 执行迁移（自动保留注释并生成滚动备份）
 ```
 
-启动 `purrcept-engine run` 时，若检测到 v1 配置，也会先校验迁移结果、在 `<data_dir>/config-backups/` 保留最近 5 份备份，再原子写回磁盘并打印清晰的变更日志。
+启动 `purrcept-engine run` 时，若检测到 v1 配置，也会先校验迁移结果、在 `<data_dir>/config-backups/`（多主体根清单在 `.purrcept-backups/`）保留最近 5 份备份，再原子写回磁盘并打印清晰的变更日志。
 
 **v1 → v2 自动处理的变更包括：**
 1. 在文件顶部写入 `schema_version = 2`。
-2. 移除已下线的旧版 v1 后台反思与评审配置项。
+2. 移除已彻底下线的后台自动 LLM 行为审查与反思配置项（`subject.reflection*`、`subject.behavior_review_enabled`）；WebUI 中的**人工行为审查（`审查` 页面）**仍保留并直接将评价交给前台主脑，无需额外配置项。
 3. 若旧配置中 `subject.attention` 指向普通生成模型（已移除的 LLM 回退模式），则自动移除该引用并输出提示，改为直接唤醒主脑；若已指向 `kind = "decision"` 专用判断模型，则原样保留。
 4. 将旧 `[diagnostics]` 配置迁移为直观的人类单位 `[storage]` 配置。
 5. 将旧插件别名 `entry = "image_generation"` 规范化为 `entry = "gpt_image"`。
@@ -74,7 +75,8 @@ uv run purrcept-engine migrate             # 执行迁移（自动保留注释�
 | `api_key` | 远程必填 | 支持 `${ENV_VAR}`；本机 / 局域网免密接口可留空 `""` |
 | `context_window` | `64000` | 模型实际上下文窗口（Token） |
 | `max_output_tokens` | `4096` | 单次最大输出 Token 数（须小于 `context_window`） |
-| `supports_contents` | `["text"]` | 原生支持的多模态内容类型，可组合 `"text"`、`"image"`、`"audio"` |
+| `input_limit` | 可选 | 单次输入 Token 上限；省略时按上下文窗口自动预算 |
+| `supports_contents` | `["text"]` | 原生支持的多模态内容类型（必须含 `"text"`，可组合 `"image"`、`"audio"`、`"video"`） |
 | `reasoning_effort` | 可选 | 思考强度档位（如 `"low"` / `"medium"` / `"high"`），由对应模型决定 |
 | `proxy` | 可选 | 显式 HTTP(S) 代理地址（如 `"http://127.0.0.1:10808"`），支持 `${ENV_VAR}`；默认直连，不自动读取系统代理环境变量 |
 
@@ -100,8 +102,8 @@ kind = "decision"
 model = "eu_jev/jev-1"                  # 或 "openrouter/typesafe/jev-1.13" / "openai/jev-local"
 api_base = "https://your-gateway/v1"    # 可选；使用服务商默认端点时可省略
 api_key = "${JEV_API_KEY}"              # 本机/局域网服务可留空 ""
-input_limit = 8192                      # 判断请求输入上限（默认 8192）
-supports_contents = ["text"]            # 专用判断模型仅支持 "text" 与 "image"
+input_limit = 12000                     # 判断请求输入上限（默认 12000）
+supports_contents = ["text", "image"]   # 默认 ["text", "image"]；专用判断模型仅支持 "text" 与 "image"
 # proxy = "http://127.0.0.1:10808"      # 可选代理
 ```
 
@@ -119,6 +121,8 @@ attention = "attention"
 | --- | --- | --- |
 | `foreground` | **必填** | 主脑连续会话使用的生成模型名 |
 | `attention` | `None` | 可选；引用 `kind = "decision"` 的专用判断模型名 |
+| `attention_batch_seconds` | `0.1` | 刺激合批等待窗口（秒） |
+| `attention_batch_size` | `8` | 单次快速注意合批评估的最大刺激条数 |
 | `proactive_thinking` | `false` | 空闲达到指定间隔后，是否以 `subject.idle` 主动唤醒主脑思考一次（可在 WebUI 中临时切换） |
 | `proactive_idle_seconds` | `300.0` | 触发主动思考的空闲间隔（秒） |
 
@@ -172,7 +176,7 @@ debug_trace_ttl_hours = 48        # 调试环缓冲过期小时数
 maintenance_interval_minutes = 15 # 在线自动清理间隔（分钟）
 ```
 
-> 贴纸库（`me.stickers`）、手机头像与当前活跃会话引用的媒体会自动标记为固定（pinned），不会随临时媒体过期删除。离线维护命令见 [运维与开发](operations.md#1-sqlite-v19-存储维护)。
+> 贴纸库（`me.stickers`）、手机头像与当前活跃会话引用的媒体会自动标记为固定（pinned），不会随临时媒体过期删除；被 Notebook 或 WebUI 人工审查引用的证据快照同样受到保护。离线维护命令见 [运维与开发](operations.md#1-sqlite-v19-存储维护)。
 
 ---
 
@@ -184,13 +188,16 @@ maintenance_interval_minutes = 15 # 在线自动清理间隔（分钟）
 [context]
 summary_trigger = 0.8                   # 上下文占用达到 80% 时触发旧轮次摘要压缩
 summary_target = 0.5                    # 压缩后目标占用比例
+input_reserve_fraction = 0.1            # 为系统指令与下轮新刺激预留的窗口比例
 protected_turns = 2                     # 常规压缩保留最近完整轮数
 media_cleanup_threshold_mb = 30         # 完整请求 JSON（含 base64）超过此 MB 时，将已完成历史中的旧媒体替换为占位提示
 unknown_call_protection_seconds = 86400.0  # 未知状态回执默认在 24 小时内保护所在轮次不被压缩
+page_chars = 8000                       # 长文本分页读取时的单页字符上限
 
 [execution]
 action_seconds = 180.0                  # 单次 Python 行动脚本最长执行时间（秒）
 max_workers = 4                         # 隔离 Worker 最大并发数
+max_calls = 64                          # 单次行动允许的跨进程能力调用上限
 worker_memory_bytes = 536870912         # 单个 Worker 内存上限（默认 512 MiB）
 ```
 

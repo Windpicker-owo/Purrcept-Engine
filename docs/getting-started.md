@@ -76,12 +76,13 @@ uv run purrcept-engine init
 ```
 
 向导会依次引导你：
-1. 选择模型服务商预设（DeepSeek / OpenAI / OpenRouter / 本地 Ollama / 自定义兼容网关）
-2. 填写模型 ID、API 地址与密钥（支持 `${OPENAI_API_KEY}` 等环境变量；本地服务直接回车留空）
-3. 设定角色名字与简介
-4. 询问是否配置可选的**专用快速判断模型（如 JEV）**——新手直接回车跳过即可
+1. 选择模型服务商预设（DeepSeek / OpenAI / OpenRouter / 本地免密 Ollama·LM Studio·vLLM / 自定义兼容网关）
+2. 填写接口地址、主对话模型 ID 与密钥（支持 `${OPENAI_API_KEY}` 等环境变量；本机/局域网免密服务直接回车留空）
+3. 询问是否配置可选的**专用快速判断模型（如 JEV）**——新手直接回车跳过即可（消息直连主脑）
+4. 设定角色名字与一句话简介
+5. 询问是否默认开启基础随身插件（Notebook + Bed + Clock），以及在已安装 `web` extra 时是否默认开启本机 WebUI
 
-如果你偏好手写配置，可以直接导出带逐项中文注释的标准模板：
+如果你偏好手写配置，可以直接导出带逐项中文注释的标准模板（目标文件已存在时加 `--force` 会先备份再覆盖）：
 
 ```powershell
 uv run purrcept-engine init --template
@@ -109,7 +110,7 @@ uv run purrcept-engine doctor
 uv run purrcept-engine doctor --probe
 ```
 
-只想做纯静态配置校验，也可以运行 `uv run purrcept-engine check`。
+只想做纯静态配置校验，也可以运行 `uv run purrcept-engine check`（遇到旧版 v1 配置时，可加 `--migrate` 自动备份升级后再校验）。
 
 ---
 
@@ -127,10 +128,11 @@ uv run purrcept-engine run
 
 按 `Ctrl+C` 触发优雅关闭；关闭过程中再次按 `Ctrl+C` 可强制退出。
 
-想在不消耗任何模型 Token 的情况下验证隔离 Worker 沙箱是否正常工作，可以运行离线示例：
+想在不消耗任何模型 Token 的情况下验证隔离 Worker 沙箱与嵌入调用，可以运行随仓示例：
 
 ```powershell
-uv run python examples/action.py
+uv run python examples/custom_plugin.py   # 零配置离线运行：演示自定义插件与隔离 Worker 调用
+uv run python examples/action.py          # 加载当前目录 purrcept.toml（需 console = true）执行一次控制台行动
 ```
 
 ---
@@ -148,13 +150,15 @@ port = 8765
 
 3. 重新运行 `uv run purrcept-engine run`，在浏览器打开终端打印的本机地址（默认 `http://127.0.0.1:8765`）。
 
-在后台你可以直接完成：
+后台桌面端提供 **8 项统一导航工作台**（`首页 / 对话 / 审查 / 记忆 / 设备 / 记录 / 用量 / 设置`）：
+- **首页**：实时查看运行状态、行动路径摘要、配置异常或占位符提醒横幅以及桌角活页手账摘录
 - **对话**：在网页里实时发消息、查看思考进度并跳转到本轮时间线详情
-- **记忆**：浏览、搜索、编辑与新建 Notebook 的 Markdown 笔记和技能
-- **设备**：查看与控制 QQ、手机配对二维码、麦克风、电脑和 Live2D 状态
-- **记录**：按时间线展开每轮行动的触发刺激、Python 行动代码、输出和逐次调用回执，同时查看后台活动
-- **用量**：按模型与时间范围统计 Token 消耗与缓存命中情况
-- **设置**：可视化或源码模式修改角色、模型、存储与插件配置（无损保留注释并自动备份），以及查看数据库大小
+- **审查**：人工行为审查工作台——逐轮（或按行动 / 能力调用）查看当时的完整刺激与执行回执，并提交「好 / 坏」评价与留言，评价直接送达前台主脑（后台自动 LLM 行为评审已移除）
+- **记忆**：浏览、搜索、新建、在线编辑、重命名/移动与删除 Notebook 的 Markdown 手账与技能卡，支持未保存离开提醒与 GFM 表格预览
+- **设备**：查看与控制安卓手机扫码配对、QQ、电脑画面预览、麦克风收音与 VAD 自动停播开关，以及内嵌**声线调音室**（A/B 干湿声同步对比）与 **Live2D 表演**滑块热调
+- **记录**：按时间线查看每轮行动的代码、输出与逐次调用回执，并查看后台活动（如 `subagent`），支持一键跳转到「审查」页
+- **用量**：按模型与时间范围统计 Token 消耗、缓存命中率与延迟趋势
+- **设置**：顶部展示配置校验错误与占位符横幅；可视化（人设与主脑 / 模型与插件 / 存储策略）或 TOML 源码双模式编辑配置（快速注意下拉框仅列 `kind = "decision"` 专用判断模型，`tomlkit` 无损写回并自动滚动备份），同时监控 SQLite 与外置媒体占用并支持**一键清理过期数据**
 
 ---
 
@@ -182,7 +186,8 @@ kind = "decision"
 model = "eu_jev/jev-1"
 api_base = "https://your-jev-gateway.example/v1"
 api_key = "${JEV_API_KEY}"
-input_limit = 8192
+input_limit = 12000
+supports_contents = ["text", "image"]
 
 [subject]
 foreground = "main"
@@ -195,9 +200,9 @@ attention = "attention"
 
 ## 8. 常见问题排查
 
-### 启动或运行测试时卡在 LiteLLM 联网拉取价格表
+### 运行测试或独立脚本时卡在 LiteLLM 联网拉取价格表
 
-国内或受限网络环境下，LiteLLM 在导入时可能尝试从 GitHub 拉取远端价格表。在 PowerShell 中先设置本地价格表模式即可避免阻塞：
+`purrcept-engine` CLI 与 `import purrcept_engine` 已默认启用本地价格表；如果在执行 `pytest` 或其他先于 `purrcept_engine` 导入 `litellm` 的脚本时遇到网络阻塞，可在 PowerShell 中显式设置：
 
 ```powershell
 $env:LITELLM_LOCAL_MODEL_COST_MAP = "True"

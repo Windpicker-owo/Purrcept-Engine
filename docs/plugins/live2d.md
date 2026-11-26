@@ -90,7 +90,7 @@ await me.live2d.apply(intent={"valence": 0.4, "gesture": "nod", "effort": 0.3})
 
 更推荐通过图形界面实时微调并热更新偏好文件（默认保存为 `<profile>.preferences.json`，运行期间约每秒自动热加载，无需重启 Engine）：
 
-- **主 Web 管理后台**（`--extra web`）：在「调音与表演」面板中直接拖动头身默认偏移、注视偏移、睁眼程度、口型增益与曲线滑块并保存。
+- **主 Web 管理后台**（`--extra web`）：进入 **设备 → Live2D 表演**，直接调节空闲自然微动（开关、间隔、视线与姿态幅度）、头/身/视线三轴基准偏移、默认睁眼程度，以及完整的口型同步参数（`Mouth Gain`、`Gamma`、`Mouth Form`、`Form Gain`、`Viseme Scale`、`Attack`、`Release`、`Gap Hold`）并保存热更新。
 - **独立表演调节室**（避免与正式 Bot 同时连接同一模型）：
 
 ```powershell

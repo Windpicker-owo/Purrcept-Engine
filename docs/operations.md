@@ -6,7 +6,7 @@
 
 ## 1. SQLite v19 存储维护
 
-Purrcept Engine 使用单库 `engine.sqlite3`（WAL + 增量回收模式）搭配 `<data_dir>/media/` 外置媒体目录。运行期间宿主会按 `[storage] maintenance_interval_minutes`（默认 15 分钟）自动执行过期记录与临时媒体清理，日常无需人工干预。
+Purrcept Engine 使用单库 `engine.sqlite3`（WAL + 增量回收模式）搭配 `<data_dir>/media/` 外置媒体目录。运行期间宿主会按 `[storage] maintenance_interval_minutes`（默认 15 分钟）自动执行过期记录与临时媒体清理，也可以随时在 WebUI **设置 → 存储空间与一键清理** 中查看各模块占用并点击「立即清理过期数据」（对应 `GET /api/storage/stats` 与 `POST /api/storage/clean`）。
 
 ### 离线维护命令
 
@@ -24,6 +24,9 @@ uv run purrcept-engine db vacuum
 
 # 执行 SQLite quick_check 与外键完整性检查
 uv run purrcept-engine db check
+
+# 离线将旧版 v16 / v17 / v18 数据库 Copy-Compact 升级至 v19（自动备份原库）
+uv run purrcept-engine db migrate
 ```
 
 指定数据目录或多主体中的特定主体：
@@ -35,11 +38,11 @@ uv run purrcept-engine db stats kuri          # 多主体模式下指定主体 I
 
 ### 从旧版数据库（v16 / v17 / v18）升级到 v19
 
-升级前建议先停止宿主并做好数据目录备份。首次使用新版启动时，引擎会采用**安全复制压缩（Copy-Compact）**流程自动完成升级：
+升级前建议先停止宿主并做好数据目录备份。你可以离线运行 `uv run purrcept-engine db migrate`，或直接启动新版 Engine——两种方式都会采用**安全复制压缩（Copy-Compact）**流程完成升级：
 
 1. 以只读方式打开旧库，新建启用了 WAL 与 `auto_vacuum = INCREMENTAL` 的 `engine.sqlite3.migrating`。
-2. 仅迁移有效业务数据，自动剥离旧版膨胀表与冗余检查点元数据，并将保留的媒体 BLOB 外置到 `<data_dir>/media/`。
-3. 完整性核验通过后，将原库重命名为 `engine.sqlite3.v<旧版本>.bak` 并原子切换新库。
+2. 仅迁移有效业务数据（保留前台会话、活动、贴纸、手机记录与 WebUI 人工审查记录 `human_feedback_links`），自动剥离旧版膨胀的后台反思/自动评审表、历史巨型模型请求正文与冗余检查点元数据，并将保留的媒体 BLOB 外置到 `<data_dir>/media/`。
+3. 完整性核验通过后，将原库（及伴随的 `-wal` / `-shm`）重命名为 `engine.sqlite3.v<旧版本>.bak` 并原子切换新库。
 4. 任何步骤失败均不影响原库文件。确认新版运行正常后，可手动删除 `.bak` 备份释放磁盘空间。
 
 > 更早的远古格式（v15 及以前）不被自动升级，启动时会安全拒绝并保持原文件不变。
@@ -112,6 +115,7 @@ uv run python -m compileall -q src tests examples scripts
 npm ci --prefix frontend
 npm run typecheck --prefix frontend
 npm test --prefix frontend
+npm run styles --prefix frontend
 npm run build --prefix frontend
 ```
 

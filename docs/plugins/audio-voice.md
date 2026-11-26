@@ -43,7 +43,7 @@ postprocess_profile = ".purrcept/microphone/voice-profile.json"
 
 你可以用 FFmpeg DSP 滤镜微调音色（均衡器、压缩器、混响等），预设保存在 `postprocess_profile` 并自动应用于后续语音播放：
 
-- **推荐**：直接通过 Engine 主 Web 管理后台（`--extra web`）内嵌的「声线调音室」进行 A/B 对比试听、波形预览与保存。
+- **推荐**：直接通过 Engine 主 Web 管理后台（`--extra web`）进入 **设备 → 声线调音室**，调节音高、高通与三段均衡等参数，并在播放过程中直接进行保留进度的 A/B 干湿声同步对比试听与保存。
 - **独立启动**（无需启动主体与 TTS）：
 
 ```powershell

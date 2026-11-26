@@ -19,7 +19,7 @@ seed_examples = true         # 首次启动时写入示例笔记与休息技能�
 # 可选：开启后台增量记忆整理（将零散日记沉淀到 memory/）
 [plugins.config.consolidation]
 enabled = true
-# model = "main"             # 可选，省略时自动复用 [subject].foreground 模型
+model = "main"               # 启用时需指定已声明的生成模型名（如 "main"）
 batch_seconds = 300.0        # 默认 5 分钟合批一次
 batch_changes = 8            # 或累积 8 次源笔记变更触发
 max_rounds = 10              # 每次整理工具循环最多执行 10 轮
@@ -36,9 +36,9 @@ max_rounds = 10              # 每次整理工具循环最多执行 10 轮
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `notebook_dir` | `"notes"` | Markdown 笔记根目录 |
-| `skills_dir` | `"skills"` | 技能子目录，带 YAML frontmatter `description` 的 `.md` 文件会自动出现在每轮技能目录中 |
-| `seed_examples` | `false` | 目录为空时是否写入入门示例 |
+| `notebook_dir` | **必填** | Markdown 笔记根目录（常用 `"notes"`，相对配置文件目录） |
+| `skills_dir` | `""` | 技能子目录（相对 `notebook_dir`，常用 `"skills"`）；带 YAML frontmatter `description` 的 `.md` 文件会自动出现在每轮技能目录中 |
+| `seed_examples` | `true` | 目录为空时是否写入入门示例 |
 | `file_max_bytes` | `20 MiB` | `save_file` 下载保存单个附件的体积上限 |
 | `file_timeout_seconds` | `30.0` | `save_file` 下载超时（秒） |
 
@@ -54,7 +54,7 @@ notes/
 └── attachments/             通过 me.notebook.save_file 下载保存的 PDF / ZIP 等原始附件
 ```
 
-所有 `.md` 文件都是普通文本，你可以在本地编辑器或 Web 管理后台的「记忆」页面中随时浏览、搜索、修改或新建，引擎会在下次扫描时自动同步派生索引。
+所有 `.md` 文件都是普通文本，你可以在本地编辑器或 Web 管理后台的「记忆」页面中随时浏览、搜索、新建、在线编辑、重命名/移动或删除（支持未保存离开提醒与 GFM 表格预览），引擎会在下次扫描时自动同步派生索引。
 
 ---
 

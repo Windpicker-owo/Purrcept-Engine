@@ -42,4 +42,4 @@ Purrcept Engine 不会自动扫描插件目录。启用外部插件时，在 `pu
 - **本地工作区插件**：将插件包放在配置文件同级的 `plugins/<包名>/` 中，配置 `entry = "local/<包名>:factory"`。
 - **已安装的 Python 包**：配置 `entry = "your_package.module:factory"`。
 
-插件契约与开发入口说明见 [架构与核心原理](../architecture.md#5-插件开发与输入契约)。
+插件契约与开发入口说明见 [架构与核心原理](../architecture.md#5-插件开发与输入契约)，完整离线可运行的最小自定义插件代码见 [`examples/custom_plugin.py`](../../examples/custom_plugin.py)。

@@ -46,5 +46,6 @@ uv run python -m compileall -q src tests examples scripts
 npm ci --prefix frontend
 npm run typecheck --prefix frontend
 npm test --prefix frontend
+npm run styles --prefix frontend
 npm run build --prefix frontend
 ```

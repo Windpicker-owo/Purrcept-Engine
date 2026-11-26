@@ -112,12 +112,13 @@ uv run purrcept-engine run          # 默认开启终端对话并输出人类可
 uv run purrcept-engine --debug run  # 需要排障时开启 DEBUG 日志与详细堆栈
 ```
 
-安装 `--extra web` 并在 `purrcept.toml` 中开启 `[web] enabled = true` 后，启动会输出本机管理后台地址（默认 `http://127.0.0.1:8765`），支持网页对话调试、可视化编辑配置、浏览与编辑 Notebook 记忆、查看时间线行动详情与模型用量，以及内嵌声线调音室与 Live2D 调节。
+安装 `--extra web` 并在 `purrcept.toml` 中开启 `[web] enabled = true` 后，启动会输出本机管理后台地址（默认 `http://127.0.0.1:8765`），提供 8 项桌面导航工作台（`首页 / 对话 / 审查 / 记忆 / 设备 / 记录 / 用量 / 设置`）：支持网页对话调试、人工行为审查（逐轮查看刺激与回执并提交好/坏评价直达前台主脑；后台自动 LLM 行为评审已移除）、Markdown 手账管理、可视化/源码双模配置编辑、SQLite 存储体积监控与一键清理，以及内嵌声线调音室与 Live2D 表演调节。
 
-想先离线体验隔离 Worker 与嵌入调用，可直接运行：
+想离线体验隔离 Worker 与嵌入调用，可运行仓库随附的两个示例：
 
 ```powershell
-uv run python examples/action.py
+uv run python examples/custom_plugin.py   # 零配置离线运行：演示自定义插件声明与隔离 Worker 调用
+uv run python examples/action.py          # 加载本地 purrcept.toml（需先 init 且 console = true）执行控制台行动
 ```
 
 更完整的全新环境部署步骤与常见问题排查，请参阅 **[快速部署指南](docs/getting-started.md)**。
@@ -147,14 +148,14 @@ uv run python examples/action.py
 ## 常用 CLI 命令
 
 ```powershell
-uv run purrcept-engine init              # 交互式配置向导（--template 直接生成注释模板）
-uv run purrcept-engine check             # 校验配置语法、模型引用与待迁移项
-uv run purrcept-engine doctor [--probe]  # 体检环境、依赖、外部程序与数据库（--probe 探测接口）
-uv run purrcept-engine migrate           # 自动将旧版 v1 配置无损升级至 schema_version = 2
-uv run purrcept-engine plugins [名称]    # 查看内置插件列表与可直接复制的配置片段
-uv run purrcept-engine catalog           # 打印当前配置装配的 me.* 能力目录
-uv run purrcept-engine run               # 启动宿主（--debug 开启详细日志）
-uv run purrcept-engine db stats|clean|vacuum|check  # 离线查看统计、清理、压缩与校验数据库
+uv run purrcept-engine init [--template] [--force]     # 交互式配置向导（--template 生成注释模板；--force 备份后覆盖）
+uv run purrcept-engine check [--migrate]               # 校验配置语法、模型引用与待迁移项（--migrate 自动升级 v1）
+uv run purrcept-engine doctor [--probe]                # 体检环境、依赖、外部程序与数据库（--probe 探测模型接口）
+uv run purrcept-engine migrate [--dry-run]             # 将旧版 v1 配置无损升级至 schema_version = 2（--dry-run 仅预览）
+uv run purrcept-engine plugins [名称]                  # 查看内置插件列表与可直接复制的配置片段
+uv run purrcept-engine catalog                         # 打印当前配置装配的 me.* 能力目录
+uv run purrcept-engine run                             # 启动宿主（--debug / --log-level 调整日志详细度）
+uv run purrcept-engine db stats|clean|vacuum|check|migrate  # 离线统计、清理、压缩、校验与升级 SQLite 数据库
 ```
 
 ## 项目结构
