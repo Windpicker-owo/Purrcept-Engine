@@ -22,9 +22,8 @@ from purrcept_core.models import (
 from pydantic import BaseModel
 
 from purrcept_engine.domain.context.history import summary_request
-from purrcept_engine.domain.context.maintenance import SummarySource
+from purrcept_engine.domain.context.maintenance import SummarySource, summary_message
 from purrcept_engine.domain.context.presentation import render_attention_context, render_material
-from purrcept_engine.domain.context.summary_materials import summary_message
 from purrcept_engine.domain.execution.catalog import (
     CapabilityDeclaration,
     Catalog,
@@ -35,7 +34,6 @@ from purrcept_engine.domain.subject.foreground_tools import (
     foreground_instructions,
     format_character_card,
 )
-from purrcept_engine.domain.subject.reflection_tools import reflection_instructions
 from purrcept_engine.domain.subject.session import DynamicReminder, DynamicState
 from purrcept_engine.values import JsonObject, decode_object
 
@@ -102,29 +100,25 @@ def test_attention_and_summary_prompt_text_match_frozen_material() -> None:
     assert message.metadata["source_version"] == 3
 
 
-def test_analysis_prompts_have_separate_writing_responsibilities() -> None:
-    """拆分后的固定规则不能同时要求记忆修订和监管，旧反思样本仅留作效果对照。"""
+def test_notebook_consolidation_prompt_has_bounded_responsibility() -> None:
+    """笔记本记忆整理提示词仅负责整理亲笔笔记，不拥有世界行动或监管权限。"""
     from purrcept_engine.plugins.notebook_memory import CONSOLIDATION_PROMPT
 
     memory = CONSOLIDATION_PROMPT.instruction().content[0]
-    behavior = reflection_instructions("behavior")[0].content[0]
-    assert isinstance(memory, TextBlock) and isinstance(behavior, TextBlock)
+    assert isinstance(memory, TextBlock)
     assert "没有监管和世界行动权限" in memory.text
-    assert "没有记忆修订或世界行动权限" in behavior.text
-    assert "无需干预与信息不足" in behavior.text
-    assert "至少需要两项独立来源" in behavior.text
 
 
-def test_both_brains_receive_human_feedback_contract_separate_from_existing_persona() -> None:
-    """人工评价指导与评分语义同时交给两个消费者，原人格正文仍按固定样本核验。"""
+def test_foreground_receives_human_feedback_contract_separate_from_existing_persona() -> None:
+    """人工评价指导与评分语义直接交付给主脑前台，不改动冻结的固定人格正文。"""
     foreground = foreground_instructions({}, Catalog((ObjectDeclaration("me", "me", "主体"),), ()))
-    reflection = reflection_instructions()
-    assert foreground[-1].content == reflection[-1].content
-    block = reflection[-1].content[0]
+    assert len(foreground) == 3
+    block = foreground[-1].content[0]
     assert isinstance(block, TextBlock)
     assert "rating=good" in block.text and "rating=bad" in block.text
-    assert "行为评审应优先" in block.text
+    assert "source=human_feedback" in block.text
     assert "单次评分不自动成为普遍规律" in block.text
+    assert "行为评审" not in block.text and "反思" not in block.text
 
 
 def test_material_templates_keep_arbitrary_text_and_reminder_placement() -> None:

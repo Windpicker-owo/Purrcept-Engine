@@ -17,8 +17,8 @@ from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmissi
 from purrcept_engine.domain.execution.providers import CallContext, CallOutcome
 from purrcept_engine.domain.inputs.models import Admission, InputContext
 from purrcept_engine.infrastructure.sqlite.store import Store
-from purrcept_engine.plugin_system.body_port import BodyPort
 from purrcept_engine.plugin_system.contracts import (
+    BodyPort,
     PluginBlueprint,
     PluginFactory,
     PluginPorts,
@@ -101,7 +101,7 @@ async def test_cancelled_admission_observer_still_stops_audio_and_delivers_next_
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main", "reflection": "main"},
+            "subject": {"foreground": "main"},
             "plugins": [{"instance_id": "audio", "entry": "synthetic"}],
         },
         base_dir=tmp_path,

@@ -20,7 +20,6 @@ from purrcept_core.models import ModelEventSink, ModelRequest, ModelResponse
 
 from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
 from purrcept_engine.domain.context.materials import media_blocks
-from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.inputs.models import InputSource, InputSubmission
@@ -71,7 +70,6 @@ def _coordinator(store: Store, *, coalesce_seconds: float = 0) -> SubjectService
 
     return SubjectService(
         store,
-        EvidenceService(store.evidence),
         store.evidence,
         Catalog((ObjectDeclaration("subject", "me", "主体"),), ()),
         subject=SubjectModel(

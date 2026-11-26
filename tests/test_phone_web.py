@@ -8,6 +8,7 @@ import time
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import httpx
@@ -15,6 +16,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from purrcept_engine.app.config import load_config
+from purrcept_engine.app.host import EngineHost
 from purrcept_engine.app.phone_cli import initialize
 from purrcept_engine.app.web import create_app
 from purrcept_engine.errors import HostStateError, StorageError
@@ -78,7 +80,7 @@ async def test_live_pairing_renews_and_consumes_the_exact_listener_invitation(
     host = PhoneHost()
     host.server = server
     transport = httpx.ASGITransport(
-        create_app(host, port=8765, token="token"), client=("127.0.0.1", 123)
+        create_app(cast(EngineHost, host), port=8765, token="token"), client=("127.0.0.1", 123)
     )
     endpoint = "/api/phone/phone/pairing"
     try:
@@ -211,7 +213,13 @@ async def test_web_configuration_preview_and_save_borrow_current_host_lock(tmp_p
     lock.acquire()
     try:
         transport = httpx.ASGITransport(
-            create_app(host, port=8765, token="token", config_path=path, owner_data_dir=data_dir),
+            create_app(
+                cast(EngineHost, host),
+                port=8765,
+                token="token",
+                config_path=path,
+                owner_data_dir=data_dir,
+            ),
             client=("127.0.0.1", 123),
         )
         async with httpx.AsyncClient(
@@ -240,7 +248,9 @@ async def test_web_configuration_preview_and_save_borrow_current_host_lock(tmp_p
                 json={"action": "save", "preview_id": preview.json()["preview_id"]},
             )
             assert saved.json()["restart_required"] is True
-            assert (tmp_path / saved.json()["backup_name"]).read_bytes() == before
+            assert (
+                data_dir / "config-backups" / saved.json()["backup_name"]
+            ).read_bytes() == before
             assert load_config(path).plugins[0].entry == "phone"
             assert (
                 await client.post(

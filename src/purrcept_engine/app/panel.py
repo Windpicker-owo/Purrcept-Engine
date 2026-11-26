@@ -16,11 +16,15 @@ from typing import Protocol, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from purrcept_engine.domain.activities.contracts import ActivityError
+from purrcept_engine.domain.activities.models import ActivityCommand
 from purrcept_engine.domain.activities.service import ActivityService
 from purrcept_engine.domain.controls.models import ControlError, ControlRecord
 from purrcept_engine.domain.execution.catalog import Catalog
-from purrcept_engine.domain.execution.errors import ExecutionBusy, ExecutionLimitError
-from purrcept_engine.domain.execution.models import ActionRecord
+from purrcept_engine.domain.execution.models import (
+    ActionRecord,
+    ExecutionBusy,
+    ExecutionLimitError,
+)
 from purrcept_engine.domain.execution.providers import CapabilityInputError
 from purrcept_engine.domain.subject.human_feedback import HumanFeedback
 from purrcept_engine.domain.subject.proactive import ProactiveThinking
@@ -333,6 +337,8 @@ class PanelController:
             activity_id=request.target.removeprefix("activity:"),
             expected_version=version,
         )
+        if not isinstance(command, ActivityCommand):
+            raise ControlError("该活动需要先完成恢复核对。")
         await self.ledger.link(request.request_id, command_id=command.command_id)
 
     async def close(self) -> None:

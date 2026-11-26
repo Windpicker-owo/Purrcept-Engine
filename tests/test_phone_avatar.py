@@ -66,7 +66,10 @@ async def test_avatar_capability_persists_and_rejects_invalid_media(tmp_path: Pa
             result = await capability.invoke({"media_id": invalid}, context())
             assert result.state == "failed"
             assert await store.phone("phone").avatar() == avatar
-        assert await store.collect_unused_media() == 0
+        from purrcept_engine.infrastructure.sqlite.maintenance import StorageRetentionPolicy
+
+        await store.run_maintenance(StorageRetentionPolicy(media_retention_days=0, media_max_mb=0))
+        assert await store.get_media(identity) == image().content
     finally:
         await store.close()
 

@@ -43,6 +43,7 @@ from purrcept_core.models import (
 from purrcept_engine.app.config import RetrySettings
 from purrcept_engine.domain.context.capacity import (
     GenerationCapacity,
+    UsageMeter,
     assess_capacity,
     check_capacity,
 )
@@ -53,7 +54,6 @@ from purrcept_engine.domain.context.maintenance import (
     SummarySource,
     freeze_summary_source,
 )
-from purrcept_engine.domain.context.usage import UsageMeter
 from purrcept_engine.domain.inputs.models import InputSource, InputSubmission
 from purrcept_engine.domain.model_requests.models import RequestScope
 from purrcept_engine.domain.model_requests.service import (
@@ -856,7 +856,7 @@ async def test_oversized_history_summarizes_one_fitting_prefix_and_keeps_the_res
     maintenance = service(store, backend)
 
     def limited(payload: JsonObject):
-        return check_capacity(payload, GenerationCapacity(2_000, 256))
+        return check_capacity(payload, GenerationCapacity(1_800, 256))
 
     maintenance.summary_capacity = limited
     try:

@@ -1,14 +1,27 @@
 /** 真实打包页面的 Phone 离线验收；后端 QR 来自实际 ASGI 路由，其余宿主事实在内存模拟。 */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '../frontend/node_modules/playwright-core/index.mjs';
 import { host } from '../frontend/tests/fixtures.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const qr = JSON.parse(execFileSync(`${root}.venv/Scripts/python.exe`, ['-c', `
+function resolvePython() {
+  const candidates = [
+    process.env.PYTHON,
+    join(root, '.venv', 'Scripts', 'python.exe'),
+    join(root, '.venv', 'bin', 'python'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+const qr = JSON.parse(execFileSync(resolvePython(), ['-c', `
 import asyncio, json, time, httpx
 from tests.test_phone_web import PhoneHost
 from purrcept_engine.app.web import create_app
@@ -83,7 +96,7 @@ try {
   await image.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: '显示配对二维码', exact: true }).waitFor();
   pairing = { status: 'paired', name: '测试手机', device_id: 'old-device' };
-  await page.getByText('电脑已保存配对：测试手机。').waitFor();
+  await page.getByText('已绑定设备：测试手机').waitFor();
   const writesBeforeCancel = writes.length;
   await page.getByRole('button', { name: '重新配对', exact: true }).click();
   const confirmation = page.getByRole('dialog', { name: '重新配对手机？' });

@@ -17,8 +17,7 @@ from test_qq_plugin import config
 from test_qq_transport import Connector, Socket
 
 from purrcept_engine import EngineHost
-from purrcept_engine.app.evidence import EvidenceAccess
-from purrcept_engine.app.receipts import LateCallResults
+from purrcept_engine.app.assembly import EvidenceAccess, LateCallResults
 from purrcept_engine.domain.inputs.models import (
     Admission,
     InputRecord,

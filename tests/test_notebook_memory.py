@@ -25,7 +25,7 @@ from purrcept_core.models import (
 from purrcept_core.models.tools import ToolSet
 
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.notebook_resources import NotebookAccess
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.service import RequestBudget
@@ -173,7 +173,7 @@ async def test_append_serializes_and_reuses_document_snapshot(
     work = await access.pending()
     assert len(work) == 1 and work[0].changes == 12
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        assert connection.execute("SELECT count(*) FROM knowledge_evidence").fetchone() == (12,)
+        assert connection.execute("SELECT count(*) FROM evidence_items").fetchone() == (12,)
 
 
 async def test_overflow_empty_and_unsafe_append_leave_original(
@@ -986,8 +986,6 @@ async def test_host_worker_action_and_next_foreground_share_only_notebook_files(
             "models": {"main": declaration, "organize": declaration},
             "subject": {
                 "foreground": "main",
-                "reflection": "main",
-                "behavior_review_enabled": False,
             },
             "plugins": [
                 {

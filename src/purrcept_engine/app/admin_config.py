@@ -1,16 +1,10 @@
-"""为后台编辑器读取、校验并原子保存配置文件，解析调音室与身体插件的配置路径。
-
-源码和表单共用凭据掩码。校验使用展开环境变量的副本，写回时保留 TOML 表达式。
-配置在重启时由宿主加载，这里的保存只更新磁盘与备份。
-"""
+"""后台配置编辑器：读取、校验、脱敏并使用 tomlkit 原子写回 schema_version = 2 的 purrcept.toml。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, MutableSequence
 from pathlib import Path
@@ -21,8 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.items import AoT, Array, Comment, InlineTable, Item, Table, Trivia, Whitespace
 
-from purrcept_engine.app.config import EngineConfig
-from purrcept_engine.app.onboarding import PLUGIN_GUIDES
+from purrcept_engine.app.config import CURRENT_SCHEMA_VERSION, EngineConfig, StorageSettings
+from purrcept_engine.app.config_migration import detect_schema_version, save_toml_atomic
+from purrcept_engine.app.onboarding import PLUGIN_GUIDES, find_config_placeholders
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.plugins.live2d.models import ModelProfile
@@ -38,6 +33,14 @@ _CREDENTIAL_FIELDS = {
     "cookie",
     "password",
 }
+_LEGACY_SUBJECT_KEYS = (
+    "reflection",
+    "reflection_retry",
+    "reflection_turn",
+    "reflection_batch_seconds",
+    "reflection_batch_turns",
+    "behavior_review_enabled",
+)
 
 
 def is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
@@ -77,11 +80,23 @@ class SubjectPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     foreground: str = Field(min_length=1, max_length=64)
     attention: str = ""
-    reflection: str = ""
     proactive_thinking: bool = False
     proactive_idle_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
-    behavior_review_enabled: bool = True
     character: CharacterPayload = Field(default_factory=CharacterPayload)
+
+
+class StoragePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    history_retention_days: int = Field(default=60, gt=0)
+    evidence_ttl_hours: int = Field(default=24, gt=0)
+    evidence_max_mb: int = Field(default=32, gt=0)
+    media_retention_days: int = Field(default=14, gt=0)
+    audio_retention_days: int = Field(default=3, gt=0)
+    media_max_mb: int = Field(default=512, gt=0)
+    debug_trace_max_count: int = Field(default=100, ge=0)
+    debug_trace_max_mb: int = Field(default=32, ge=0)
+    debug_trace_ttl_hours: int = Field(default=48, gt=0)
+    maintenance_interval_minutes: int = Field(default=15, gt=0)
 
 
 class ModelPayload(BaseModel):
@@ -90,11 +105,14 @@ class ModelPayload(BaseModel):
     kind: Literal["generation", "decision"] = "generation"
     model: str = Field(min_length=1, max_length=256)
     api_base: str = Field(default="", max_length=512)
+    proxy: str | None = Field(default=None, max_length=512)
     api_key: str = ""
     keep_existing_key: bool = True
+    supports_contents: list[Literal["text", "image", "audio"]] | None = None
     context_window: int = Field(default=64000, gt=0)
     max_output_tokens: int = Field(default=4096, gt=0)
-    input_limit: int = Field(default=16000, gt=0)
+    input_limit: int | None = Field(default=None, gt=0)
+    reasoning_effort: str | None = Field(default=None, max_length=32)
 
 
 class PluginPayload(BaseModel):
@@ -111,6 +129,7 @@ class VisualSave(BaseModel):
     revision: str = Field(min_length=1, max_length=128)
     general: GeneralPayload
     subject: SubjectPayload
+    storage: StoragePayload | None = None
     models: list[ModelPayload] = Field(min_length=1, max_length=32)
     plugins: list[PluginPayload] = Field(
         default_factory=lambda: list[PluginPayload](), max_length=64
@@ -199,8 +218,43 @@ def _to_json_value(value: object) -> JsonValue:
     return str(value)
 
 
+def _read_int(mapping: Mapping[str, object], key: str, default: int) -> int:
+    raw = mapping.get(key, default)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else default
+
+
+def _read_storage_view(raw_data: Mapping[str, object]) -> JsonObject:
+    defaults = StorageSettings()
+    sec = raw_data.get("storage")
+    mapping: Mapping[str, object] = sec if is_str_dict(sec) else {}
+    return {
+        "history_retention_days": _read_int(
+            mapping, "history_retention_days", defaults.history_retention_days
+        ),
+        "evidence_ttl_hours": _read_int(mapping, "evidence_ttl_hours", defaults.evidence_ttl_hours),
+        "evidence_max_mb": _read_int(mapping, "evidence_max_mb", defaults.evidence_max_mb),
+        "media_retention_days": _read_int(
+            mapping, "media_retention_days", defaults.media_retention_days
+        ),
+        "audio_retention_days": _read_int(
+            mapping, "audio_retention_days", defaults.audio_retention_days
+        ),
+        "media_max_mb": _read_int(mapping, "media_max_mb", defaults.media_max_mb),
+        "debug_trace_max_count": _read_int(
+            mapping, "debug_trace_max_count", defaults.debug_trace_max_count
+        ),
+        "debug_trace_max_mb": _read_int(mapping, "debug_trace_max_mb", defaults.debug_trace_max_mb),
+        "debug_trace_ttl_hours": _read_int(
+            mapping, "debug_trace_ttl_hours", defaults.debug_trace_ttl_hours
+        ),
+        "maintenance_interval_minutes": _read_int(
+            mapping, "maintenance_interval_minutes", defaults.maintenance_interval_minutes
+        ),
+    }
+
+
 def read_config_view(config_path: Path | None) -> JsonObject:
-    """读取并生成供 WebUI 双模配置编辑器使用的脱敏视图。"""
+    """读取并生成供 WebUI 双模配置编辑器使用的脱敏视图（含校验状态、占位警告与 13 插件向导）。"""
     if config_path is None or not config_path.is_file():
         return {
             "available": False,
@@ -213,11 +267,19 @@ def read_config_view(config_path: Path | None) -> JsonObject:
     raw_loaded: object = tomllib.loads(masked_text)
     raw_data: Mapping[str, object] = raw_loaded if is_str_dict(raw_loaded) else {}
 
-    validation_error: str | None = None
+    schema_version = CURRENT_SCHEMA_VERSION
     try:
-        EngineConfig.validate(
+        schema_version = detect_schema_version(raw_data)
+    except ConfigError:
+        schema_version = CURRENT_SCHEMA_VERSION
+
+    validation_error: str | None = None
+    placeholder_warnings: list[JsonValue] = []
+    try:
+        validated = EngineConfig.validate(
             tomllib.loads(text), base_dir=config_path.parent, interpolate_env=True
         )
+        placeholder_warnings = list(find_config_placeholders(validated))
     except ConfigError as error:
         validation_error = str(error)
 
@@ -232,8 +294,7 @@ def read_config_view(config_path: Path | None) -> JsonObject:
 
     web_sec = raw_data.get("web")
     web_enabled = bool(web_sec.get("enabled", False)) if is_str_dict(web_sec) else False
-    web_port_raw = web_sec.get("port", 8765) if is_str_dict(web_sec) else 8765
-    web_port = web_port_raw if isinstance(web_port_raw, int) else 8765
+    web_port = _read_int(web_sec, "port", 8765) if is_str_dict(web_sec) else 8765
 
     log_sec = raw_data.get("logging")
     log_level_raw = log_sec.get("level", "INFO") if is_str_dict(log_sec) else "INFO"
@@ -245,8 +306,6 @@ def read_config_view(config_path: Path | None) -> JsonObject:
     char_dict: Mapping[str, object] = char_sec if is_str_dict(char_sec) else {}
     idle_raw = subj_dict.get("proactive_idle_seconds", 300.0)
     idle_seconds = float(idle_raw) if isinstance(idle_raw, (int, float)) else 300.0
-    review_en_raw = subj_dict.get("behavior_review_enabled", True)
-    review_enabled = review_en_raw if isinstance(review_en_raw, bool) else True
 
     models_out: list[JsonValue] = []
     models_sec = raw_data.get("models")
@@ -254,23 +313,38 @@ def read_config_view(config_path: Path | None) -> JsonObject:
         for name, item in models_sec.items():
             if not is_str_dict(item):
                 continue
+            kind = "decision" if item.get("kind") == "decision" else "generation"
             raw_key = str(item.get("api_key", ""))
             hint, env_expr, has_key = _mask_key_hint(raw_key)
             cw_raw = item.get("context_window", 64000)
             mot_raw = item.get("max_output_tokens", 4096)
-            il_raw = item.get("input_limit", 16000)
+            il_raw = item.get("input_limit")
+            if isinstance(il_raw, int) and not isinstance(il_raw, bool) and il_raw > 0:
+                input_limit: int | None = il_raw
+            else:
+                input_limit = 12000 if kind == "decision" else None
+            raw_contents = item.get("supports_contents")
+            if is_obj_list(raw_contents) and all(isinstance(v, str) for v in raw_contents):
+                supports_contents: list[JsonValue] = [str(v) for v in raw_contents]
+            else:
+                supports_contents = ["text", "image"] if kind == "decision" else ["text"]
+            effort_raw = item.get("reasoning_effort")
+            reasoning_effort = str(effort_raw).strip() if isinstance(effort_raw, str) else ""
             models_out.append(
                 {
                     "name": name,
-                    "kind": "decision" if item.get("kind") == "decision" else "generation",
+                    "kind": kind,
                     "model": str(item.get("model", "")),
                     "api_base": str(item.get("api_base", "")),
+                    "proxy": str(item.get("proxy", "")),
                     "api_key_hint": hint,
                     "env_expr": env_expr,
                     "has_api_key": has_key,
+                    "supports_contents": supports_contents,
                     "context_window": cw_raw if isinstance(cw_raw, int) else 64000,
                     "max_output_tokens": mot_raw if isinstance(mot_raw, int) else 4096,
-                    "input_limit": il_raw if isinstance(il_raw, int) else 16000,
+                    "input_limit": input_limit,
+                    "reasoning_effort": reasoning_effort,
                 }
             )
 
@@ -309,19 +383,23 @@ def read_config_view(config_path: Path | None) -> JsonObject:
         catalog_out.append(
             {
                 "name": guide.entry,
+                "title": guide.title,
+                "capability_prefix": guide.capability_prefix,
+                "extra": guide.extra,
                 "summary": guide.summary,
+                "key_fields": [[field, desc] for field, desc in guide.key_fields],
                 "default_config": snippet_cfg,
                 "snippet": guide.toml_snippet,
             }
         )
 
-    fg_str = str(subj_dict.get("foreground", ""))
-    refl_str = str(subj_dict.get("reflection", fg_str))
     return {
         "available": True,
+        "schema_version": schema_version,
         "config_name": config_path.name,
         "revision": revision,
         "validation_error": validation_error,
+        "placeholder_warnings": placeholder_warnings,
         "general": {
             "data_dir": data_dir,
             "console": console_enabled,
@@ -330,12 +408,10 @@ def read_config_view(config_path: Path | None) -> JsonObject:
             "log_level": log_level,
         },
         "subject": {
-            "foreground": fg_str,
+            "foreground": str(subj_dict.get("foreground", "")),
             "attention": str(subj_dict.get("attention", "")),
-            "reflection": refl_str,
             "proactive_thinking": bool(subj_dict.get("proactive_thinking", False)),
             "proactive_idle_seconds": idle_seconds,
-            "behavior_review_enabled": review_enabled,
             "character": {
                 "name": str(char_dict.get("name", "") or ""),
                 "one_line": str(char_dict.get("one_line", "") or ""),
@@ -345,6 +421,7 @@ def read_config_view(config_path: Path | None) -> JsonObject:
                 "notes": str(char_dict.get("notes", "") or ""),
             },
         },
+        "storage": _read_storage_view(raw_data),
         "models": models_out,
         "plugins": plugins_out,
         "plugin_catalog": catalog_out,
@@ -353,7 +430,6 @@ def read_config_view(config_path: Path | None) -> JsonObject:
 
 
 def _take_plugin_tail(table: Table) -> list[Comment | Whitespace]:
-    """取出插件末尾的注释和空行，注释可能挂在最后一个配置子表中。"""
     body = table.value.body
     end = len(body)
     while end and body[end - 1][0] is None:
@@ -370,7 +446,6 @@ def _take_plugin_tail(table: Table) -> list[Comment | Whitespace]:
 
 
 def _plugin_comments(item: Item, *, include_inline: bool = True) -> Iterator[Comment | Whitespace]:
-    """把即将移除的插件表或配置项中的注释保留为独立注释行。"""
     if isinstance(item, Comment):
         yield item
     elif isinstance(item, Whitespace):
@@ -386,7 +461,6 @@ def _plugin_comments(item: Item, *, include_inline: bool = True) -> Iterator[Com
             for child in item.body:
                 yield from _plugin_comments(child)
         elif isinstance(item, Array):
-            # 数组迭代只返回值；语法项还包含数组行内的注释。
             for child in item._iter_items():  # pyright: ignore[reportPrivateUsage]
                 if not isinstance(child, Whitespace):
                     yield from _plugin_comments(child)
@@ -399,7 +473,6 @@ def _update_plugin_config(
     *,
     dotted: bool = False,
 ) -> None:
-    """同步配置键，递归更新现有的标准表及内联表。"""
     dotted_keys = {key.key for key, _ in target.value.body if key is not None and key.is_dotted()}
     for key in dict.fromkeys((*cast(Mapping[str, object], target), *source)):
         val = source.get(key)
@@ -417,7 +490,6 @@ def _update_plugin_config(
             _update_plugin_config(existing, val, comments, dotted=key in dotted_keys)
             if not (isinstance(existing, Table) and existing.is_super_table() and not existing):
                 continue
-            # 隐式表清空后没有表头，用内联表或显式表保留空对象。
             inline = inline or key in dotted_keys
 
         replacement: Item | None = None
@@ -426,11 +498,9 @@ def _update_plugin_config(
             _update_plugin_config(child, val, comments)
             replacement = child
         elif val is not None:
-            # 点分键的值仍需写在当前表中，避免生成新的 [[表头]]。
             replacement = tomlkit.item(val, _parent=tomlkit.inline_table() if dotted else target)
 
         if isinstance(existing, OutOfOrderTableProxy):
-            # 逐项删除会改变代理里的分段索引，改为一次替换分散的表段并保留注释。
             for item_key, item in target.value.body:
                 if item_key is not None and item_key.key == key:
                     comments.extend(_plugin_comments(item))
@@ -452,7 +522,6 @@ def _update_plugin_config(
 
 
 def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> None:
-    """按表单顺序写入插件，复用现有表并保留插件间及最后的注释。"""
     existing = doc.item("plugins") if "plugins" in doc else None
     aot = existing if isinstance(existing, AoT) else tomlkit.aot()
     old_tables = list(aot.body)
@@ -462,7 +531,6 @@ def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> 
     ]
     available = set(range(len(old_tables)))
     matches: dict[int, int] = {}
-    # 先为整个表单匹配完整身份，再用 instance_id 匹配更改入口的实例。
     for match_entry in (True, False):
         for index, plugin in enumerate(plugins):
             if index in matches:
@@ -479,7 +547,6 @@ def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> 
 
     tails: dict[int, list[Comment | Whitespace]] = {}
     end_comments: list[Comment | Whitespace] = []
-    # 被删除的段沿用前一个保留插件的位置，原来的尾部注释仍放在插件区末尾。
     after = end_comments
     for index, table in enumerate(old_tables):
         tail = _take_plugin_tail(table)
@@ -533,14 +600,17 @@ def _update_plugins(doc: tomlkit.TOMLDocument, plugins: list[PluginPayload]) -> 
 def _apply_visual_update(
     original_text: str, payload: VisualSave, *, process_web: bool = False
 ) -> str:
-    """在保留原有 TOML 注释的前提下更新核心配置段、模型与插件表。"""
+    """在保留原有 TOML 注释的前提下更新核心配置段、模型、存储策略与插件表。"""
     doc = tomlkit.parse(original_text)
     loaded_orig: object = tomllib.loads(original_text)
     original_raw: Mapping[str, object] = loaded_orig if is_str_dict(loaded_orig) else {}
     orig_models_raw = original_raw.get("models")
     orig_models: Mapping[str, object] = orig_models_raw if is_str_dict(orig_models_raw) else {}
 
+    doc["schema_version"] = CURRENT_SCHEMA_VERSION
     doc["console"] = payload.general.console
+    if "diagnostics" in doc:
+        del doc["diagnostics"]
 
     host_tbl = _ensure_table(doc, "host")
     host_tbl["data_dir"] = payload.general.data_dir
@@ -552,6 +622,11 @@ def _apply_visual_update(
 
     log_tbl = _ensure_table(doc, "logging")
     log_tbl["level"] = payload.general.log_level
+
+    if payload.storage is not None:
+        storage_tbl = _ensure_table(doc, "storage")
+        for field_name, field_value in payload.storage.model_dump().items():
+            storage_tbl[field_name] = field_value
 
     models_tbl = _ensure_table(doc, "models")
     new_names = {m.name for m in payload.models}
@@ -565,8 +640,6 @@ def _apply_visual_update(
         old_model = str(previous.get("model", ""))
         switched = bool(old_model) and old_model.partition("/")[0] != m.model.partition("/")[0]
         endpoint = m.api_base.strip()
-        # 早期表单把 OpenAI 公共端点写入新条目。切换服务商时收回这项默认值，
-        # 自建网关和本次明确修改的地址继续按用户填写的值保存。
         if (
             switched
             and old_model.startswith("openai/")
@@ -579,8 +652,13 @@ def _apply_visual_update(
         if endpoint:
             entry["api_base"] = endpoint
         elif "api_base" in entry:
-            # TOML 不表示 null，后台清空地址时删除字段，让服务商选择默认端点。
             del entry["api_base"]
+        if m.proxy is not None:
+            proxy_val = m.proxy.strip()
+            if proxy_val:
+                entry["proxy"] = proxy_val
+            elif "proxy" in entry:
+                del entry["proxy"]
         if switched or not m.keep_existing_key or m.api_key.strip():
             entry["api_key"] = m.api_key
         else:
@@ -589,18 +667,32 @@ def _apply_visual_update(
                 entry["api_key"] = prev_key
             elif "api_key" not in entry:
                 entry["api_key"] = ""
+        if m.supports_contents is not None:
+            entry["supports_contents"] = list(m.supports_contents)
         if m.kind == "generation":
             entry["context_window"] = m.context_window
             entry["max_output_tokens"] = m.max_output_tokens
+            if m.input_limit is not None:
+                entry["input_limit"] = m.input_limit
+            elif "input_limit" in entry:
+                del entry["input_limit"]
+            if m.reasoning_effort is not None:
+                effort_val = m.reasoning_effort.strip()
+                if effort_val:
+                    entry["reasoning_effort"] = effort_val
+                elif "reasoning_effort" in entry:
+                    del entry["reasoning_effort"]
         else:
             for extra_key in ("context_window", "max_output_tokens", "reasoning_effort"):
                 if extra_key in entry:
                     del entry[extra_key]
-            entry["input_limit"] = m.input_limit
+            entry["input_limit"] = m.input_limit if m.input_limit is not None else 12000
 
     subj_tbl = _ensure_table(doc, "subject")
     subj_tbl["foreground"] = payload.subject.foreground
-    subj_tbl["reflection"] = payload.subject.reflection or payload.subject.foreground
+    for legacy_key in _LEGACY_SUBJECT_KEYS:
+        if legacy_key in subj_tbl:
+            del subj_tbl[legacy_key]
     att_val = payload.subject.attention.strip()
     if att_val:
         subj_tbl["attention"] = att_val
@@ -608,7 +700,6 @@ def _apply_visual_update(
         del subj_tbl["attention"]
     subj_tbl["proactive_thinking"] = payload.subject.proactive_thinking
     subj_tbl["proactive_idle_seconds"] = payload.subject.proactive_idle_seconds
-    subj_tbl["behavior_review_enabled"] = payload.subject.behavior_review_enabled
 
     char_tbl = _ensure_table(subj_tbl, "character")
     char_tbl["name"] = payload.subject.character.name
@@ -619,7 +710,6 @@ def _apply_visual_update(
     char_tbl["notes"] = payload.subject.character.notes
 
     _update_plugins(doc, payload.plugins)
-
     return tomlkit.dumps(doc)
 
 
@@ -630,7 +720,7 @@ def save_config_file(
     owner_data_dir: Path | None,
     validate_resources: Callable[[EngineConfig], None] | None = None,
 ) -> JsonObject:
-    """校验并原子写回 purrcept.toml，自动滚动保留最近 5 份配置备份。"""
+    """校验并原子写回 purrcept.toml，复用共享原子写入与滚动备份（保留最近 5 份）。"""
     if config_path is None or not config_path.is_file():
         raise ConfigError("当前未绑定可写入的 purrcept.toml 配置文件。")
     resolved_path = config_path.resolve()
@@ -665,28 +755,13 @@ def save_config_file(
     try:
         if resolved_path.read_bytes() != original_bytes:
             raise ConfigError("保存期间配置文件被外部修改，已放弃覆盖。")
-        backup_dir = validated.host.data_dir / "config-backups"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        backup_file = backup_dir / f"{resolved_path.name}.{current_rev[:10]}.bak"
-        if not backup_file.exists():
-            backup_file.write_bytes(original_bytes)
-        backups = sorted(
-            backup_dir.glob(f"{resolved_path.name}.*.bak"),
-            key=lambda item: item.stat().st_mtime,
-            reverse=True,
+        backup_file = save_toml_atomic(
+            resolved_path,
+            proposed,
+            backup_dir=validated.host.data_dir / "config-backups",
+            keep_backups=5,
+            backup_tag=current_rev[:10],
         )
-        for stale in backups[5:]:
-            stale.unlink(missing_ok=True)
-
-        fd, temp_name = tempfile.mkstemp(prefix=".purrcept-cfg-", dir=resolved_path.parent)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(proposed.encode("utf-8"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, resolved_path)
-        finally:
-            Path(temp_name).unlink(missing_ok=True)
     finally:
         if lock is not None:
             lock.release()
@@ -696,7 +771,7 @@ def save_config_file(
         **updated,
         "saved": True,
         "restart_required": True,
-        "backup_name": backup_file.name,
+        "backup_name": backup_file.name if backup_file is not None else "",
     }
 
 

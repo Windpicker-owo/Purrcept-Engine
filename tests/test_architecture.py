@@ -103,8 +103,15 @@ def test_dependency_direction_has_no_reverse_resource_import(area: str) -> None:
                     violations.append(f"{path.relative_to(_SOURCE)} constructs HTTP resource")
         if area == "plugins":
             own = path.relative_to(_SOURCE / "plugins").parts[0].removesuffix(".py")
+            all_plugins = tuple(
+                sorted(
+                    entry.name
+                    for entry in (_SOURCE / "plugins").iterdir()
+                    if entry.is_dir() and not entry.name.startswith("_")
+                )
+            )
             for dependency in imports(tree, package):
-                for other in ("audio", "live2d", "computer", "browser", "qq", "voice_input"):
+                for other in all_plugins:
                     prefix = "purrcept_engine.plugins." + other
                     if other != own and (
                         dependency == prefix or dependency.startswith(prefix + ".")

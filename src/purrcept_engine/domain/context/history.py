@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from purrcept_core.models import (
     AudioBlock,
@@ -71,10 +71,12 @@ from purrcept_engine.domain.model_requests.service import (
     RequestBudget,
     prepare_off_loop,
 )
-from purrcept_engine.domain.subject.models import SessionRecord, SessionScope
 from purrcept_engine.errors import HostStateError
 from purrcept_engine.serialization import encode
 from purrcept_engine.values import decode_object
+
+if TYPE_CHECKING:
+    from purrcept_engine.domain.subject.models import SessionRecord, SessionScope
 
 _logger = logging.getLogger(__name__)
 
@@ -532,7 +534,11 @@ class HistoryMaintenance:
         if self._wrappers:
             await asyncio.gather(*(wrapper.close() for wrapper in tuple(self._wrappers)))
         while self._cleanups:
-            await asyncio.gather(*tuple(self._cleanups))
+            pending = [task for task in self._cleanups if not task.done()]
+            if pending:
+                await asyncio.gather(*pending)
+            elif self._cleanups:
+                await asyncio.sleep(0)
         if self._cleanup_failure is not None:
             raise self._cleanup_failure
 

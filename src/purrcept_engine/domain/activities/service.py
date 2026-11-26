@@ -633,7 +633,9 @@ class ActivityService:
                 error=error,
             )
             await self._store.commit_activity(
-                current, expected_version=current.version, command=updated_cmd
+                replace(current, version=current.version + 1, updated_at=self._wall()),
+                expected_version=current.version,
+                command=updated_cmd,
             )
 
     async def confirm(
@@ -670,7 +672,7 @@ class ActivityService:
                 actual_state=state,
                 applied=applied,
             )
-            next_record = current
+            next_record = replace(current, version=current.version + 1, updated_at=now)
             if applied:
                 clock_running = state == "running"
                 used = self._current_used(current)
@@ -746,7 +748,7 @@ class ActivityService:
                 occurred_at=now,
                 applied=applied,
             )
-            next_record = current
+            next_record = replace(current, version=current.version + 1, updated_at=now)
             if applied:
                 used = self._current_used(current)
                 next_state = current.state
@@ -808,7 +810,7 @@ class ActivityService:
     ) -> ActionRecord:
         """在共享执行器上代表活动执行一次结构化能力调用，并跟踪资源释放。"""
         if self._invoke is None or self._wait_released is None:
-            raise ActivityError("当前活动服务未配置能力执行器。", code="activity_state")
+            raise ActivityError("当前活动服务未配置能力执行器。", code="activity_unavailable")
         step = await self.begin_step(activity_id, run_generation)
         admitted_action_id: str | None = None
 
@@ -827,8 +829,10 @@ class ActivityService:
             nonlocal admitted_action_id
             admitted_action_id = action_id
 
+        action: ActionRecord | None = None
+        released = False
         try:
-            return await self._invoke(
+            action = await self._invoke(
                 path,
                 arguments,
                 input_id=f"activity:{activity_id}",
@@ -836,24 +840,32 @@ class ActivityService:
                 on_admitted=on_admitted,
                 timeout_seconds=timeout_seconds,
             )
-        finally:
-            if admitted_action_id is not None:
-                wait_fn = self._wait_released
-                action_id = admitted_action_id
-
-                async def release_when_done() -> None:
-                    try:
-                        await wait_fn(action_id)
-                    finally:
-                        await self.finish_step(step)
-
-                task = asyncio.create_task(
-                    release_when_done(), name=f"activity-release-{action_id}"
-                )
-                self._release_tasks.add(task)
-                task.add_done_callback(self._release_tasks.discard)
-            else:
+            if admitted_action_id is not None and all(
+                call.state != "unknown" for call in action.calls
+            ):
+                await self._wait_released(admitted_action_id)
                 await self.finish_step(step)
+                released = True
+            return action
+        finally:
+            if not released:
+                if admitted_action_id is not None:
+                    wait_fn = self._wait_released
+                    action_id = admitted_action_id
+
+                    async def release_when_done() -> None:
+                        try:
+                            await wait_fn(action_id)
+                        finally:
+                            await self.finish_step(step)
+
+                    task = asyncio.create_task(
+                        release_when_done(), name=f"activity-release-{action_id}"
+                    )
+                    self._release_tasks.add(task)
+                    task.add_done_callback(self._release_tasks.discard)
+                else:
+                    await self.finish_step(step)
 
     async def _budget_loop(self) -> None:
         """定期将运行中活动的累计用时写盘，并在预算耗尽时自动发起暂停。"""

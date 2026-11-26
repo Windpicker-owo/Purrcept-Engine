@@ -124,7 +124,7 @@ def _config(tmp_path: Path, *, custom: bool = False) -> EngineConfig:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main", "reflection": "main"},
+            "subject": {"foreground": "main"},
             "plugins": [{"instance_id": "bili", "entry": "bilibili:factory", "config": adapter}],
         },
         base_dir=tmp_path,

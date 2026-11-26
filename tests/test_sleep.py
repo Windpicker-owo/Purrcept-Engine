@@ -12,6 +12,10 @@ from pathlib import Path
 
 import pytest
 from purrcept_core.models import (
+    ChoiceAnswer,
+    ChoiceProbability,
+    DecisionRequest,
+    DecisionResponse,
     Message,
     MessageRole,
     ModelEventSink,
@@ -60,8 +64,46 @@ class _Backend:
         return response
 
 
+@dataclass
+class _DecisionBackend:
+    """专用注意判断替身，记录真实决策请求并支持阻塞/取消测试。"""
+
+    choice: str = "wake"
+    requests: list[DecisionRequest] = field(default_factory=list[DecisionRequest])
+    arrivals: asyncio.Queue[DecisionRequest] = field(
+        default_factory=lambda: asyncio.Queue[DecisionRequest]()
+    )
+    blocks: dict[int, asyncio.Event] = field(default_factory=lambda: dict[int, asyncio.Event]())
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def decide(self, request: DecisionRequest, *, model: str) -> DecisionResponse:
+        del model
+        self.requests.append(request)
+        self.arrivals.put_nowait(request)
+        try:
+            if blocker := self.blocks.get(len(self.requests)):
+                await blocker.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        return DecisionResponse(
+            (
+                ChoiceAnswer(
+                    "attention",
+                    self.choice,
+                    (
+                        ChoiceProbability("observe", 0.9 if self.choice == "observe" else 0.05),
+                        ChoiceProbability("wake", 0.9 if self.choice == "wake" else 0.05),
+                        ChoiceProbability("urgent", 0.9 if self.choice == "urgent" else 0.05),
+                    ),
+                    0.8,
+                ),
+            )
+        )
+
+
 def _config(path: Path, *, proactive: bool = False) -> EngineConfig:
-    model = {
+    generation = {
         "kind": "generation",
         "model": "openai/offline",
         "api_base": "http://127.0.0.1:9999/v1",
@@ -69,12 +111,18 @@ def _config(path: Path, *, proactive: bool = False) -> EngineConfig:
         "context_window": 100_000,
         "max_output_tokens": 1000,
     }
+    decision = {
+        "kind": "decision",
+        "model": "openai/offline",
+        "api_base": "http://127.0.0.1:9999/v1",
+        "api_key": "synthetic",
+        "input_limit": 100_000,
+    }
     raw: dict[str, object] = {
         "host": {"data_dir": path},
-        "models": {name: model for name in ("main", "attention")},
+        "models": {"main": generation, "attention": decision},
         "subject": {
             "foreground": "main",
-            "reflection": "main",
             "attention": "attention",
             "attention_batch_seconds": 0.0,
             "proactive_thinking": proactive,
@@ -138,17 +186,15 @@ async def test_sleep_pauses_attention_and_proactive_priority_wakes_and_leave_res
     tmp_path: Path,
 ) -> None:
     main = _Backend()
-    attention = _Backend(response='{"attention":"wake"}')
+    attention = _DecisionBackend(choice="wake")
     config = _config(tmp_path, proactive=True)
     config = config.model_copy(
         update={"execution": config.execution.model_copy(update={"max_pending_inputs": 256})}
     )
     host = EngineHost(
         config,
-        generation_backends={
-            "main": main,
-            "attention": attention,
-        },
+        generation_backends={"main": main},
+        decision_backends={"attention": attention},
     )
     await host.start()
     try:
@@ -198,8 +244,10 @@ async def test_bed_tool_compacts_after_turn_once_and_claim_survives_restart(
     release = asyncio.Event()
     main = _Backend(blocks={5: release})
     config = _config(tmp_path)
-    backends = {"main": main, "attention": _Backend()}
-    host = EngineHost(config, generation_backends=backends)
+    decision_backends = {"attention": _DecisionBackend()}
+    host = EngineHost(
+        config, generation_backends={"main": main}, decision_backends=decision_backends
+    )
     await host.start()
     try:
         await _seed(host)
@@ -262,7 +310,11 @@ async def test_bed_tool_compacts_after_turn_once_and_claim_survives_restart(
     finally:
         await store.close()
     restarted_main = _Backend()
-    restarted = EngineHost(config, generation_backends={**backends, "main": restarted_main})
+    restarted = EngineHost(
+        config,
+        generation_backends={"main": restarted_main},
+        decision_backends=decision_backends,
+    )
     await restarted.start()
     try:
         await asyncio.sleep(0.2)
@@ -276,13 +328,11 @@ async def test_entering_sleep_cancels_inflight_attention_without_waking_main(
 ) -> None:
     release = asyncio.Event()
     main = _Backend()
-    attention = _Backend(response='{"attention":"urgent"}', blocks={1: release})
+    attention = _DecisionBackend(choice="urgent", blocks={1: release})
     host = EngineHost(
         _config(tmp_path),
-        generation_backends={
-            "main": main,
-            "attention": attention,
-        },
+        generation_backends={"main": main},
+        decision_backends={"attention": attention},
     )
     await host.start()
     try:
@@ -303,10 +353,8 @@ async def test_priority_and_shutdown_do_not_wait_for_sleep_summary(tmp_path: Pat
     main = _Backend(blocks={4: release})
     host = EngineHost(
         _config(tmp_path),
-        generation_backends={
-            "main": main,
-            "attention": _Backend(),
-        },
+        generation_backends={"main": main},
+        decision_backends={"attention": _DecisionBackend()},
     )
     await host.start()
     try:
@@ -413,13 +461,11 @@ async def test_sleep_admission_invalidates_snapshot_without_stopping_coordinator
         return await actual_processing(owner, input_id)
 
     monkeypatch.setattr(Store, "input_processing", processing)
-    main, attention = _Backend(), _Backend(response='{"attention":"wake"}')
+    main, attention = _Backend(), _DecisionBackend(choice="wake")
     host = EngineHost(
         _config(tmp_path),
-        generation_backends={
-            "main": main,
-            "attention": attention,
-        },
+        generation_backends={"main": main},
+        decision_backends={"attention": attention},
     )
     await host.start()
     try:

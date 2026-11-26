@@ -530,7 +530,9 @@ def _trim_debug_traces_in_tx(
 
     ttl_cutoff = now - ttl_hours * 3600.0
     expired = connection.execute(
-        "SELECT request_id, byte_length FROM model_debug_traces WHERE created_at < ?",
+        "SELECT request_id, byte_length FROM model_debug_traces "
+        "WHERE created_at < ? "
+        "AND request_id NOT IN (SELECT request_id FROM model_requests WHERE state = 'running')",
         (ttl_cutoff,),
     ).fetchall()
     if expired:
@@ -543,6 +545,7 @@ def _trim_debug_traces_in_tx(
 
     rows: list[tuple[object, ...]] = connection.execute(
         "SELECT request_id, byte_length FROM model_debug_traces "
+        "WHERE request_id NOT IN (SELECT request_id FROM model_requests WHERE state = 'running') "
         "ORDER BY created_at DESC, request_id DESC"
     ).fetchall()
     max_bytes = max(0, max_mb) * 1024 * 1024

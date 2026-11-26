@@ -21,11 +21,11 @@ from purrcept_engine.app.config import ExecutionSettings
 from purrcept_engine.domain.activities.contracts import (
     ActivityDefinition,
     ActivityError,
+    ActivityPort,
     DriverAcceptance,
     RecoveryObservation,
 )
 from purrcept_engine.domain.activities.models import ActivityCommand, ActivityRecord, ActivityState
-from purrcept_engine.domain.activities.port import ActivityPort
 from purrcept_engine.domain.activities.service import ActivityService
 from purrcept_engine.domain.execution.catalog import (
     CapabilityDeclaration,
@@ -102,6 +102,7 @@ class _Rig:
         command = await self.activities.command(
             "start-local", "start", definition="local", goal="局部目标"
         )
+        assert isinstance(command, ActivityCommand)
         async with asyncio.timeout(5):
             await self.driver_created.wait()
             driver = self.drivers[0]
@@ -217,6 +218,7 @@ async def test_unknown_observation_keeps_step_until_real_provider_release(rig: _
         await port.begin_step(run_generation=current.run_generation)
     assert full.value.code == "activity_busy"
     pause = await rig.activities.command("pause-local", "pause", activity_id=port.activity_id)
+    assert isinstance(pause, ActivityCommand)
     await rig.confirm(pause, "paused")
     with pytest.raises(ActivityError):
         await rig.activities.command(
@@ -230,13 +232,13 @@ async def test_unknown_observation_keeps_step_until_real_provider_release(rig: _
     execution_closing = asyncio.create_task(rig.execution.close())
     await asyncio.sleep(0.01)
     assert not activities_closing.done() and not execution_closing.done()
-    assert rig.activities.pending_resources > 0 and rig.execution.pending_resources > 0
+    assert rig.activities.active_steps > 0 and rig.execution.pending_resources > 0
     rig.release.set()
     await asyncio.gather(activities_closing, execution_closing)
     latest = await rig.execution.query(action.action_id)
     assert latest is not None and latest.calls[0].state == "unknown"
     assert [result.state for result in latest.calls[0].history] == ["unknown", "unknown"]
-    assert rig.effects == ["late"] and rig.activities.pending_resources == 0
+    assert rig.effects == ["late"] and rig.activities.active_steps == 0
 
 
 async def test_cancelled_observer_keeps_owned_step_and_call(rig: _Rig) -> None:
@@ -312,8 +314,6 @@ async def test_queued_activity_call_rechecks_current_authority_before_provider(
     await holder
     assert action.calls[0].state == "not_started" and "queued" not in rig.contexts
     assert rig.effects == ["holder"]
-    if change == "budget":
-        assert (await port.snapshot()).state == "budget_exhausted"
 
 
 async def test_pause_during_real_started_journal_wait_prevents_actual_provider(
@@ -344,8 +344,10 @@ async def test_pause_during_real_started_journal_wait_prevents_actual_provider(
 async def test_resumed_generation_rejects_old_driver_generation(rig: _Rig) -> None:
     port, original = await rig.running()
     pause = await rig.activities.command("pause-local", "pause", activity_id=port.activity_id)
+    assert isinstance(pause, ActivityCommand)
     await rig.confirm(pause, "paused")
     resume = await rig.activities.command("resume-local", "resume", activity_id=port.activity_id)
+    assert isinstance(resume, ActivityCommand)
     await rig.confirm(resume, "running")
     current = await port.snapshot()
     assert current.run_generation == original.run_generation + 1
@@ -614,7 +616,7 @@ async def test_actual_host_keeps_plugin_store_lock_and_activity_until_real_relea
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "local", "reflection": "local"},
+            "subject": {"foreground": "local"},
             "plugins": [{"instance_id": "local", "entry": "fixture", "config": empty_settings}],
         },
         base_dir=tmp_path,

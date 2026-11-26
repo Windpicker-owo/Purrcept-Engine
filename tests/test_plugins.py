@@ -112,7 +112,7 @@ def _config(tmp_path: Path, *, console: bool = False, close_seconds: float = 30)
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "test", "reflection": "test"},
+            "subject": {"foreground": "test"},
             "plugins": [{"instance_id": "local", "entry": "fixture", "config": {"prefix": "x:"}}],
         },
         base_dir=tmp_path,

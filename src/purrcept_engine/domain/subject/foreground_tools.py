@@ -38,6 +38,7 @@ from purrcept_engine.domain.subject.prompts import (
     CHARACTER_DETAIL_PROMPT,
     CHARACTER_NOTES_PROMPT,
     FOREGROUND_PROMPT,
+    HUMAN_FEEDBACK_PROMPT,
 )
 from purrcept_engine.serialization import encode
 from purrcept_engine.values import decode_object
@@ -86,10 +87,11 @@ def format_character_card(character: dict[str, str | None]) -> str:
 def foreground_instructions(
     character: dict[str, str | None], catalog: Catalog
 ) -> tuple[SystemInstruction, ...]:
-    """构造主脑前台的稳定 system 指令前缀（核心人设指令 + 冻结世界能力目录）。"""
+    """构造主脑前台的稳定 system 指令前缀（核心人设指令、冻结世界能力目录与人工反馈说明）。"""
     return (
         FOREGROUND_PROMPT.instruction({"profile": format_character_card(character)}),
         CATALOG_INSTRUCTION_PROMPT.instruction({"catalog": catalog.instructions}),
+        HUMAN_FEEDBACK_PROMPT.instruction(),
     )
 
 
@@ -239,7 +241,7 @@ class ForegroundTools:
         version: int | None,
     ) -> ToolDelivery:
         self.check()
-        limit = self.page_chars if max_chars is None else min(max_chars, self.page_chars)
+        limit = self.page_chars if max_chars is None else max_chars
         page = await self.store.read_evidence(
             id, level=level, cursor=cursor, max_chars=limit, version=version
         )

@@ -129,7 +129,7 @@ def _host(tmp_path: Path, *, release: asyncio.Event | None = None, instance_id: 
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "model", "reflection": "model"},
+            "subject": {"foreground": "model"},
             "plugins": [{"instance_id": instance_id, "entry": "local"}],
         },
         base_dir=tmp_path,

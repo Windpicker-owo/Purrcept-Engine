@@ -16,6 +16,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -123,7 +124,7 @@ def _build_legacy_db(path: Path, *, version: int = 16) -> dict[str, str]:
         occurred_at=now - 30,
     )
 
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         for statement in statements:
             conn.execute(statement)
         conn.execute(
@@ -228,7 +229,7 @@ def _build_legacy_db(path: Path, *, version: int = 16) -> dict[str, str]:
 
 
 def _dump(path: Path) -> tuple[str, ...]:
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         return tuple(connection.iterdump())
 
 
@@ -276,7 +277,7 @@ async def test_copy_compact_migration_compacts_db_exports_media_and_strips_bloat
     assert not path.with_name("engine.sqlite3.migrating").exists()
     assert path.stat().st_size < size_before
 
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (19,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert conn.execute("PRAGMA auto_vacuum").fetchone() == (2,)
@@ -320,7 +321,7 @@ async def test_failed_migration_leaves_legacy_db_untouched_and_cleans_staging(
 ) -> None:
     path = tmp_path / "engine.sqlite3"
     _build_legacy_db(path, version=18)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         if failure == "invalid_request_kind":
             payload = json.loads(
                 conn.execute("SELECT evidence_json FROM model_requests").fetchone()[0]
@@ -335,7 +336,7 @@ async def test_failed_migration_leaves_legacy_db_untouched_and_cleans_staging(
     assert failed.value.code == "invalid_record"
     assert _dump(path) == before
     assert not path.with_name("engine.sqlite3.migrating").exists()
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (18,)
 
 
@@ -343,7 +344,7 @@ async def test_failed_migration_leaves_legacy_db_untouched_and_cleans_staging(
 async def test_unsupported_format_is_preserved(tmp_path: Path, version: int) -> None:
     path = tmp_path / "engine.sqlite3"
     _build_legacy_db(path, version=16)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute(f"PRAGMA user_version={version}")
     before = _dump(path)
     with pytest.raises(StorageError) as failed:

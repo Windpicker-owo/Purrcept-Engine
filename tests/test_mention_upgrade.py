@@ -14,7 +14,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
 
 import pytest
 from purrcept_core.models import (
@@ -110,7 +109,6 @@ class _Rig:
     generation: _Generation
     decision: _Decision
     socket: Socket | None
-    attention_generation: _Generation
 
 
 @asynccontextmanager
@@ -124,9 +122,8 @@ async def _running(
     coalesce_seconds: float = 0.0,
     qq: bool = False,
     character: dict[str, str | None] | None = None,
-    attention_kind: Literal["decision", "generation"] = "decision",
 ) -> AsyncGenerator[_Rig]:
-    """装配实际 Host 及独立反思替身，测试结束归还所有借用与目录锁。"""
+    """装配实际 Host 与专用注意决策替身，测试结束归还所有借用与目录锁。"""
     model = {
         "kind": "generation",
         "model": "openai/offline",
@@ -140,10 +137,7 @@ async def _running(
             "host": {"data_dir": directory},
             "models": {
                 "main": model,
-                "reflection": model,
-                "attention": model
-                if attention_kind == "generation"
-                else {
+                "attention": {
                     "kind": "decision",
                     "model": "typed/offline",
                     "api_base": "http://127.0.0.1:9999/v1",
@@ -153,7 +147,6 @@ async def _running(
             },
             "subject": {
                 "foreground": "main",
-                "reflection": "reflection",
                 "attention": "attention" if attention else None,
                 "attention_batch_seconds": coalesce_seconds,
                 "character": character or {},
@@ -166,26 +159,21 @@ async def _running(
     )
     generation = _Generation(blocks=blocks or {})
     decision = _Decision(choices=deque(choices))
-    attention_generation = _Generation(reply='{"attention":"wake","reason":"离线脚本判断"}')
     if not block_decision:
         decision.release.set()
     socket = Socket() if qq else None
     connector = Connector((socket,)) if socket is not None else None
     host = EngineHost(
         config,
-        generation_backends={
-            "main": generation,
-            "reflection": _Generation(),
-            **({"attention": attention_generation} if attention_kind == "generation" else {}),
-        },
-        decision_backends={"attention": decision} if attention_kind == "decision" else {},
+        generation_backends={"main": generation},
+        decision_backends={"attention": decision},
         plugin_factories={"qq": factory_with_connector(connector)}
         if connector is not None
         else None,
     )
     await host.start()
     try:
-        yield _Rig(host, generation, decision, socket, attention_generation)
+        yield _Rig(host, generation, decision, socket)
     finally:
         decision.release.set()
         for gate in generation.blocks.values():
@@ -270,9 +258,8 @@ async def _assessed(host: EngineHost, identity: str) -> str:
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("attention_kind", ["decision", "generation"])
 async def test_qq_name_without_at_and_busy_upgrade_receive_same_configured_profile(
-    tmp_path: Path, attention_kind: Literal["decision", "generation"]
+    tmp_path: Path,
 ) -> None:
     """实际 QQ 无 @ 消息仍走普通注意，固定角色卡同时进入忙碌升级请求。"""
     character: dict[str, str | None] = {
@@ -289,7 +276,6 @@ async def test_qq_name_without_at_and_busy_upgrade_receive_same_configured_profi
         tmp_path,
         qq=True,
         character=character,
-        attention_kind=attention_kind,
         blocks={2: old_gate},
     ) as rig:
         assert rig.socket is not None
@@ -310,16 +296,10 @@ async def test_qq_name_without_at_and_busy_upgrade_receive_same_configured_profi
 
         async def instructions() -> str:
             """从实际派发的后端请求读取固定层，不能用测试输入替代角色注入。"""
-            if attention_kind == "decision":
-                request = await asyncio.wait_for(rig.decision.arrivals.get(), 10)
-                assert isinstance(request.questions[0], ChoiceQuestion)
-                assert request.questions[0].choices == ATTENTION_QUESTION.choices
-                return request.questions[0].instructions
-            generated = await asyncio.wait_for(rig.attention_generation.arrivals.get(), 10)
-            assert not generated.tools
-            block = generated.instructions[0].content[0]
-            assert isinstance(block, TextBlock)
-            return block.text
+            request = await asyncio.wait_for(rig.decision.arrivals.get(), 10)
+            assert isinstance(request.questions[0], ChoiceQuestion)
+            assert request.questions[0].choices == ATTENTION_QUESTION.choices
+            return request.questions[0].instructions
 
         ordinary_rules = await instructions()
         source = InputSource("qq", "100", "group:200", "qq.message.received", "-101", "300")

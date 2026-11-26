@@ -20,8 +20,7 @@ from PIL import Image
 from purrcept_core.models import AudioBlock
 from test_qq_transport import Connector, Socket
 
-from purrcept_engine.app.evidence import EvidenceAccess
-from purrcept_engine.app.receipts import LateCallResults
+from purrcept_engine.app.assembly import EvidenceAccess, LateCallResults
 from purrcept_engine.domain.evidence.models import EvidenceInputError, EvidenceSnapshot
 from purrcept_engine.domain.execution.providers import CallContext
 from purrcept_engine.domain.inputs.models import (

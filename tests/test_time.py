@@ -233,7 +233,7 @@ async def test_atomic_firing_failure_rolls_back_inputs_evidence_and_consumption(
     finally:
         await failed.close()
     with sqlite3.connect(path) as inspect:
-        assert inspect.execute("SELECT count(*) FROM knowledge_evidence").fetchone() == (0,)
+        assert inspect.execute("SELECT count(*) FROM evidence_items").fetchone() == (0,)
         assert inspect.execute("SELECT count(*) FROM alarm_firings").fetchone() == (0,)
 
 
@@ -450,7 +450,7 @@ def host_config(tmp_path: Path) -> EngineConfig:
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "test", "reflection": "test"},
+        "subject": {"foreground": "test"},
         "plugins": [
             {"instance_id": "clock", "entry": "clock", "config": {"timezone": "UTC"}},
             {"instance_id": "bed", "entry": "bed", "config": {}},

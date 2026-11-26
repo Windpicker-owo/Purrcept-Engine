@@ -1,62 +1,198 @@
-"""宿主阶段、唯一启动/关闭任务以及依赖有序的实际资源归还。
-
-关闭同步撤资格后建立并行停止所有者，借用归还后才释放依赖和目录锁。
-超时或取消只结束调用者等待；故障与释放事实分别保存，不盲目重做清理。
-"""
+"""宿主内部资源台账、生命周期快照、有序资源释放与 SQLite 自动在线维护。"""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
-import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal
+from uuid import uuid4
 
-from purrcept_engine.app.host_state import EngineState
-from purrcept_engine.app.host_types import HostPhase, HostSnapshot
-from purrcept_engine.errors import HostStateError, StorageError
+from purrcept_core.models import DecisionBackend, ModelBackend
+
+from purrcept_engine.app.assembly import prepare_plugins
+from purrcept_engine.app.config import (
+    EngineConfig,
+    ExecutionSettings,
+    GenerationModelSettings,
+    StorageSettings,
+)
+from purrcept_engine.app.notebook_resources import NotebookAccess
+from purrcept_engine.app.panel import PanelController
+from purrcept_engine.app.subject import SubjectAssembly
+from purrcept_engine.domain.activities.service import ActivityService
+from purrcept_engine.domain.execution.catalog import Catalog
+from purrcept_engine.domain.execution.ports import ActionExecutor, ExecutionJournal
+from purrcept_engine.domain.execution.providers import CallOutcome, CapabilityImplementation
+from purrcept_engine.domain.health import ComponentHealth
+from purrcept_engine.domain.inputs.models import Admission
+from purrcept_engine.domain.notebook.embedding import EmbeddingProvider, Reranker
+from purrcept_engine.errors import ConfigError, HostStateError, StorageError
+from purrcept_engine.infrastructure.locking import InstanceLock
+from purrcept_engine.infrastructure.models.clients import DecisionResource, GenerationResource
+from purrcept_engine.infrastructure.sqlite.maintenance import StorageRetentionPolicy
 from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.plugin_system import AudioOutputPort, PluginFactory, PluginRuntime
 from purrcept_engine.values import JsonObject
 
 _logger = logging.getLogger("purrcept_engine.app.host")
 
+type HostPhase = Literal["new", "starting", "running", "closing", "closed", "failed"]
+
+type ExecutorFactory = Callable[
+    [Catalog, tuple[CapabilityImplementation, ...], ExecutionJournal, ExecutionSettings, Path],
+    ActionExecutor,
+]
+
+
+@dataclass(frozen=True, slots=True)
+class HostSnapshot:
+    """宿主当前生命周期阶段与未归还资源快照。"""
+
+    instance_id: str
+    version: int
+    phase: HostPhase
+    pending_resources: tuple[str, ...]
+
+
+def storage_retention_policy(settings: StorageSettings) -> StorageRetentionPolicy:
+    """将配置中的 ``[storage]`` 字段转换为 SQLite 在线维护策略。"""
+    return StorageRetentionPolicy(
+        history_retention_days=settings.history_retention_days,
+        evidence_ttl_hours=settings.evidence_ttl_hours,
+        evidence_max_mb=settings.evidence_max_mb,
+        media_retention_days=settings.media_retention_days,
+        audio_retention_days=settings.audio_retention_days,
+        media_max_mb=settings.media_max_mb,
+        debug_trace_max_count=settings.debug_trace_max_count,
+        debug_trace_max_mb=settings.debug_trace_max_mb,
+        debug_trace_ttl_hours=settings.debug_trace_ttl_hours,
+        maintenance_interval_minutes=settings.maintenance_interval_minutes,
+    )
+
+
+class EngineState:
+    """单个 EngineHost 独占的运行资源台账。"""
+
+    def __init__(
+        self,
+        config: EngineConfig,
+        *,
+        plugin_factories: Mapping[str, PluginFactory] | None = None,
+        executor_factory: ExecutorFactory | None = None,
+        console_output: Callable[[str], None] = print,
+        generation_backends: Mapping[str, ModelBackend] | None = None,
+        decision_backends: Mapping[str, DecisionBackend] | None = None,
+        plugin_embeddings: Mapping[str, EmbeddingProvider] | None = None,
+        plugin_rerankers: Mapping[str, Reranker] | None = None,
+        on_data_dir_acquired: Callable[[Path], None] | None = None,
+    ) -> None:
+        if not config.host.data_dir.is_absolute():
+            raise HostStateError("创建宿主前必须显式解析数据目录。")
+        if config.web.enabled:
+            for module in ("starlette", "uvicorn"):
+                if importlib.util.find_spec(module) is None:
+                    raise ConfigError(f"web.enabled: 缺少依赖 {module}，请安装web extra。")
+        self.config = config
+        peers = ()
+        if config.room:
+            sender, room = config.room
+            peers = tuple(
+                (f"peer:{key}", room.blueprint(sender, key)) for key in room.names if key != sender
+            )
+        self.prepared = prepare_plugins(
+            config.plugins,
+            base_dir=config.plugin_base_dir,
+            manifest_dir=config.manifest_dir,
+            media_roots=config.media_roots,
+            peers=peers,
+            factories={} if plugin_factories is None else plugin_factories,
+            console_output=console_output if config.console else None,
+        )
+        self.executor_factory = executor_factory
+        self.generation_backends = MappingProxyType(dict(generation_backends or {}))
+        self.decision_backends = MappingProxyType(dict(decision_backends or {}))
+        self.plugin_embeddings = dict(plugin_embeddings or {})
+        self.plugin_rerankers = dict(plugin_rerankers or {})
+        instances = {
+            instance_id
+            for instance_id, blueprint in self.prepared.blueprints
+            if blueprint.notebook is not None
+        }
+        if not (set(self.plugin_embeddings) | set(self.plugin_rerankers)) <= instances:
+            raise ConfigError("向量和重排资源必须绑定已声明 Notebook 资源的插件实例。")
+        for instance_id, blueprint in self.prepared.blueprints:
+            for requirement in blueprint.model_requirements:
+                if not isinstance(config.models.get(requirement.model), GenerationModelSettings):
+                    raise ConfigError(f"plugins.{instance_id}: 后台模型必须引用已声明生成模型。")
+        for name in self.generation_backends:
+            if not isinstance(config.models.get(name), GenerationModelSettings):
+                raise ConfigError("生成后端必须绑定已声明的生成配置名。")
+        for name in self.decision_backends:
+            settings = config.models.get(name)
+            if settings is None or isinstance(settings, GenerationModelSettings):
+                raise ConfigError("判断后端必须绑定已声明的判断配置名。")
+        self.on_data_dir_acquired = on_data_dir_acquired
+        self.startup_stage: str | None = None
+        self.startup_failed_stage: str | None = None
+        self.startup_timings: dict[str, float] = {}
+        self.startup_health = ComponentHealth("startup")
+        self.input_health = ComponentHealth("input_handoff")
+        self.maintenance_health = ComponentHealth("maintenance")
+        self.instance_id = str(uuid4())
+        self.phase: HostPhase = "new"
+        self.version = 0
+        self.lock = InstanceLock(config.host.data_dir)
+        self.store: Store | None = None
+        self.models: dict[str, GenerationResource | DecisionResource] = {}
+        self.plugins: dict[str, PluginRuntime] = {}
+        self.audio_output: AudioOutputPort | None = None
+        self.input_tasks: set[asyncio.Task[Admission]] = set()
+        self.vad_tasks: set[asyncio.Task[CallOutcome]] = set()
+        self.input_failure: BaseException | None = None
+        self.maintenance_stop = asyncio.Event()
+        self.maintenance_task: asyncio.Task[None] | None = None
+        self.maintenance_failure: BaseException | None = None
+        self.storage_maintenance: JsonObject | None = None
+        self.execution: ActionExecutor | None = None
+        self.activities: ActivityService | None = None
+        self.subject: SubjectAssembly | None = None
+        self.notebook_resources: dict[str, NotebookAccess] = {}
+        self.panel: PanelController | None = None
+        self.panel_close_task: asyncio.Task[None] | None = None
+        self.subject_close_task: asyncio.Task[None] | None = None
+        self.subject_released = False
+        self.work_changed = asyncio.Event()
+        self.activity_close_task: asyncio.Task[None] | None = None
+        self.execution_close_task: asyncio.Task[None] | None = None
+        self.plugin_stop_tasks: dict[str, asyncio.Task[None]] = {}
+        self.plugin_close_tasks: dict[str, asyncio.Task[None]] = {}
+        self.model_close_tasks: dict[str, asyncio.Task[None]] = {}
+        self.start_task: asyncio.Task[None] | None = None
+        self.close_task: asyncio.Task[None] | None = None
+        self.close_deadline: float | None = None
+        self.owns_lock = False
+
 
 class HostLifecycle:
-    """应用创建的HostLifecycle；职责和借用只属于当前 Engine 实例。"""
+    """管理宿主启动、在线存储维护循环、运行资格检查与按依赖有序关闭。"""
 
     def __init__(self, state: EngineState) -> None:
-        """借用唯一资源台账，不取得模型、插件或存储连接。
-
-        Args:
-            state: 此宿主唯一的内部资源台账，不跨实例或插件共享。
-        """
         self.state = state
         self.start_operation: Callable[[], Awaitable[None]] | None = None
 
     def bind_start(self, operation: Callable[[], Awaitable[None]]) -> None:
-        """由 Host 在构造末尾绑定唯一装配操作，不能运行期替换。
-
-        Args:
-            operation: 同一宿主的异步生命周期入口，创建者须负责其真实收尾。
-
-        Raises:
-            HostStateError: 启动操作已经装配。
-        """
+        """由 EngineHost 在构造时绑定唯一启动装配操作。"""
         if self.start_operation is not None:
             raise HostStateError("启动操作已经装配。")
         self.start_operation = operation
 
     async def start(self) -> HostSnapshot:
-        """取得单实例与核心存储。
-
-        Returns:
-            当前实例、生命周期阶段和未归还资源的不可变快照；closing 表示收尾仍在继续。
-
-        Raises:
-            HostStateError: 该宿主不能启动；宿主启动操作尚未装配。
-
-        Note:
-            失败清理自身资源，重复调用等待同次启动。
-        """
+        """启动宿主并合并并发 start 调用，返回当前生命周期快照。"""
         if self.state.phase in ("closing", "closed", "failed"):
             raise HostStateError("该宿主不能启动。")
         if self.start_operation is None:
@@ -66,44 +202,39 @@ class HostLifecycle:
             self.state.start_task = asyncio.create_task(
                 self.call_lifecycle(self.start_operation), name="engine-start"
             )
-
-        # Lifecycle: 开始取得资源后，取消一个等待者不能丢掉资源所有者。
+        # Note: 取消等待者不能中止已开始的资源装配，由宿主继续持有清理责任。
         await asyncio.shield(self.state.start_task)
         return self.query()
 
-    async def maintain_diagnostics(self) -> None:
-        """一个固定所有者按批次清诊断，旧正文较多时仍让出事务和关闭机会。"""
+    async def run_storage_maintenance(self, *, optimize: bool = False) -> JsonObject:
+        """立即执行一次 SQLite 在线清理并更新最新维护报告与存储统计。"""
+        store = self.running_store()
+        policy = storage_retention_policy(self.state.config.storage)
+        report = await store.run_maintenance(policy, optimize=optimize)
+        report_dict = report.to_dict()
+        self.state.storage_maintenance = report_dict
+        stats = await store.storage_stats()
+        return {"report": report_dict, "stats": stats}
+
+    async def maintain_storage(self) -> None:
+        """启动后立即执行一次在线维护，之后按配置的间隔周期性运行清理与增量回收。"""
         store = self.state.store
         assert store is not None
+        policy = storage_retention_policy(self.state.config.storage)
+        interval = max(1, policy.maintenance_interval_minutes) * 60.0
         while not self.state.maintenance_stop.is_set():
-            now = time.time()
             try:
-                self.state.diagnostic_cleanup = await store.expire_diagnostics(
-                    before=now - self.state.config.diagnostics.retention_days * 86400,
-                    expired_at=now,
-                )
-                bodies = await store.expire_model_bodies(
-                    before=now - self.state.config.diagnostics.retention_days * 86400,
-                    now=now,
-                    max_bytes=self.state.config.diagnostics.retained_bytes,
-                )
-                self.state.diagnostic_cleanup = {
-                    **self.state.diagnostic_cleanup,
-                    "bodies": bodies,
-                    "has_more": bool(
-                        self.state.diagnostic_cleanup.get("has_more") or bodies.get("has_more")
-                    ),
-                }
-                await store.collect_unused_media()
+                report = await store.run_maintenance(policy)
+                self.state.storage_maintenance = report.to_dict()
+                delay = interval
             except StorageError as error:
                 if error.code != "store_busy":
                     raise
-                # 普通维护不挤占控制提交，也不把队列满当成权威故障。
-                self.state.diagnostic_cleanup = {
+                self.state.storage_maintenance = {
                     "state": "deferred",
                     "error_type": type(error).__name__,
                 }
-            delay = 1.0 if self.state.diagnostic_cleanup.get("has_more") is True else 3600.0
+                delay = 60.0
             try:
                 async with asyncio.timeout(delay):
                     await self.state.maintenance_stop.wait()
@@ -111,24 +242,13 @@ class HostLifecycle:
                 continue
 
     def maintenance_done(self, task: asyncio.Task[None]) -> None:
-        """只消费并锁存真实维护程序/权威故障。
-
-        Args:
-            task: 当前所有者创建并负责回收结果的任务。
-
-        Note:
-            明确诊断失败已在查询值中表达。
-        """
+        """回收在线维护任务，锁存真实异常。"""
         if not task.cancelled() and (error := task.exception()) is not None:
             self.state.maintenance_failure = error
             self.state.maintenance_health.fail(error)
 
     def query(self) -> HostSnapshot:
-        """返回生命周期快照，不触发存储读取、设备或模型调用。
-
-        Returns:
-            当前实例、生命周期阶段和未归还资源的不可变快照；closing 表示收尾仍在继续。
-        """
+        """同步返回当前生命周期快照（不触达存储、插件或模型）。"""
         resources: list[str] = []
         if self.state.phase in ("closing", "failed"):
             if self.state.start_task is not None and not self.state.start_task.done():
@@ -140,15 +260,14 @@ class HostLifecycle:
             if self.state.vad_tasks:
                 resources.append(f"vad_controls:{len(self.state.vad_tasks)}")
             if self.state.maintenance_task is not None and not self.state.maintenance_task.done():
-                resources.append("diagnostic_retention")
+                resources.append("storage_maintenance")
             if self.state.execution is not None:
                 resources.append(f"execution:{self.state.execution.pending_resources}")
             resources.extend(f"plugin:{name}" for name in self.state.plugins)
             if self.state.activities is not None:
-                resources.append(f"activities:{self.state.activities.pending_resources}")
+                resources.append(f"activities:{self.state.activities.active_steps}")
             if self.state.subject is not None:
                 resources.append(f"subject:{self.state.subject.service.pending_resources}")
-                resources.append(f"background:{self.state.subject.background.pending_resources}")
             resources.extend(f"notebook:{name}" for name in self.state.notebook_resources)
             resources.extend(f"model:{name}" for name in self.state.models)
             if self.state.owns_lock:
@@ -158,20 +277,11 @@ class HostLifecycle:
         )
 
     async def close(self) -> HostSnapshot:
-        """关闭新入口并等待同一总期限。
-
-        Returns:
-            当前实例、生命周期阶段和未归还资源的不可变快照；closing 表示收尾仍在继续。
-
-        Note:
-            超时返回 closing，继续持有收尾资源。
-        """
+        """停止接收新工作并在关闭期限内等待所有资源归还。"""
         if self.state.close_task is None:
             loop = asyncio.get_running_loop()
             self.state.close_deadline = loop.time() + self.state.config.host.close_seconds
             self.transition("closing")
-            # Ordering: 慢插件停止、启动收尾或数据库等待都不能给旧 Worker
-            # 留出下一项能力的窗口。这里只撤资格，已开始调用保留原回执链。
             if self.state.execution is not None:
                 self.state.execution.stop_dispatch()
             self.state.close_task = asyncio.create_task(self.finish_close(), name="engine-close")
@@ -188,25 +298,11 @@ class HostLifecycle:
                     await asyncio.shield(close_task)
             except TimeoutError:
                 if close_task.done():
-                    # 不把收尾自身抛出的 TimeoutError 冒充等待期限到达。
                     await close_task
         return self.query()
 
     async def wait_closed(self, *, wait_seconds: float | None = None) -> HostSnapshot:
-        """继续等待已发起的关闭。
-
-        Args:
-            wait_seconds: 本次观察关闭进度的等待秒数；None 表示等待实际结束。
-
-        Returns:
-            当前实例、生命周期阶段和未归还资源的不可变快照；closing 表示收尾仍在继续。
-
-        Raises:
-            HostStateError: 尚未发起关闭。
-
-        Note:
-            新的观察期限不重置原关闭期限或清理任务。
-        """
+        """继续等待已经发起的宿主关闭任务完成。"""
         if self.state.close_task is None:
             raise HostStateError("尚未发起关闭。")
         async with asyncio.timeout(wait_seconds):
@@ -214,42 +310,22 @@ class HostLifecycle:
         return self.query()
 
     async def finish_close(self) -> None:
-        """先收回启动所有权，再排空库。
-
-        Note:
-            连接实际释放前不能解除目录锁。
-        """
         try:
             if self.state.start_task is not None:
                 try:
                     await self.state.start_task
                 except BaseException:
-                    # 启动任务已经清理它取得的资源。收尾继续，但原启动等待者
-                    # 仍收到原异常；此处不重新启动，也不声称启动成功。
                     if self.state.store is not None or self.state.owns_lock:
                         raise
 
             await self.release_resources()
         except BaseException:
-            # 故障与资源寿命分开表达。全部资源已归还也不能把原始失败报为
-            # 正常 closed；重复 close/wait_closed 继续观察同一失败任务。
             self.transition("failed")
             raise
         self.transition("closed")
 
     async def release_resources(self) -> None:
-        """按依赖收回借用并汇总原始错误，独立失败不阻断其余资源归还。
-
-        Raises:
-            BaseExceptionGroup: 宿主资源收尾失败。
-            HostStateError: 资源关闭已结束，但尚未确认全部借用归还。
-
-        Note:
-            close 报错可能是已排空工作重新报告原始故障，也可能是资源释放未被
-            确认。只有成功或组件明确给出的归还证据才清引用；未归还的借用者
-            继续保留母 Store 和目录锁。各关闭任务由 Host 登记一次，启动失败
-            后的关闭观察也不会盲目重做已经部分执行的插件清理。
-        """
+        """按依赖顺序回收所有后台任务、主体、执行器、插件、模型、存储与目录锁。"""
         errors: list[BaseException] = []
         self.state.maintenance_stop.set()
         if self.state.maintenance_task is not None:
@@ -274,15 +350,12 @@ class HostLifecycle:
             if failure is not None and all(error is not failure for error in errors):
                 errors.append(failure)
 
-        # Ordering: 活动、主体及面板可能正在等待执行器的真实调用，先建立
-        # 全部停止所有者，再观察执行关闭，避免收尾互相等待却尚未发出停止。
+        # Note: 先同时建立主体、面板、活动与执行器的停止任务，防止收尾期互相等待死锁。
         if self.state.subject is not None and self.state.subject_close_task is None:
             self.state.subject_close_task = asyncio.create_task(self.close_subject())
         if self.state.panel is not None and self.state.panel_close_task is None:
             self.state.panel_close_task = asyncio.create_task(self.state.panel.close())
         if self.state.activities is not None and self.state.activity_close_task is None:
-            # 活动停止与 Worker/Provider 收尾并行持有，防止驱动等待自己已经
-            # 开始的行动时，宿主还没有向执行器发出收尾请求。
             self.state.activity_close_task = asyncio.create_task(self.state.activities.close())
         if self.state.execution is not None:
             if self.state.execution_close_task is None:
@@ -291,8 +364,6 @@ class HostLifecycle:
                 await asyncio.shield(self.state.execution_close_task)
             except BaseException as error:
                 errors.append(error)
-                # ActionExecutor 的实际资源计数包括收回失败的 Worker 和仍未
-                # 结束的 Provider。close 已结束且计数为零时只剩原始业务故障。
                 if self.state.execution.pending_resources == 0:
                     self.state.execution = None
             else:
@@ -305,10 +376,7 @@ class HostLifecycle:
                 await asyncio.shield(self.state.activity_close_task)
             except BaseException as error:
                 errors.append(error)
-                if (
-                    self.state.activities is not None
-                    and self.state.activities.pending_resources == 0
-                ):
+                if self.state.activities is not None and self.state.activities.active_steps == 0:
                     self.state.activities = None
             else:
                 self.state.activities = None
@@ -325,13 +393,8 @@ class HostLifecycle:
             try:
                 await asyncio.shield(self.state.panel_close_task)
             except BaseException as error:
-                # Panel.close 只拥有已接管观察和提交，异常在全部任务结束后
-                # 报告；它不拥有设备，也不会在失败后留下额外后台收尾。
                 errors.append(error)
             self.state.panel = None
-
-        # 主体借用认识服务和 SDK，执行/控制借用插件。上游未确认归还时
-        # 只保留其依赖；其他已独立结束的所有者仍可继续释放。
 
         if (
             self.state.execution is None
@@ -398,6 +461,18 @@ class HostLifecycle:
             or bool(self.state.notebook_resources)
         )
         if not borrowers_remain and self.state.store is not None:
+            if self.state.store.authority_available and self.state.phase == "closing":
+                try:
+                    policy = storage_retention_policy(self.state.config.storage)
+                    report = await self.state.store.run_maintenance(
+                        policy, vacuum_pages=64, optimize=True
+                    )
+                    self.state.storage_maintenance = report.to_dict()
+                except StorageError as error:
+                    if error.code != "store_busy":
+                        _logger.warning("关闭前在线存储维护跳过：%s", error)
+                except Exception as error:
+                    _logger.warning("关闭前在线存储维护失败：%s", error)
             try:
                 await self.state.store.close()
             except BaseException as error:
@@ -420,62 +495,36 @@ class HostLifecycle:
             raise HostStateError("资源关闭已结束，但尚未确认全部借用归还。")
 
     async def call_lifecycle(self, operation: Callable[[], Awaitable[None]]) -> None:
-        """将生命周期调用本身纳入唯一任务，返回 Awaitable 前的故障也保留。
-
-        Args:
-            operation: 同一宿主的异步生命周期入口，创建者须负责其真实收尾。
-
-        Note:
-            插件可交回协程或已有 Future；宿主登记后才调用它。同步构造等待对象
-            失败仍属于同一关闭进度，不能跳出资源汇总或在后续观察中再次调用。
-        """
         await operation()
 
     async def close_subject(self) -> None:
-        """撤销主体等待并收回摘要，真实执行借用由并行执行收尾继续持有。
-
-        Raises:
-            BaseExceptionGroup: 主体与摘要收尾失败。
-        """
+        """关闭主体服务及前台/睡眠历史维护所有者。"""
         subject = self.state.subject
         assert subject is not None
-        workers = tuple(
-            await asyncio.gather(
-                subject.service.close(), subject.background.close(), return_exceptions=True
-            )
-        )
-        # coordinator/background 会在资源结束后重抛锁存故障，但 session.busy
-        # 只表示 Core 主动等待，不能证明 SDK 包装和提交已归还。再观察两条
-        # 会话的同一关闭任务取得明证，并独立收回前台、反思和睡眠摘要所有者。
+        worker_result = (await asyncio.gather(subject.service.close(), return_exceptions=True))[0]
         borrowers = tuple(
             await asyncio.gather(
                 subject.service.session.close(),
-                subject.background.behavior_session.close(),
                 subject.foreground_history.close(),
                 subject.sleep_history.close(),
                 return_exceptions=True,
             )
         )
-        original_failures = (subject.service.failure, subject.background.failure)
         self.state.subject_released = (
             all(not isinstance(result, BaseException) for result in borrowers)
             and subject.service.pending_resources == 0
-            and subject.background.pending_resources == 0
-            and all(
-                not isinstance(result, BaseException) or result is original_failure
-                for result, original_failure in zip(workers, original_failures, strict=True)
+            and (
+                not isinstance(worker_result, BaseException)
+                or worker_result is subject.service.failure
             )
         )
-        errors = [result for result in (*workers, *borrowers) if isinstance(result, BaseException)]
+        errors = [
+            result for result in (worker_result, *borrowers) if isinstance(result, BaseException)
+        ]
         if errors:
             raise BaseExceptionGroup("主体与摘要收尾失败。", errors)
 
     def projection(self) -> JsonObject:
-        """插件借用提交后的宿主状态，不取得主脑会话或可变配置。
-
-        Returns:
-            业务对象，按实际结果提供 instance_id、version、phase、pending_resources 字段。
-        """
         snapshot = self.query()
         return {
             "instance_id": snapshot.instance_id,
@@ -485,11 +534,7 @@ class HostLifecycle:
         }
 
     def check_dispatch(self) -> None:
-        """新派发在实际开始前核验宿主和权威资格，收尾查询不使用此门槛。
-
-        Raises:
-            StorageError: 权威存储当前不能接管新派发。
-        """
+        """检查宿主运行状态与权威存储是否允许派发新工作。"""
         store = self.running_store()
         if self.state.input_failure is not None:
             raise self.state.input_failure
@@ -498,54 +543,24 @@ class HostLifecycle:
         subject = self.state.subject
         if subject is not None and subject.service.failure is not None:
             raise subject.service.failure
-        if subject is not None and subject.background.failure is not None:
-            raise subject.background.failure
         if not store.authority_available:
             raise StorageError("权威存储当前不能接管新派发。") from store.authority_failure
 
     def check_ready_dispatch(self) -> None:
-        """公开业务等待全部插件就绪；内部启动输入仍可先持久接管。
-
-        Raises:
-            HostStateError: 启动阶段尚未结束。
-            StorageError: 权威存储已失去派发资格。
-        """
         if self.state.startup_stage is not None:
             raise HostStateError("宿主仍在启动，请等待全部资源就绪。")
         self.check_dispatch()
 
     def check_owned_dispatch(self) -> None:
-        """将宿主正常关闭传入工作器取消链，内部故障仍保持原始类型。
-
-        Note:
-            phase 先关闭新入口，再启动各实际收尾任务。这个短窗口里的固定工作器
-            必须停止等待，不能把正常关闭当程序故障锁存；公开入口仍报 HostStateError。
-        """
         if self.state.phase in ("closing", "closed"):
             raise asyncio.CancelledError
         self.check_dispatch()
 
     def running_store(self) -> Store:
-        """新业务只在 running 阶段借用权威库。
-
-        Returns:
-            同一宿主借出的权威库，连接关闭仍归原所有者。
-
-        Raises:
-            HostStateError: 宿主当前不接管新输入。
-
-        Note:
-            收尾查询另走只读入口。
-        """
         if self.state.phase != "running" or self.state.store is None:
             raise HostStateError("宿主当前不接管新输入。")
         return self.state.store
 
     def transition(self, phase: HostPhase) -> None:
-        """生命周期版本与实际状态一起前进，查询不会制造新版本。
-
-        Args:
-            phase: 宿主实际生命周期阶段，与查询版本同时更新。
-        """
         self.state.phase = phase
         self.state.version += 1

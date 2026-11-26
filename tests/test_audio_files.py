@@ -21,12 +21,11 @@ from purrcept_core.models import AudioBlock, AudioBytes, Message, ModelResponse,
 from test_host_subject import Backend, proposal, wait_processed
 from test_images import Inputs, close, context, offline_transport, ports
 
-from purrcept_engine.app.assembly import prepare_plugins
+from purrcept_engine.app.assembly import EvidenceAccess, prepare_plugins
 from purrcept_engine.app.config import EngineConfig, ExecutionSettings, PluginSettings
-from purrcept_engine.app.evidence import EvidenceAccess
 from purrcept_engine.app.host import EngineHost
+from purrcept_engine.domain.context.capacity import estimate_tokens
 from purrcept_engine.domain.context.materials import media_blocks
-from purrcept_engine.domain.context.token_estimation import estimate_tokens
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.domain.execution.providers import CapabilityInputError
@@ -318,8 +317,6 @@ async def test_foreground_receives_native_audio_after_explicit_file_read(
             },
             "subject": {
                 "foreground": "main",
-                "reflection": "main",
-                "behavior_review_enabled": False,
             },
         },
         base_dir=tmp_path,

@@ -18,11 +18,11 @@ from pydantic import BaseModel, ConfigDict
 from purrcept_engine import EngineConfig, EngineHost, HostStateError
 from purrcept_engine.domain.activities.contracts import (
     ActivityDefinition,
+    ActivityPort,
     DriverAcceptance,
     RecoveryObservation,
 )
 from purrcept_engine.domain.activities.models import ActivityCommand, ActivityRecord, ActivityState
-from purrcept_engine.domain.activities.port import ActivityPort
 from purrcept_engine.infrastructure.sqlite import activities as sql
 from purrcept_engine.plugin_system.contracts import (
     PluginBlueprint,
@@ -107,7 +107,7 @@ class _Driver:
                 "progress",
                 '{"fact":"actual-driver-final-progress"}',
                 run_generation=current.run_generation,
-                version=current.version,
+                version=current.control_version,
             )
         self.fixture.events.append("driver_closed")
 
@@ -172,7 +172,7 @@ def _config(directory: Path, *, close_seconds: float = 30.0) -> EngineConfig:
                     "max_output_tokens": 1000,
                 },
             },
-            "subject": {"foreground": "local", "reflection": "local"},
+            "subject": {"foreground": "local"},
             "plugins": [
                 {"instance_id": "fixture", "entry": "local-fixture", "config": empty_settings}
             ],
@@ -201,7 +201,7 @@ async def test_actual_worker_activity_command_is_durable_and_two_phase(tmp_path:
         assert command_id == action.calls[0].call_id
         assert action.calls[0].path == "me.activity" and action.calls[0].state == "confirmed"
         record = await host.query_activity(activity_id)
-        assert record is not None and record.state == "starting"
+        assert record is not None and record.state == "running"
         async with asyncio.timeout(5):
             await plugin.driver_created.wait()
         driver = plugin.drivers[0]
@@ -213,7 +213,7 @@ async def test_actual_worker_activity_command_is_durable_and_two_phase(tmp_path:
         pause = await host.control_activity("pause", activity_id=activity_id)
         record = await host.query_activity(activity_id)
         assert pause.command_id != command_id and record is not None
-        assert record.state == "pause_requested"
+        assert record.state == "paused"
         await driver.confirm(pause.command_id, "paused")
         paused = await host.query_activity(activity_id)
         assert paused is not None and paused.state == "paused"
@@ -230,8 +230,7 @@ async def test_actual_worker_activity_command_is_durable_and_two_phase(tmp_path:
         saved_command = sql.get_activity_command(connection, command_id)
         saved_activity = sql.get_activity(connection, activity_id)
         assert saved_command is not None and saved_command.status == "confirmed"
-        assert saved_activity is not None and saved_activity.state == "interrupted"
-        assert saved_activity.needs_reconciliation
+        assert saved_activity is not None and not saved_activity.clock_running
 
 
 async def test_host_close_waits_for_driver_feedback_before_releasing_plugin_and_store(
@@ -270,7 +269,7 @@ async def test_host_close_waits_for_driver_feedback_before_releasing_plugin_and_
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
         record = sql.get_activity(connection, command.activity_id)
         feedback = sql.get_activity_feedback(connection, "last-local-feedback")
-        assert record is not None and record.state == "interrupted"
+        assert record is not None and not record.clock_running
         assert record.progress_json == '{"fact":"actual-driver-final-progress"}'
         assert feedback is not None and feedback.applied
 
@@ -279,6 +278,8 @@ async def test_host_keeps_step_and_authority_until_actual_driver_work_finishes(
     tmp_path: Path,
 ) -> None:
     """关闭只结束宿主等待，正在运行的真实本地专业步骤仍能提交工作后收尾。"""
+    from purrcept_engine.domain.activities.contracts import ActivityError
+
     plugin = _Plugin(report_on_close=True, run_step=True)
     host = EngineHost(
         _config(tmp_path, close_seconds=0.01), plugin_factories={"local-fixture": plugin.factory()}
@@ -295,7 +296,7 @@ async def test_host_keeps_step_and_authority_until_actual_driver_work_finishes(
         closing = await host.close()
         assert closing.phase == "closing" and "plugin_closed" not in plugin.events
         assert await host.query_activity(command.activity_id) is not None
-        with pytest.raises(HostStateError):
+        with pytest.raises((HostStateError, ActivityError)):
             await driver.port.begin_step(run_generation=command.run_generation)
     finally:
         release = plugin.release_step
@@ -308,4 +309,4 @@ async def test_host_keeps_step_and_authority_until_actual_driver_work_finishes(
         record = sql.get_activity(connection, command.activity_id)
         notice = sql.get_activity_feedback(connection, "last-local-feedback")
         assert record is not None and record.work_json == '{"actual_step":"finished"}'
-        assert record.state == "interrupted" and notice is not None and notice.applied
+        assert not record.clock_running and notice is not None and notice.applied

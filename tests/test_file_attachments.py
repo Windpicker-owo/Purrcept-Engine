@@ -16,8 +16,8 @@ from test_qq_plugin import config as qq_config
 from test_qq_transport import Connector, Socket
 
 from purrcept_engine import EngineHost, HostStateError
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.config import PluginSettings
-from purrcept_engine.app.evidence import EvidenceAccess
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugins.notebook import Notebook, NotebookError
 from purrcept_engine.plugins.qq.plugin import factory_with_connector

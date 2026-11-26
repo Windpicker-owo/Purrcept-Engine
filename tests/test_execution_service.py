@@ -23,7 +23,7 @@ from purrcept_engine.domain.execution.catalog import (
     Catalog,
     ObjectDeclaration,
 )
-from purrcept_engine.domain.execution.errors import (
+from purrcept_engine.domain.execution.models import (
     ExecutionBusy,
     ExecutionClosed,
     ExecutionLimitError,

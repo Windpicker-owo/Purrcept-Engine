@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from test_qq_transport import Connector, Socket
 
 from purrcept_engine import EngineConfig, EngineHost
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.inputs.models import (
     Admission,
     InputRecord,
@@ -693,7 +693,7 @@ async def test_actual_host_worker_persists_native_screenshot_receipt(
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "test", "reflection": "test"},
+        "subject": {"foreground": "test"},
         "plugins": [
             {
                 "instance_id": "computer",

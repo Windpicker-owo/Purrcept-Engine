@@ -19,12 +19,12 @@ from purrcept_engine.domain.execution.catalog import (
     Catalog,
     ObjectDeclaration,
 )
-from purrcept_engine.domain.execution.errors import (
+from purrcept_engine.domain.execution.models import (
+    CallRecord,
     ExecutionBusy,
     ExecutionClosed,
     ExecutionLimitError,
 )
-from purrcept_engine.domain.execution.models import CallRecord
 from purrcept_engine.domain.execution.providers import CallContext, CallOutcome, FunctionCapability
 from purrcept_engine.domain.inputs.models import MediaReference
 from purrcept_engine.infrastructure.execution.service import ExecutionService

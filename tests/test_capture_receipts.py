@@ -16,9 +16,9 @@ from purrcept_core.models import ImageBlock, ImageBytes, Message, ModelResponse,
 from pydantic import BaseModel, ConfigDict
 from test_host_subject import Backend, proposal, wait_processed
 
+from purrcept_engine.app.assembly import LateCallResults
 from purrcept_engine.app.config import EngineConfig, PluginSettings
 from purrcept_engine.app.host import EngineHost
-from purrcept_engine.app.receipts import LateCallResults
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.execution.catalog import CapabilityDeclaration, ObjectDeclaration
 from purrcept_engine.domain.execution.providers import (
@@ -136,7 +136,7 @@ async def test_action_native_media_reaches_core_without_creating_a_second_input(
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main", "reflection": "main"},
+            "subject": {"foreground": "main"},
             "plugins": [PluginSettings(instance_id="capture", entry="capture")],
         },
         base_dir=tmp_path,

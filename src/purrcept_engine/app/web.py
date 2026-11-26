@@ -1,9 +1,4 @@
-"""将当前宿主的事实、控制与真后台管理能力装配为一个本机 ASGI 服务。
-
-服务不创建第二个 Engine，不因页面刷新或断线重新启动设备。CLI 是监听器
-所有者；嵌入者可以明确构造 WebServer 借用已有 Host。HTTP 写操作直接进入
-LocalHttpBoundary 保护下的持久去重控制与管理接口。
-"""
+"""将当前宿主的运行快照、人工审查、控制与真后台管理能力装配为本机 ASGI 服务。"""
 
 from __future__ import annotations
 
@@ -18,7 +13,7 @@ from functools import partial
 from importlib.resources import files
 from pathlib import Path
 from threading import Lock
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 import uvicorn
 from pydantic import ValidationError
@@ -31,67 +26,19 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from purrcept_engine.app.local_http import LocalHttpBoundary
 from purrcept_engine.app.manifest import ProcessConfig, notebook_roots
 from purrcept_engine.app.panel import ControlRequest
-from purrcept_engine.domain.controls.models import ControlError, ControlRecord
+from purrcept_engine.domain.controls.models import ControlError
 from purrcept_engine.errors import HostStateError, StorageError
-from purrcept_engine.infrastructure.logging import subject_logging
-from purrcept_engine.plugin_system.panels import PairingOperation, PreviewFrame
+from purrcept_engine.infrastructure.logging import redact_secrets, subject_logging
 from purrcept_engine.values import ActionProtocolError, JsonObject, decode_object
+
+if TYPE_CHECKING:
+    from purrcept_engine.app.host import EngineHost
 
 _MODEL_USAGE_WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 
 
-class PanelHost(Protocol):
-    """服务借用的有限宿主端口；不授予任意 Python 代码执行。"""
-
-    def query_health(self) -> JsonObject:
-        """读取无需权威库的启动和组件健康。"""
-        ...
-
-    async def phone_pairing(
-        self,
-        target: str,
-        *,
-        operation: PairingOperation = "read",
-        expected_device_id: str | None = None,
-    ) -> JsonObject:
-        """本机配对专用端口，查询不续期，明确写请求才开启短时邀请。"""
-        ...
-
-    async def query_panel(self) -> JsonObject:
-        """读取真实运行状态，请求不打开设备。"""
-        ...
-
-    async def query_model_usage(self, *, since: float) -> JsonObject:
-        """读取指定 Unix 时间戳以来的模型调用与 token 统计。"""
-        ...
-
-    async def query_reviews(self, before: str | None = None, *, kind: str = "action") -> JsonObject:
-        """读取有限历史行动和下一页游标，不确认业务待办。"""
-        ...
-
-    async def query_review(self, action_id: str) -> JsonObject | None:
-        """读取所选行动的完整审查材料及历史评价。"""
-        ...
-
-    async def query_review_media(self, action_id: str, media_id: str) -> tuple[bytes, str] | None:
-        """只读审查刺激关联的原始媒体，不授予任意文件访问。"""
-        ...
-
-    async def submit_control(self, request: ControlRequest) -> ControlRecord:
-        """持久接管明确快捷操作，观察取消不撤销已受理工作。"""
-        ...
-
-    async def query_control(self, request_id: str) -> JsonObject | None:
-        """读取接管及当前真实回执，查询不会重发控制。"""
-        ...
-
-    def query_preview(self, target: str) -> PreviewFrame | None:
-        """只读当前缓存像素，缺失不额外采集。"""
-        ...
-
-
 def create_app(
-    host: PanelHost | Mapping[str, PanelHost],
+    host: EngineHost | Mapping[str, EngineHost],
     *,
     port: int,
     token: str,
@@ -99,8 +46,7 @@ def create_app(
     owner_data_dir: Path | None = None,
     process: ProcessConfig | None = None,
 ) -> ASGIApp:
-    """构造有限路由与固定来源边界，不监听或启动宿主。"""
-
+    """构造本机来源边界保护下的 WebUI ASGI 应用，支持单主体与多主体路由分发。"""
     hosts = dict(host) if isinstance(host, Mapping) else {"default": host}
     if len(hosts) > 1 and process is None:
         raise ValueError("多主体 Web 服务需要绑定已校验的进程清单。")
@@ -151,7 +97,7 @@ def create_app(
 
 
 def _subject_app(
-    host: PanelHost,
+    host: EngineHost,
     *,
     token: str,
     config_path: Path | None,
@@ -160,7 +106,7 @@ def _subject_app(
     subject_id: str,
     write_lock: Lock,
 ) -> ASGIApp:
-    """绑定单个宿主的服务端资源，兼容路径复用同一个路由实例。"""
+    """绑定单个宿主的全部 HTTP 路由与异常处理器。"""
     registered = process is not None and process.subjects[subject_id].manifest_dir is not None
     validate = partial(process.validate_save, subject_id) if process and registered else None
     roots = notebook_roots(process.subjects[subject_id]) if process and registered else None
@@ -179,7 +125,6 @@ def _subject_app(
         return _json(await host.query_panel())
 
     async def model_usage(request: Request) -> Response:
-        """将相对时间范围转换为宿主账本的查询起点。"""
         period = request.query_params.get("period", "7d")
         if period not in _MODEL_USAGE_WINDOWS:
             return _json(
@@ -198,8 +143,14 @@ def _subject_app(
         try:
             value = decode_object(bytes(payload))
             command = ControlRequest.model_validate(value)
-        except (ActionProtocolError, ValidationError):
-            return _json({"error": "control_arguments", "message": "控制字段无效。"}, 400)
+        except (ActionProtocolError, ValidationError) as err:
+            return _json(
+                {
+                    "error": "control_arguments",
+                    "message": f"控制字段无效：{redact_secrets(str(err))}",
+                },
+                400,
+            )
         record = await host.submit_control(command)
         return _json(record.projection(), 202)
 
@@ -285,11 +236,17 @@ def _subject_app(
     async def business_error(request: Request, error: Exception) -> Response:
         del request
         if isinstance(error, ControlError):
-            return _json({"error": error.code, "message": str(error)}, 409)
+            return _json({"error": error.code, "message": redact_secrets(str(error))}, 409)
         if isinstance(error, HostStateError):
-            return _json({"error": "host_unavailable", "message": str(error)}, 503)
+            return _json({"error": "host_unavailable", "message": redact_secrets(str(error))}, 503)
         if isinstance(error, StorageError):
-            return _json({"error": "authority_unavailable", "message": "权威存储不可用。"}, 503)
+            return _json(
+                {
+                    "error": error.code or "authority_unavailable",
+                    "message": redact_secrets(str(error)),
+                },
+                503,
+            )
         raise error
 
     from purrcept_engine.app.admin_api import admin_routes
@@ -341,7 +298,7 @@ def _json(value: JsonObject, status: int = 200) -> JSONResponse:
 
 
 class _LocalServer(uvicorn.Server):
-    """只借用HTTP生命周期；CLI保留信号与二次Ctrl+C的进程所有权。"""
+    """不接管进程信号，由 CLI 统一保留 Ctrl+C 优雅停机所有权。"""
 
     def __init__(self, config: uvicorn.Config) -> None:
         super().__init__(config)
@@ -358,11 +315,11 @@ class _LocalServer(uvicorn.Server):
 
 
 class WebServer:
-    """CLI/嵌入者拥有的单个监听器，借用 Host 到请求实际收回后才关闭。"""
+    """本机回环 WebUI HTTP 监听器，借用已有宿主实例。"""
 
     def __init__(
         self,
-        host: PanelHost | Mapping[str, PanelHost],
+        host: EngineHost | Mapping[str, EngineHost],
         *,
         port: int,
         config_path: Path | None = None,

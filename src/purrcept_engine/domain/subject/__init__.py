@@ -24,6 +24,7 @@ from purrcept_engine.domain.subject.foreground_tools import (
     format_character_card,
     model_input_boundary,
 )
+from purrcept_engine.domain.subject.human_feedback import HumanFeedback
 from purrcept_engine.domain.subject.models import (
     AttentionLevel,
     InputProcessing,
@@ -75,6 +76,7 @@ __all__ = [
     "Focus",
     "ForegroundService",
     "ForegroundTools",
+    "HumanFeedback",
     "InputProcessing",
     "InputStage",
     "MinimumWakeAssessment",

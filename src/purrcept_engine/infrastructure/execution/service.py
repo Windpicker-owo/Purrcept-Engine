@@ -375,10 +375,19 @@ class ExecutionService:
     async def finish_close(self) -> None:
         """等待所有行动与能力任务结束后清理定时器，并统一抛出期间记录的内部异常。"""
         while self.owned_actions or self.owned_calls:
-            if self.owned_actions:
-                await asyncio.gather(*self.owned_actions, return_exceptions=True)
-            if self.owned_calls:
-                await asyncio.gather(*self.owned_calls, return_exceptions=True)
+            pending_actions = [task for task in self.owned_actions if not task.done()]
+            if pending_actions:
+                await asyncio.gather(*pending_actions, return_exceptions=True)
+            pending_calls = [task for task in self.owned_calls if not task.done()]
+            if pending_calls:
+                await asyncio.gather(*pending_calls, return_exceptions=True)
+            if (
+                not pending_actions
+                and not pending_calls
+                and (self.owned_actions or self.owned_calls)
+            ):
+                # 已完成任务的 done_callback 在下一事件循环周期执行，让出一次调度防止空转饥饿。
+                await asyncio.sleep(0)
         if self.dispatch_timer is not None:
             self.dispatch_timer.cancel()
             self.dispatch_timer = None

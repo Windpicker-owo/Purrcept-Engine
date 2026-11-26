@@ -10,7 +10,7 @@ from itertools import pairwise
 import pytest
 from pydantic import ValidationError
 
-from purrcept_engine.plugin_system.body import BodyIntent
+from purrcept_engine.plugin_system.contracts import BodyIntent
 from purrcept_engine.plugins.live2d.models import BodyStyle, GazeCalibration
 from purrcept_engine.plugins.live2d.motion import MotionController
 

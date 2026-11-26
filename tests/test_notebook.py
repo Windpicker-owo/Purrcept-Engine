@@ -22,7 +22,7 @@ import pytest
 from pydantic import ValidationError
 
 from purrcept_engine import EngineConfig, EngineHost, HostStateError
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugins.notebook import Notebook, NotebookError, create_exclusive, factory
@@ -632,7 +632,7 @@ def _config(directory: Path) -> EngineConfig:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "local", "reflection": "local"},
+            "subject": {"foreground": "local"},
             "plugins": [
                 {
                     "instance_id": "notes",
@@ -743,7 +743,7 @@ async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: 
         await host.close()
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
         row = connection.execute(
-            "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=?", (evidence_id,)
+            "SELECT payload_json FROM evidence_items WHERE evidence_id=?", (evidence_id,)
         ).fetchone()
         assert row is not None and "实际原文" in str(row[0])
 

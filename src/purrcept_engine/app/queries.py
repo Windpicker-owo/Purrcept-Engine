@@ -1,11 +1,8 @@
-"""宿主权威事实与设备缓存的只读查询服务，不启动模型、设备或外部行动。"""
+"""宿主权威事实、存储统计与设备缓存的只读查询服务，不启动模型、设备或外部行动。"""
 
 from __future__ import annotations
 
-import logging
-
-from purrcept_engine.app.host_state import EngineState
-from purrcept_engine.app.lifecycle import HostLifecycle
+from purrcept_engine.app.lifecycle import EngineState, HostLifecycle
 from purrcept_engine.app.panel import PanelController
 from purrcept_engine.domain.activities.models import ActivityRecord
 from purrcept_engine.domain.execution.models import ActionRecord
@@ -18,11 +15,9 @@ from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system.panels import PreviewFrame
 from purrcept_engine.values import JsonObject, JsonValue
 
-_logger = logging.getLogger("purrcept_engine.app.host")
-
 
 class HostQueries:
-    """为宿主提供原文、回执、控制和面板的只读查询。"""
+    """为宿主和 WebUI 提供原文、回执、人工审查、控制、存储统计与运行快照的只读查询。"""
 
     def __init__(self, state: EngineState, lifecycle: HostLifecycle) -> None:
         self.state = state
@@ -35,35 +30,32 @@ class HostQueries:
         return store
 
     async def query_input(self, input_id: str) -> InputRecord | None:
-        """查询已接管输入记录。"""
         return await self._require_store(reject_closed=True).get_input(input_id)
 
     async def query_native_input(self, source: InputSource) -> InputRecord | None:
-        """按原生来源读取首次接管事实。"""
         return await self._require_store(reject_closed=True).get_native_input(source)
 
     async def query_processing(self, input_id: str) -> InputProcessing | None:
-        """读取指定输入的当前处理阶段与版本。"""
         return await self._require_store().input_processing(input_id)
 
     async def query_action(self, action_id: str) -> ActionRecord | None:
-        """读取包含迟到调用结论的完整行动记录。"""
         return await self._require_store().get_action(action_id)
 
     async def query_activity(self, activity_id: str) -> ActivityRecord | None:
-        """读取活动控制、预算和核对状态。"""
         return await self._require_store().get_activity(activity_id)
 
     async def query_request(self, request_id: str) -> RequestRecord | None:
-        """读取可还原的模型请求材料及传输尝试记录。"""
         return await self._require_store().get_request(request_id)
 
     async def query_model_usage(self, *, since: float) -> JsonObject:
-        """读取当前宿主账本中从指定 Unix 时间戳开始的模型用量汇总。"""
         return await self._require_store(reject_closed=True).model_usage_statistics(since=since)
 
+    async def storage_stats(self) -> JsonObject:
+        """读取数据库体积、WAL 体积、空闲页与外部媒体目录占用统计。"""
+        return await self._require_store(reject_closed=True).storage_stats()
+
     def query_health(self) -> JsonObject:
-        """读取当前处理资格和各组件故障快照。"""
+        """读取宿主当前处理资格与各组件健康状态。"""
         state = self.state
         owners = [state.startup_health, state.input_health, state.maintenance_health]
         subject = state.subject
@@ -71,13 +63,7 @@ class HostQueries:
             runtime.health for runtime in state.plugins.values() if runtime.health is not None
         )
         if subject is not None:
-            owners.extend(
-                (
-                    subject.service.health,
-                    subject.background.health,
-                    subject.background.behavior_service.health,
-                )
-            )
+            owners.append(subject.service.health)
         can_process = (
             state.phase == "running"
             and state.startup_stage is None
@@ -85,10 +71,7 @@ class HostQueries:
             and state.store.authority_available
             and state.input_failure is None
             and state.maintenance_failure is None
-            and (
-                subject is None
-                or (subject.service.failure is None and subject.background.failure is None)
-            )
+            and (subject is None or subject.service.failure is None)
         )
         components: list[JsonValue] = [owner.snapshot() for owner in owners]
         if state.store is not None:
@@ -119,11 +102,12 @@ class HostQueries:
         }
 
     async def query_panel(self) -> JsonObject:
-        """读取 Web 面板所需的运行概况与设备状态快照。"""
+        """读取 Web 面板运行概况与设备状态快照。"""
         store, panel = self.state.store, self.state.panel
         if store is None or panel is None or self.state.startup_stage is not None:
             raise HostStateError("宿主面板尚未就绪或已收回。")
-        facts = await store.runtime_projection()
+        raw_facts = await store.runtime_projection()
+        facts = {key: value for key, value in raw_facts.items() if key != "sessions"}
         devices = await self.panel_devices(panel, store)
         snapshot = self.lifecycle.query()
         subject = self.state.subject
@@ -140,15 +124,6 @@ class HostQueries:
             else type(self.state.input_failure).__name__,
             "devices": devices,
             "foreground": None if subject is None else subject.service.session.snapshot(),
-            "behavior_review": None
-            if subject is None
-            else subject.background.behavior_session.snapshot(),
-            "analysis": None
-            if subject is None
-            else {
-                "behavior_enabled": subject.background.settings.behavior_enabled,
-                "behavior": subject.background.behavior_service.snapshot(),
-            },
             "proactive_thinking": None if subject is None else subject.service.proactive.snapshot(),
             "notebooks": {
                 name: runtime.snapshot()
@@ -159,7 +134,7 @@ class HostQueries:
                 "count": self.state.config.execution.max_pending_inputs,
                 "logical_bytes": self.state.config.execution.pending_input_bytes,
             },
-            "diagnostics": self.state.diagnostic_cleanup,
+            "storage_maintenance": self.state.storage_maintenance,
         }
 
     async def panel_devices(self, panel: PanelController, store: Store) -> list[JsonValue]:
@@ -218,7 +193,7 @@ class HostQueries:
         return result
 
     async def query_reviews(self, before: str | None = None, *, kind: str = "action") -> JsonObject:
-        """分页读取可人工审查的行动列表。"""
+        """分页读取可人工审查的行动、调用或前台轮次列表。"""
         return await self._require_store().human_feedback.page(before, kind=kind)
 
     async def query_review(self, action_id: str) -> JsonObject | None:
