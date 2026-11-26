@@ -1,8 +1,30 @@
-"""SQLite 权威记录公共字段解码与参数边界校验辅助函数。"""
+"""SQLite 公共字段解码、参数边界校验与统一队列提交签名。"""
 
+from __future__ import annotations
+
+import math
+import sqlite3
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from typing import Protocol
 
+from purrcept_engine.domain.inputs.models import Admission, InputSubmission
 from purrcept_engine.errors import StorageError
+
+type AdmitInput = Callable[[sqlite3.Connection, InputSubmission], Admission]
+
+
+class SqliteSubmit(Protocol):
+    """Store 暴露给各业务账本的统一单连接短事务提交签名。"""
+
+    def __call__[Result](
+        self,
+        operation: Callable[[sqlite3.Connection], Result],
+        *,
+        logical_bytes: int = 0,
+        control: bool = False,
+        writing: bool = False,
+    ) -> Awaitable[Result]: ...
 
 
 def as_text(value: object, message: str = "权威记录中的字符串字段无效。") -> str:
@@ -29,6 +51,18 @@ def as_int(
     if minimum is not None and value < minimum:
         raise StorageError(message, code="invalid_record")
     return value
+
+
+def as_float(value: object, message: str = "权威记录中的数值字段无效。") -> float:
+    """校验并返回数据库行中的有限浮点字段。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise StorageError(message, code="invalid_record")
+    return float(value)
+
+
+def as_opt_float(value: object, message: str = "权威记录中的数值字段无效。") -> float | None:
+    """校验并返回可空有限浮点字段。"""
+    return None if value is None else as_float(value, message)
 
 
 def as_bool(value: object, message: str = "权威记录中的布尔字段无效。") -> bool:

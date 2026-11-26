@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import wave
 
-from purrcept_engine.domain.audio.errors import AudioError
+from purrcept_engine.domain.audio import AudioError
 
 
 def encode_wav(pcm: bytes, sample_rate: int) -> bytes:

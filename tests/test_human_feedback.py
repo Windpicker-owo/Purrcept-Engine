@@ -18,8 +18,8 @@ from purrcept_engine.domain.inputs.models import (
     InputSubmission,
     MediaAsset,
 )
-from purrcept_engine.domain.subject.human_feedback import HumanFeedback
 from purrcept_engine.infrastructure.sqlite import feedback as feedback_sql
+from purrcept_engine.infrastructure.sqlite.human_feedback import HumanFeedback
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.values import JsonObject, decode_object
 
@@ -153,8 +153,8 @@ async def test_review_freezes_receipt_and_retransmission_survives_later_confirma
         await store.close()
 
 
-async def test_full_input_queue_retains_both_consumers_across_restart(tmp_path: Path):
-    """主脑背压与重启不丢人工意见，也不能提前确认另一反思消费者。"""
+async def test_full_input_queue_retains_foreground_delivery_across_restart(tmp_path: Path):
+    """主脑背压与重启不丢人工意见，空位恢复后直达前台且不重复投递。"""
     path = tmp_path / "state.sqlite3"
     store = await Store.open(path, max_inputs=1)
     try:
@@ -166,10 +166,6 @@ async def test_full_input_queue_retains_both_consumers_across_restart(tmp_path: 
             revision(await store.human_feedback.detail("action")),
             HumanFeedback(rating="bad", comment="先确认需求，再行动。"),
         )
-        state = await store.feedback.reflection_state()
-        sources = await store.feedback.reflection_sources(epoch=state.epoch)
-        assert state.priority
-        assert any(s.evidence_id == "human-feedback:review" and s.priority for s in sources)
         assert (await store.feedback.bridge(now=time.time())).blocked
     finally:
         await store.close()
@@ -185,32 +181,22 @@ async def test_full_input_queue_retains_both_consumers_across_restart(tmp_path: 
         assert record is not None and record.context.minimum_wake
         assert decode_object(record.text.encode())["comment"] == "先确认需求，再行动。"
         assert not (await reopened.feedback.bridge(now=time.time())).foreground_ids
-        with sqlite3.connect(path) as connection:
-            assert connection.execute(
-                "SELECT state FROM analysis_work WHERE evidence_id='human-feedback:review'"
-            ).fetchone() == ("pending",)
-            assert (
-                connection.execute(
-                    "SELECT 1 FROM analysis_work WHERE evidence_id=?", (record.input_id,)
-                ).fetchone()
-                is None
-            )
     finally:
         await reopened.close()
 
 
-async def test_outbox_failure_rolls_back_evidence_and_reflection_ownership(
+async def test_outbox_failure_rolls_back_evidence_and_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """保存后置拒绝必须同时撤销原文、反思来源及前台投递。"""
+    """保存后置拒绝必须同时撤销原文、审查链接及前台投递。"""
     store = await Store.open(tmp_path / "state.sqlite3")
     original = feedback_sql.record_human_feedback
 
     def fail(
         connection: sqlite3.Connection, snapshot: feedback_sql.evidence_models.EvidenceSnapshot
     ):
-        """在两个责任均写入后拒绝，证明外层事务不会留下半份评价。"""
+        """在写入后拒绝，证明外层事务不会留下半份评价。"""
         original(connection, snapshot)
         raise ControlError("synthetic transaction rejection")
 
@@ -228,7 +214,7 @@ async def test_outbox_failure_rolls_back_evidence_and_reflection_ownership(
         with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
             assert (
                 connection.execute(
-                    "SELECT 1 FROM feedback_sources WHERE evidence_id='human-feedback:rollback'"
+                    "SELECT 1 FROM human_feedback_links WHERE evidence_id='human-feedback:rollback'"
                 ).fetchone()
                 is None
             )

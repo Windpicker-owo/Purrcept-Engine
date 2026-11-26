@@ -1,21 +1,13 @@
-"""保存逻辑模型请求、独立尝试及可取得的公开材料。
-
-本模块定义主体交给 Store 的不可变值与单连接 SQL 事务，不打开连接、不调用
-模型，也不决定重试。请求材料和完整响应属于权威事实；详细流诊断另带覆盖
-标记。用量汇总读取尝试的长期元数据，无需还原正文。开始记录先于外部请求，
-结果记录不能覆盖旧尝试。启动恢复只标记中断，
-不重发模型请求。Store 在自己的线程和权威提交队列中调用这些函数。
-"""
+"""模型请求结构化遥测、压缩调试环形缓冲（model_debug_traces）与用量统计。"""
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
-import logging
 import math
 import sqlite3
 import time
+import zlib
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import cast
@@ -24,7 +16,7 @@ from purrcept_engine.domain.model_requests.models import (
     AttemptEvidence,
     AttemptRecord,
     AttemptStart,
-    BackgroundBudgetExceeded,
+    BodyStatus,
     FailureEvidence,
     RequestEvidence,
     RequestOutcome,
@@ -32,348 +24,67 @@ from purrcept_engine.domain.model_requests.models import (
     RequestScope,
 )
 from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite import analysis_work, archive, retention
-from purrcept_engine.infrastructure.sqlite.rows import as_int, as_opt_text, as_text
+from purrcept_engine.infrastructure.sqlite import media as media_storage
+from purrcept_engine.infrastructure.sqlite.rows import (
+    as_float,
+    as_int,
+    as_opt_float,
+    as_opt_text,
+    as_text,
+)
 from purrcept_engine.serialization import encode
 from purrcept_engine.values import JsonObject, JsonValue
 
-_logger = logging.getLogger(__name__)
-
-
-USAGE_SCHEMA = (
-    "CREATE TABLE capacity_usage (binding TEXT PRIMARY KEY, "
-    "request_id TEXT NOT NULL REFERENCES model_requests(request_id), anchor_json TEXT NOT NULL)",
-)
-
 SCHEMA = (
-    "CREATE TABLE model_requests (request_id TEXT PRIMARY KEY, evidence_json TEXT NOT NULL, "
+    "CREATE TABLE model_requests ("
+    "request_id TEXT PRIMARY KEY, "
+    "owner_id TEXT NOT NULL, "
+    "turn_id TEXT NOT NULL, "
+    "kind TEXT NOT NULL CHECK(kind IN ('generation','decision')), "
+    "model TEXT NOT NULL, "
+    "compiler TEXT NOT NULL, "
     "state TEXT NOT NULL CHECK(state IN "
     "('running','succeeded','failed','timed_out','cancelled','interrupted')), "
-    "created_at REAL NOT NULL, finished_at REAL)",
-    "CREATE INDEX model_requests_scope ON model_requests "
-    "(json_extract(evidence_json,'$.scope.owner_id'),json_extract(evid"
-    "ence_json,'$.scope.turn_id'))",
-    "CREATE TABLE model_attempts (attempt_id TEXT PRIMARY KEY, "
-    "request_id TEXT NOT NULL REFERENCES model_requests(request_id), sequence INTEGER NOT NULL "
-    "CHECK(sequence > 0), start_json TEXT NOT NULL, result_json TEXT, "
-    "created_at REAL NOT NULL, finished_at REAL, UNIQUE(request_id,sequence))",
-    "CREATE TABLE model_request_media ("
-    "request_id TEXT NOT NULL REFERENCES model_requests(request_id), "
-    "media_id TEXT NOT NULL REFERENCES media(media_id), PRIMARY KEY(request_id,media_id))",
-    "CREATE TABLE model_attempt_media ("
-    "attempt_id TEXT NOT NULL REFERENCES model_attempts(attempt_id), "
-    "media_id TEXT NOT NULL REFERENCES media(media_id), PRIMARY KEY(attempt_id,media_id))",
-    *retention.SCHEMA,
-    *USAGE_SCHEMA,
-    *archive.BODY_SCHEMA,
-    *archive.TOTAL_SCHEMA,
+    "evidence_json TEXT NOT NULL, "
+    "materials_digest TEXT NOT NULL, "
+    "materials_bytes INTEGER NOT NULL DEFAULT 0 CHECK(materials_bytes >= 0), "
+    "created_at REAL NOT NULL, "
+    "finished_at REAL)",
+    "CREATE INDEX model_requests_scope ON model_requests(owner_id, turn_id, created_at)",
+    "CREATE INDEX model_requests_created ON model_requests(created_at)",
+    "CREATE TABLE model_attempts ("
+    "attempt_id TEXT PRIMARY KEY, "
+    "request_id TEXT NOT NULL REFERENCES model_requests(request_id) ON DELETE CASCADE, "
+    "sequence INTEGER NOT NULL CHECK(sequence > 0), "
+    "state TEXT CHECK(state IS NULL OR state IN "
+    "('succeeded','failed','timed_out','cancelled','interrupted')), "
+    "start_json TEXT NOT NULL, "
+    "result_json TEXT, "
+    "error_type TEXT, "
+    "error_message TEXT, "
+    "has_usage INTEGER NOT NULL DEFAULT 0 CHECK(has_usage IN (0, 1)), "
+    "input_tokens INTEGER NOT NULL DEFAULT 0, "
+    "output_tokens INTEGER NOT NULL DEFAULT 0, "
+    "cached_input_tokens INTEGER NOT NULL DEFAULT 0, "
+    "cache_write_input_tokens INTEGER NOT NULL DEFAULT 0, "
+    "reasoning_tokens INTEGER NOT NULL DEFAULT 0, "
+    "created_at REAL NOT NULL, "
+    "finished_at REAL, "
+    "UNIQUE(request_id, sequence))",
+    "CREATE INDEX model_attempts_created ON model_attempts(created_at, sequence)",
+    # 压缩调试环形缓冲：zlib 压缩保存最近少量完整请求与尝试响应，淘汰时直接硬 DELETE。
+    "CREATE TABLE model_debug_traces ("
+    "request_id TEXT PRIMARY KEY REFERENCES model_requests(request_id) ON DELETE CASCADE, "
+    "request_blob BLOB, "
+    "response_blob BLOB, "
+    "byte_length INTEGER NOT NULL CHECK(byte_length >= 0), "
+    "created_at REAL NOT NULL)",
+    "CREATE INDEX model_debug_traces_created ON model_debug_traces(created_at)",
+    "CREATE TABLE capacity_usage ("
+    "binding TEXT PRIMARY KEY, "
+    "request_id TEXT NOT NULL, "
+    "anchor_json TEXT NOT NULL)",
 )
-
-
-def begin_request(connection: sqlite3.Connection, request: RequestEvidence) -> None:
-    """原子保存逻辑材料。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        request: 本次逻辑请求冻结的完整公开材料与因果身份。
-
-    Raises:
-        StorageError: 模型请求身份与材料冲突。
-
-    Note:
-        同身份同材料幂等，不覆盖已有材料。
-    """
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        if request.materials_json is None:
-            raise ValueError("新请求必须包含完整材料。")
-        material_bytes = len(request.materials_json.encode("utf-8"))
-        materials, media = intern_request_media(connection, request.materials_json)
-        original = encode(replace(request, materials_json=materials))
-        encoded = encode(replace(request, materials_json=None))
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT evidence_json FROM model_requests WHERE request_id=?", (request.request_id,)
-        ).fetchone()
-        if row is not None:
-            if row != (encoded,):
-                raise StorageError("模型请求身份与材料冲突。", code="request_conflict")
-            archive.put(
-                connection,
-                "request",
-                request.request_id,
-                materials,
-                original,
-                time.time(),
-                original_bytes=material_bytes,
-            )
-            return
-        connection.execute(
-            "INSERT INTO model_requests VALUES (?, ?, 'running', ?, NULL)",
-            (request.request_id, encoded, time.time()),
-        )
-        archive.put(
-            connection,
-            "request",
-            request.request_id,
-            materials,
-            original,
-            time.time(),
-            original_bytes=material_bytes,
-        )
-        connection.executemany(
-            "INSERT INTO model_request_media VALUES (?, ?)",
-            ((request.request_id, media_id) for media_id in media),
-        )
-
-
-def begin_attempt(connection: sqlite3.Connection, start: AttemptStart) -> None:
-    """一次开始门槛只能提交一次，重复身份不提供重复发送许可。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        start: 真实尝试开始前须持久化的编号、身份和截止事实。
-
-    Raises:
-        StorageError: 逻辑请求不再接受尝试；模型尝试顺序冲突。
-    """
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT state FROM model_requests WHERE request_id=?", (start.request_id,)
-        ).fetchone()
-        if row != ("running",):
-            raise StorageError("逻辑请求不再接受尝试。", code="request_inactive")
-        previous: tuple[object, ...] = connection.execute(
-            "SELECT count(*), coalesce(max(sequence),0) FROM model_attempts WHERE request_id=?",
-            (start.request_id,),
-        ).fetchone()
-        if previous != (start.sequence - 1, start.sequence - 1):
-            raise StorageError("模型尝试顺序冲突。", code="attempt_conflict")
-        scope = connection.execute(
-            "SELECT json_extract(evidence_json,'$.scope.owner_id') FROM "
-            "model_requests WHERE request_id=?",
-            (start.request_id,),
-        ).fetchone()[0]
-        if scope in ("behavior_review",):
-            remaining, reset = analysis_work.model_budget(connection, time.time())
-            if not remaining:
-                raise BackgroundBudgetExceeded(
-                    max(1.0, (reset or time.time() + 3600) - time.time())
-                )
-        connection.execute(
-            "INSERT INTO model_attempts VALUES (?, ?, ?, ?, NULL, ?, NULL)",
-            (start.attempt_id, start.request_id, start.sequence, encode(start), time.time()),
-        )
-
-
-def finish_attempt(connection: sqlite3.Connection, result: AttemptEvidence) -> None:
-    """独立提交公开响应、失败和流证据，后续尝试不能抹掉此项。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        result: 本次尝试的实际响应、失败分类与有限诊断。
-
-    Raises:
-        StorageError: 模型尝试身份不存在或不匹配；模型尝试结果不能被覆盖。
-    """
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        # 计量完整逻辑正文，BLOB 去重只改变物理表示，不能赠送诊断保留额度。
-        body_bytes = len(
-            encode(
-                {
-                    "response_json": result.response_json,
-                    "argument_events_json": result.argument_events_json,
-                }
-            ).encode("utf-8")
-        )
-        media: tuple[str, ...] = ()
-        response = result.response_json
-        if response is not None:
-            response, media = intern_core_media(connection, response)
-        original = _encode_authority_attempt(replace(result, response_json=response))
-        metadata = dict(
-            _object(
-                _encode_authority_attempt(
-                    replace(result, response_json=None, argument_events_json=None)
-                )
-            )
-        )
-        metadata["usage_json"] = (
-            None
-            if response is None or _object(response).get("usage") is None
-            else encode(_object(response)["usage"])
-        )
-        encoded = encode(metadata)
-        content = encode(
-            {"response_json": response, "argument_events_json": result.argument_events_json}
-        )
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT start_json,result_json FROM model_attempts WHERE attempt_id=?",
-            (result.start.attempt_id,),
-        ).fetchone()
-        if row is None or row[0] != encode(result.start):
-            raise StorageError("模型尝试身份不存在或不匹配。", code="attempt_conflict")
-        if row[1] is not None:
-            if row[1] != encoded:
-                raise StorageError("模型尝试结果不能被覆盖。", code="attempt_conflict")
-            archive.put(
-                connection,
-                "attempt",
-                result.start.attempt_id,
-                content,
-                original,
-                time.time(),
-                original_bytes=body_bytes,
-            )
-            return
-        connection.execute(
-            "UPDATE model_attempts SET result_json=?,finished_at=? WHERE attempt_id=?",
-            (encoded, time.time(), result.start.attempt_id),
-        )
-        archive.put(
-            connection,
-            "attempt",
-            result.start.attempt_id,
-            content,
-            original,
-            time.time(),
-            original_bytes=body_bytes,
-        )
-        connection.executemany(
-            "INSERT INTO model_attempt_media VALUES (?, ?)",
-            ((result.start.attempt_id, media_id) for media_id in media),
-        )
-    # 诊断是可淘汰的副本；权威结果先提交，独立诊断故障不能抹去已取得的响应。
-    # 原正文摘要留在权威行，过期或诊断写失败后仍能拒绝身份冲突的重复提交。
-    try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "INSERT INTO model_attempt_diagnostics VALUES (?,?,?,?,?,?,NULL)",
-                (
-                    result.start.attempt_id,
-                    result.diagnostic_events_json,
-                    retention.diagnostic_events_digest(result.diagnostic_events_json),
-                    int(result.diagnostics_complete),
-                    result.omitted_events,
-                    time.time(),
-                ),
-            )
-    except sqlite3.Error as error:
-        _logger.warning(
-            "模型诊断未保存；权威尝试结果已提交。",
-            extra={"attempt_id": result.start.attempt_id, "error_type": type(error).__name__},
-        )
-
-
-def _encode_authority_attempt(result: AttemptEvidence) -> str:
-    """冻结结果及原诊断摘要，诊断正文与查询时的淘汰标记不写入权威结果。"""
-    value = dict(
-        _object(
-            encode(
-                replace(
-                    result,
-                    diagnostic_events_json="[]",
-                    diagnostics_expired_at=None,
-                    diagnostics_unavailable=False,
-                )
-            )
-        )
-    )
-    value.pop("body_status", None)
-    value.pop("usage_json", None)
-    value["diagnostic_events_digest"] = retention.diagnostic_events_digest(
-        result.diagnostic_events_json
-    )
-    return encode(value)
-
-
-def finish_request(connection: sqlite3.Connection, request_id: str, state: RequestOutcome) -> None:
-    """结束逻辑状态。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        request_id: 逻辑请求的稳定身份，用于查询或关联同一次受理。
-        state: 逻辑请求最终状态，独立于各次传输尝试。
-
-    Raises:
-        StorageError: 模型请求身份不存在；模型请求结束结果冲突。
-
-    Note:
-        不修改任何独立尝试的公开结果。
-    """
-    with connection:
-        connection.execute("BEGIN IMMEDIATE")
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT state FROM model_requests WHERE request_id=?", (request_id,)
-        ).fetchone()
-        if row is None:
-            raise StorageError("模型请求身份不存在。", code="request_missing")
-        if row[0] != "running":
-            if row != (state,):
-                raise StorageError("模型请求结束结果冲突。", code="request_conflict")
-            return
-        connection.execute(
-            "UPDATE model_requests SET state=?,finished_at=? WHERE request_id=?",
-            (state, time.time(), request_id),
-        )
-
-
-def get_request(connection: sqlite3.Connection, request_id: str) -> RequestRecord | None:
-    """在单一读快照中重建公开值。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        request_id: 逻辑请求的稳定身份，用于查询或关联同一次受理。
-
-    Returns:
-        一个逻辑模型请求的冻结材料及按实际顺序保存的尝试。
-
-    Raises:
-        StorageError: 模型请求状态损坏。
-
-    Note:
-        损坏材料显式报告，不生成空结果。
-    """
-    with connection:
-        connection.execute("BEGIN")
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT evidence_json,state,created_at,finished_at FROM model_requests "
-            "WHERE request_id=?",
-            (request_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        request = decode_request(_text(row[0]))
-        materials, status = archive.read(connection, "request", request_id)
-        request = replace(
-            request,
-            materials_json=None
-            if materials is None
-            else restore_request_media(connection, materials),
-        )
-        state = row[1]
-        if state not in ("running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"):
-            raise StorageError("模型请求状态损坏。", code="invalid_record")
-        rows: list[tuple[object, ...]] = connection.execute(
-            "SELECT start_json,created_at,finished_at,result_json FROM model_attempts "
-            "WHERE request_id=? ORDER BY sequence",
-            (request_id,),
-        ).fetchall()
-        attempts = tuple(
-            AttemptRecord(
-                decode_start(_text(item[0])),
-                float(_number(item[1])),
-                _optional_number(item[2]),
-                None if item[3] is None else restore_attempt(connection, _text(item[3])),
-            )
-            for item in rows
-        )
-        return RequestRecord(
-            request, state, _number(row[2]), _optional_number(row[3]), attempts, status
-        )
-
 
 _USAGE_COUNT_FIELDS = (
     "attempts",
@@ -399,6 +110,464 @@ _BUCKET_STEPS_SECONDS = (
     14 * 86400,
     30 * 86400,
 )
+
+
+def _compress_text(text: str) -> bytes:
+    return zlib.compress(text.encode("utf-8"), level=6)
+
+
+def _decompress_text(blob: object) -> str:
+    if not isinstance(blob, (bytes, bytearray)):
+        raise StorageError("模型调试载荷类型损坏。", code="invalid_record")
+    try:
+        return zlib.decompress(bytes(blob)).decode("utf-8")
+    except (zlib.error, UnicodeDecodeError) as error:
+        raise StorageError(f"模型调试载荷解压失败：{error}", code="invalid_record") from error
+
+
+def _object(encoded: str) -> Mapping[str, object]:
+    value = media_storage.load_strict_json(encoded)
+    if not isinstance(value, dict):
+        raise StorageError("模型材料对象损坏。", code="invalid_record")
+    return _Fields(cast(dict[str, object], value))
+
+
+class _Fields(dict[str, object]):
+    def __missing__(self, key: str) -> object:
+        raise StorageError(f"模型材料缺少字段：{key}", code="invalid_record")
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise StorageError("模型引用列表损坏。", code="invalid_record")
+    return tuple(as_text(item) for item in cast(list[object], value))
+
+
+def _extract_usage(response_json: str | None) -> tuple[str | None, bool, int, int, int, int, int]:
+    if response_json is None:
+        return None, False, 0, 0, 0, 0, 0
+    raw = _object(response_json).get("usage")
+    if not isinstance(raw, dict):
+        return None, False, 0, 0, 0, 0, 0
+    usage = cast(dict[str, object], raw)
+
+    def _tok(key: str) -> int:
+        val = usage.get(key)
+        return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+
+    return (
+        encode(usage),
+        True,
+        _tok("input_tokens"),
+        _tok("output_tokens"),
+        _tok("cached_input_tokens"),
+        _tok("cache_write_input_tokens"),
+        _tok("reasoning_tokens"),
+    )
+
+
+def _load_response_map(blob: object) -> dict[str, dict[str, str | None]]:
+    if blob is None:
+        return {}
+    decoded = json.loads(_decompress_text(blob))
+    if not isinstance(decoded, dict):
+        raise StorageError("模型调试响应映射损坏。", code="invalid_record")
+    return cast(dict[str, dict[str, str | None]], decoded)
+
+
+def begin_request(connection: sqlite3.Connection, request: RequestEvidence) -> None:
+    """持久化逻辑模型请求元数据，并将编译载荷压缩写入调试环形缓冲。"""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if request.materials_json is None:
+            raise ValueError("新请求必须包含完整材料。")
+        raw_bytes = request.materials_json.encode("utf-8")
+        materials_bytes = len(raw_bytes)
+        materials_digest = hashlib.sha256(raw_bytes).hexdigest()
+        interned_materials, _ = media_storage.intern_request_media(
+            connection, request.materials_json
+        )
+        encoded_meta = encode(replace(request, materials_json=None))
+        row: tuple[object, ...] | None = connection.execute(
+            "SELECT evidence_json, materials_digest FROM model_requests WHERE request_id = ?",
+            (request.request_id,),
+        ).fetchone()
+        if row is not None:
+            if row != (encoded_meta, materials_digest):
+                raise StorageError("模型请求身份与材料冲突。", code="request_conflict")
+            return
+        now = time.time()
+        connection.execute(
+            "INSERT INTO model_requests("
+            "request_id, owner_id, turn_id, kind, model, compiler, state, "
+            "evidence_json, materials_digest, materials_bytes, created_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, NULL)",
+            (
+                request.request_id,
+                request.scope.owner_id,
+                request.scope.turn_id,
+                request.kind,
+                request.model,
+                request.compiler,
+                encoded_meta,
+                materials_digest,
+                materials_bytes,
+                now,
+            ),
+        )
+        compressed = _compress_text(interned_materials)
+        connection.execute(
+            "INSERT OR REPLACE INTO model_debug_traces("
+            "request_id, request_blob, response_blob, byte_length, created_at) "
+            "VALUES (?, ?, NULL, ?, ?)",
+            (request.request_id, compressed, len(compressed), now),
+        )
+
+
+def begin_attempt(connection: sqlite3.Connection, start: AttemptStart) -> None:
+    """登记单次模型传输尝试的序号与截止时间，校验请求仍处于运行中。"""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row: tuple[object, ...] | None = connection.execute(
+            "SELECT state FROM model_requests WHERE request_id = ?", (start.request_id,)
+        ).fetchone()
+        if row != ("running",):
+            raise StorageError("逻辑请求不再接受尝试。", code="request_inactive")
+        previous: tuple[object, ...] = connection.execute(
+            "SELECT count(*), coalesce(max(sequence), 0) FROM model_attempts WHERE request_id = ?",
+            (start.request_id,),
+        ).fetchone()
+        if previous != (start.sequence - 1, start.sequence - 1):
+            raise StorageError("模型尝试顺序冲突。", code="attempt_conflict")
+        connection.execute(
+            "INSERT INTO model_attempts("
+            "attempt_id, request_id, sequence, state, start_json, result_json, "
+            "created_at, finished_at) VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL)",
+            (start.attempt_id, start.request_id, start.sequence, encode(start), time.time()),
+        )
+
+
+def _encode_attempt_metadata(
+    result: AttemptEvidence,
+    *,
+    usage_json: str | None,
+    body_digest: str,
+    body_bytes: int,
+) -> str:
+    payload = dict(
+        _object(
+            encode(
+                replace(
+                    result,
+                    response_json=None,
+                    argument_events_json=None,
+                    diagnostic_events_json="[]",
+                    diagnostics_expired_at=None,
+                    diagnostics_unavailable=False,
+                )
+            )
+        )
+    )
+    payload.pop("body_status", None)
+    payload["usage_json"] = usage_json
+    payload["_body_digest"] = body_digest
+    payload["_body_bytes"] = body_bytes
+    return encode(payload)
+
+
+def finish_attempt(connection: sqlite3.Connection, result: AttemptEvidence) -> None:
+    """持久化单次尝试的结构化状态、错误说明与用量指标，并把完整响应写入压缩调试缓冲。"""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        raw_body = encode(
+            {
+                "response_json": result.response_json,
+                "argument_events_json": result.argument_events_json,
+                "diagnostic_events_json": result.diagnostic_events_json,
+            }
+        ).encode("utf-8")
+        body_bytes = len(raw_body)
+        body_digest = hashlib.sha256(raw_body).hexdigest()
+
+        interned_response = result.response_json
+        if interned_response is not None:
+            interned_response, _ = media_storage.intern_core_media(connection, interned_response)
+
+        usage_json, has_usage, in_tok, out_tok, cached_tok, cache_write_tok, reason_tok = (
+            _extract_usage(interned_response)
+        )
+        encoded_meta = _encode_attempt_metadata(
+            result, usage_json=usage_json, body_digest=body_digest, body_bytes=body_bytes
+        )
+        error_type = None if result.failure is None else result.failure.error_type
+        error_message = None if result.failure is None else result.failure.message
+
+        row: tuple[object, ...] | None = connection.execute(
+            "SELECT start_json, result_json FROM model_attempts WHERE attempt_id = ?",
+            (result.start.attempt_id,),
+        ).fetchone()
+        if row is None or row[0] != encode(result.start):
+            raise StorageError("模型尝试身份不存在或不匹配。", code="attempt_conflict")
+        if row[1] is not None:
+            if row[1] != encoded_meta:
+                raise StorageError("模型尝试结果不能被覆盖。", code="attempt_conflict")
+            return
+
+        now = time.time()
+        connection.execute(
+            "UPDATE model_attempts SET state=?, result_json=?, error_type=?, error_message=?, "
+            "has_usage=?, input_tokens=?, output_tokens=?, cached_input_tokens=?, "
+            "cache_write_input_tokens=?, reasoning_tokens=?, finished_at=? WHERE attempt_id=?",
+            (
+                result.state,
+                encoded_meta,
+                error_type,
+                error_message,
+                int(has_usage),
+                in_tok,
+                out_tok,
+                cached_tok,
+                cache_write_tok,
+                reason_tok,
+                now,
+                result.start.attempt_id,
+            ),
+        )
+
+        # 将本尝试的完整响应/工具流/诊断并入所属请求的压缩调试条目。
+        trace_row: tuple[object, ...] | None = connection.execute(
+            "SELECT request_blob, response_blob FROM model_debug_traces WHERE request_id = ?",
+            (result.start.request_id,),
+        ).fetchone()
+        req_blob = None if trace_row is None else trace_row[0]
+        responses = _load_response_map(None if trace_row is None else trace_row[1])
+        responses[result.start.attempt_id] = {
+            "response_json": interned_response,
+            "argument_events_json": result.argument_events_json,
+            "diagnostic_events_json": result.diagnostic_events_json,
+        }
+        resp_blob = _compress_text(encode(responses))
+        req_len = len(req_blob) if isinstance(req_blob, (bytes, bytearray)) else 0
+        total_len = req_len + len(resp_blob)
+        connection.execute(
+            "INSERT INTO model_debug_traces("
+            "request_id, request_blob, response_blob, byte_length, created_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(request_id) DO UPDATE SET "
+            "response_blob = excluded.response_blob, byte_length = excluded.byte_length",
+            (result.start.request_id, req_blob, resp_blob, total_len, now),
+        )
+
+
+def finish_request(connection: sqlite3.Connection, request_id: str, state: RequestOutcome) -> None:
+    """记录逻辑模型请求的最终状态，幂等接受相同终态。"""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row: tuple[object, ...] | None = connection.execute(
+            "SELECT state FROM model_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            raise StorageError("模型请求身份不存在。", code="request_missing")
+        if row[0] != "running":
+            if row != (state,):
+                raise StorageError("模型请求结束结果冲突。", code="request_conflict")
+            return
+        connection.execute(
+            "UPDATE model_requests SET state=?, finished_at=? WHERE request_id=?",
+            (state, time.time(), request_id),
+        )
+
+
+def get_request(connection: sqlite3.Connection, request_id: str) -> RequestRecord | None:
+    """在单一读快照中重建逻辑请求与所有尝试记录（压缩调试载荷仍在环内时一并还原）。"""
+    if connection.in_transaction:
+        return _read_request_in_snapshot(connection, request_id)
+    with connection:
+        connection.execute("BEGIN")
+        return _read_request_in_snapshot(connection, request_id)
+
+
+def _read_request_in_snapshot(
+    connection: sqlite3.Connection, request_id: str
+) -> RequestRecord | None:
+    row: tuple[object, ...] | None = connection.execute(
+        "SELECT evidence_json, state, materials_digest, materials_bytes, "
+        "created_at, finished_at FROM model_requests WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    request = decode_request(as_text(row[0]))
+    state = row[1]
+    if state not in ("running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"):
+        raise StorageError("模型请求状态损坏。", code="invalid_record")
+    materials_digest = as_text(row[2])
+    materials_bytes = as_int(row[3])
+
+    trace_row: tuple[object, ...] | None = connection.execute(
+        "SELECT request_blob, response_blob FROM model_debug_traces WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
+    req_blob = None if trace_row is None else trace_row[0]
+    response_map = _load_response_map(None if trace_row is None else trace_row[1])
+
+    if req_blob is not None:
+        materials_text = media_storage.restore_request_media(
+            connection, _decompress_text(req_blob), allow_missing=True
+        )
+        request = replace(request, materials_json=materials_text)
+        materials_status = BodyStatus(
+            available=True, digest=materials_digest, original_bytes=materials_bytes
+        )
+    else:
+        materials_status = BodyStatus(
+            available=False,
+            digest=materials_digest,
+            original_bytes=materials_bytes,
+            reason="expired",
+        )
+
+    attempt_rows: list[tuple[object, ...]] = connection.execute(
+        "SELECT attempt_id, start_json, created_at, finished_at, result_json "
+        "FROM model_attempts WHERE request_id = ? ORDER BY sequence",
+        (request_id,),
+    ).fetchall()
+    attempts = tuple(
+        AttemptRecord(
+            decode_start(as_text(item[1])),
+            as_float(item[2]),
+            as_opt_float(item[3]),
+            None
+            if item[4] is None
+            else _restore_attempt_from_trace(
+                connection, as_text(item[4]), response_map.get(as_text(item[0]))
+            ),
+        )
+        for item in attempt_rows
+    )
+    return RequestRecord(
+        request, state, as_float(row[4]), as_opt_float(row[5]), attempts, materials_status
+    )
+
+
+def _restore_attempt_from_trace(
+    connection: sqlite3.Connection,
+    encoded_meta: str,
+    trace_entry: dict[str, str | None] | None,
+) -> AttemptEvidence:
+    raw = _object(encoded_meta)
+    result = decode_attempt(encoded_meta)
+    digest = as_opt_text(raw.get("_body_digest")) or ""
+    body_bytes = as_int(raw.get("_body_bytes")) if raw.get("_body_bytes") is not None else 0
+    if trace_entry is None:
+        return replace(
+            result,
+            response_json=None,
+            argument_events_json=None,
+            diagnostic_events_json="[]",
+            diagnostics_unavailable=True,
+            body_status=BodyStatus(
+                available=False, digest=digest, original_bytes=body_bytes, reason="expired"
+            ),
+        )
+    response_json = trace_entry.get("response_json")
+    if response_json is not None:
+        response_json = media_storage.restore_core_media(
+            connection, response_json, allow_missing=True
+        )
+    return replace(
+        result,
+        response_json=response_json,
+        argument_events_json=trace_entry.get("argument_events_json"),
+        diagnostic_events_json=trace_entry.get("diagnostic_events_json") or "[]",
+        diagnostics_unavailable=False,
+        body_status=BodyStatus(available=True, digest=digest, original_bytes=body_bytes),
+    )
+
+
+def restore_attempt(connection: sqlite3.Connection, encoded: str) -> AttemptEvidence:
+    """从单次尝试元数据及其所属请求的调试缓冲中恢复完整尝试记录。"""
+    result = decode_attempt(encoded)
+    trace_row: tuple[object, ...] | None = connection.execute(
+        "SELECT response_blob FROM model_debug_traces WHERE request_id = ?",
+        (result.start.request_id,),
+    ).fetchone()
+    response_map = _load_response_map(None if trace_row is None else trace_row[0])
+    return _restore_attempt_from_trace(
+        connection, encoded, response_map.get(result.start.attempt_id)
+    )
+
+
+def trim_debug_traces(
+    connection: sqlite3.Connection,
+    *,
+    now: float,
+    max_count: int,
+    max_mb: int,
+    ttl_hours: int,
+) -> tuple[int, int]:
+    """按 TTL、条数上限和总 MB 上限硬删除过期调试载荷，返回 ``(删除条数, 释放字节数)``。"""
+    if connection.in_transaction:
+        return _trim_debug_traces_in_tx(
+            connection, now=now, max_count=max_count, max_mb=max_mb, ttl_hours=ttl_hours
+        )
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        return _trim_debug_traces_in_tx(
+            connection, now=now, max_count=max_count, max_mb=max_mb, ttl_hours=ttl_hours
+        )
+
+
+def _trim_debug_traces_in_tx(
+    connection: sqlite3.Connection,
+    *,
+    now: float,
+    max_count: int,
+    max_mb: int,
+    ttl_hours: int,
+) -> tuple[int, int]:
+    deleted_count = 0
+    deleted_bytes = 0
+
+    ttl_cutoff = now - ttl_hours * 3600.0
+    expired = connection.execute(
+        "SELECT request_id, byte_length FROM model_debug_traces WHERE created_at < ?",
+        (ttl_cutoff,),
+    ).fetchall()
+    if expired:
+        connection.executemany(
+            "DELETE FROM model_debug_traces WHERE request_id = ?",
+            ((as_text(r[0]),) for r in expired),
+        )
+        deleted_count += len(expired)
+        deleted_bytes += sum(as_int(r[1]) for r in expired)
+
+    rows: list[tuple[object, ...]] = connection.execute(
+        "SELECT request_id, byte_length FROM model_debug_traces "
+        "ORDER BY created_at DESC, request_id DESC"
+    ).fetchall()
+    max_bytes = max(0, max_mb) * 1024 * 1024
+    kept_bytes = 0
+    to_drop: list[tuple[str, int]] = []
+    for index, row in enumerate(rows):
+        req_id = as_text(row[0])
+        size = as_int(row[1])
+        if index >= max_count or kept_bytes + size > max_bytes:
+            to_drop.append((req_id, size))
+        else:
+            kept_bytes += size
+    if to_drop:
+        connection.executemany(
+            "DELETE FROM model_debug_traces WHERE request_id = ?",
+            ((item[0],) for item in to_drop),
+        )
+        deleted_count += len(to_drop)
+        deleted_bytes += sum(item[1] for item in to_drop)
+    return deleted_count, deleted_bytes
+
+
+# ---------------------------------------------------------------------------
+# 结构化遥测聚合统计
+# ---------------------------------------------------------------------------
 
 
 def _zero_counts() -> dict[str, int]:
@@ -439,7 +608,6 @@ def _latency_summary(latencies_ms: list[float]) -> JsonObject:
 def _select_bucket_grid(
     *, since: float, now: float, first_at: float | None, last_at: float | None
 ) -> tuple[float, int, int]:
-    """返回 (grid_start, bucket_seconds, bucket_count)，覆盖所选查询时间窗。"""
     end_anchor = max(now, since, last_at if last_at is not None else now)
     if since > 0.0:
         span = max(end_anchor - since, 300.0)
@@ -453,36 +621,34 @@ def _select_bucket_grid(
             step = 86400
         else:
             step = next((s for s in _BUCKET_STEPS_SECONDS if math.ceil(span / s) <= 28), 30 * 86400)
-        count = max(1, min(32, int(math.ceil(span / step))))
+        count = max(1, min(32, math.ceil(span / step)))
         return max(0.0, end_anchor - count * step), step, count
 
     if first_at is None:
-        step = 7200
-        count = 12
-        return max(0.0, end_anchor - count * step), step, count
+        return max(0.0, end_anchor - 12 * 7200), 7200, 12
 
     raw_span = max(end_anchor - first_at, 3600.0)
     step = next(
         (s for s in _BUCKET_STEPS_SECONDS if math.ceil(raw_span / s) <= 24),
-        max(30 * 86400, int(math.ceil(raw_span / 24.0))),
+        max(30 * 86400, math.ceil(raw_span / 24.0)),
     )
-    count = max(8, min(28, int(math.ceil(raw_span / step))))
+    count = max(8, min(28, math.ceil(raw_span / step)))
     return max(0.0, end_anchor - count * step), step, count
 
 
 class _TelemetryBucket:
     __slots__ = (
         "counts",
-        "requests",
-        "succeeded_attempts",
         "failed_attempts",
-        "timed_out_attempts",
-        "running_attempts",
-        "retry_attempts",
-        "latencies_ms",
-        "gen_output_tokens",
         "gen_duration_s",
+        "gen_output_tokens",
         "last_used_at",
+        "latencies_ms",
+        "requests",
+        "retry_attempts",
+        "running_attempts",
+        "succeeded_attempts",
+        "timed_out_attempts",
     )
 
     def __init__(self) -> None:
@@ -550,46 +716,44 @@ class _TelemetryBucket:
         return round(self.gen_output_tokens / self.gen_duration_s, 1)
 
 
+def _usage_summary(counts: dict[str, int]) -> JsonObject:
+    inputs = counts["input_tokens"]
+    cached = counts["cached_input_tokens"]
+    return {
+        **counts,
+        "total_tokens": inputs + counts["output_tokens"],
+        "cache_hit_rate": cached / inputs if 0 < inputs and cached <= inputs else None,
+    }
+
+
+type _ParsedUsageRow = tuple[
+    str,
+    str,
+    int,
+    float,
+    float | None,
+    str | None,
+    bool,
+    int,
+    int,
+    int,
+    int,
+    int,
+    str,
+    str,
+    str,
+]
+
+
 def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObject:
-    """按尝试的开始时间汇总模型用量、延迟分位、时序趋势与认知回路分布。"""
-    # 单次 SELECT 快照保证 total、models、series、scopes 与 recent_attempts 完全同源。
-    # 重试计作独立尝试，只在有用量回执时累加 token；正文与诊断过期清理不影响此查询。
+    """直接基于结构化列汇总指定时间以来的模型用量、延迟分位与时序趋势。"""
     now = float(time.time())
     rows: list[tuple[object, ...]] = connection.execute(
-        """
-        WITH attempt_rows AS (
-            SELECT a.attempt_id AS attempt_id,
-                   a.request_id AS request_id,
-                   a.sequence AS sequence,
-                   a.created_at AS created_at,
-                   a.finished_at AS finished_at,
-                   json_extract(a.result_json, '$.state') AS state,
-                   json_extract(a.result_json, '$.usage_json') AS usage,
-                   json_extract(r.evidence_json, '$.model') AS model,
-                   coalesce(json_extract(r.evidence_json, '$.scope.owner_id'), 'other') AS scope,
-                   coalesce(json_extract(r.evidence_json, '$.kind'), 'generation') AS kind
-            FROM model_attempts a
-            JOIN model_requests r ON r.request_id = a.request_id
-            WHERE a.created_at >= ?
-        )
-        SELECT attempt_id,
-               request_id,
-               sequence,
-               created_at,
-               finished_at,
-               state,
-               usage IS NOT NULL AS has_usage,
-               coalesce(json_extract(usage, '$.input_tokens'), 0) AS input_tokens,
-               coalesce(json_extract(usage, '$.output_tokens'), 0) AS output_tokens,
-               coalesce(json_extract(usage, '$.cached_input_tokens'), 0) AS cached_input_tokens,
-               coalesce(json_extract(usage, '$.cache_write_input_tokens'), 0) AS cache_write_input_tokens,
-               coalesce(json_extract(usage, '$.reasoning_tokens'), 0) AS reasoning_tokens,
-               model,
-               scope,
-               kind
-        FROM attempt_rows
-        ORDER BY created_at ASC, sequence ASC, attempt_id ASC
-        """,
+        "SELECT a.attempt_id, a.request_id, a.sequence, a.created_at, a.finished_at, "
+        "a.state, a.has_usage, a.input_tokens, a.output_tokens, a.cached_input_tokens, "
+        "a.cache_write_input_tokens, a.reasoning_tokens, r.model, r.owner_id, r.kind "
+        "FROM model_attempts a JOIN model_requests r ON r.request_id = a.request_id "
+        "WHERE a.created_at >= ? ORDER BY a.created_at ASC, a.sequence ASC, a.attempt_id ASC",
         (since,),
     ).fetchall()
 
@@ -597,13 +761,13 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
     by_model: dict[str, _TelemetryBucket] = {}
     by_scope: dict[str, _TelemetryBucket] = {}
 
-    parsed_rows: list[tuple[str, str, int, float, float | None, str | None, bool, int, int, int, int, int, str, str, str]] = []
+    parsed_rows: list[_ParsedUsageRow] = []
     for raw in rows:
         attempt_id = as_text(raw[0])
         request_id = as_text(raw[1])
         sequence = as_int(raw[2])
-        created_at = float(_number(raw[3]))
-        finished_at = _optional_number(raw[4])
+        created_at = as_float(raw[3])
+        finished_at = as_opt_float(raw[4])
         duration_s = (
             finished_at - created_at
             if finished_at is not None and finished_at >= created_at
@@ -639,45 +803,24 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
                 kind_name,
             )
         )
-        overall.add(
-            request_id=request_id,
-            sequence=sequence,
-            created_at=created_at,
-            duration_s=duration_s,
-            state=state,
-            has_usage=has_usage,
-            in_tok=in_tok,
-            out_tok=out_tok,
-            cached_tok=cached_tok,
-            cache_write_tok=cache_write_tok,
-            reasoning_tok=reasoning_tok,
-        )
-        by_model.setdefault(model_name, _TelemetryBucket()).add(
-            request_id=request_id,
-            sequence=sequence,
-            created_at=created_at,
-            duration_s=duration_s,
-            state=state,
-            has_usage=has_usage,
-            in_tok=in_tok,
-            out_tok=out_tok,
-            cached_tok=cached_tok,
-            cache_write_tok=cache_write_tok,
-            reasoning_tok=reasoning_tok,
-        )
-        by_scope.setdefault(scope_name, _TelemetryBucket()).add(
-            request_id=request_id,
-            sequence=sequence,
-            created_at=created_at,
-            duration_s=duration_s,
-            state=state,
-            has_usage=has_usage,
-            in_tok=in_tok,
-            out_tok=out_tok,
-            cached_tok=cached_tok,
-            cache_write_tok=cache_write_tok,
-            reasoning_tok=reasoning_tok,
-        )
+        for bucket in (
+            overall,
+            by_model.setdefault(model_name, _TelemetryBucket()),
+            by_scope.setdefault(scope_name, _TelemetryBucket()),
+        ):
+            bucket.add(
+                request_id=request_id,
+                sequence=sequence,
+                created_at=created_at,
+                duration_s=duration_s,
+                state=state,
+                has_usage=has_usage,
+                in_tok=in_tok,
+                out_tok=out_tok,
+                cached_tok=cached_tok,
+                cache_write_tok=cache_write_tok,
+                reasoning_tok=reasoning_tok,
+            )
 
     first_at = parsed_rows[0][3] if parsed_rows else None
     last_at = parsed_rows[-1][3] if parsed_rows else None
@@ -686,40 +829,23 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
     )
     time_buckets = [_TelemetryBucket() for _ in range(bucket_count)]
     for item in parsed_rows:
-        (
-            _aid,
-            req_id,
-            seq,
-            c_at,
-            dur_s,
-            st,
-            has_u,
-            i_tok,
-            o_tok,
-            c_tok,
-            cw_tok,
-            r_tok,
-            _m,
-            _sc,
-            _k,
-        ) = item
-        idx = int((c_at - grid_start) // bucket_seconds)
+        idx = int((item[3] - grid_start) // bucket_seconds)
         clamped_idx = min(bucket_count - 1, max(0, idx))
         time_buckets[clamped_idx].add(
-            request_id=req_id,
-            sequence=seq,
-            created_at=c_at,
-            duration_s=dur_s,
-            state=st,
-            has_usage=has_u,
-            in_tok=i_tok,
-            out_tok=o_tok,
-            cached_tok=c_tok,
-            cache_write_tok=cw_tok,
-            reasoning_tok=r_tok,
+            request_id=item[1],
+            sequence=item[2],
+            created_at=item[3],
+            duration_s=item[4],
+            state=item[5],
+            has_usage=item[6],
+            in_tok=item[7],
+            out_tok=item[8],
+            cached_tok=item[9],
+            cache_write_tok=item[10],
+            reasoning_tok=item[11],
         )
 
-    sorted_model_names = sorted(
+    sorted_models = sorted(
         by_model,
         key=lambda m: (
             -(by_model[m].counts["input_tokens"] + by_model[m].counts["output_tokens"]),
@@ -727,10 +853,10 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
         ),
     )
     models: list[JsonValue] = [
-        {"model": m, **_usage_summary(by_model[m].counts)} for m in sorted_model_names
+        {"model": m, **_usage_summary(by_model[m].counts)} for m in sorted_models
     ]
     model_metrics: list[JsonValue] = []
-    for m in sorted_model_names:
+    for m in sorted_models:
         mb = by_model[m]
         lat = _latency_summary(mb.latencies_ms)
         model_metrics.append(
@@ -753,7 +879,7 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
             }
         )
 
-    sorted_scope_names = sorted(
+    sorted_scopes = sorted(
         by_scope,
         key=lambda s: (
             -(by_scope[s].counts["input_tokens"] + by_scope[s].counts["output_tokens"]),
@@ -762,7 +888,7 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
         ),
     )
     scopes: list[JsonValue] = []
-    for s in sorted_scope_names:
+    for s in sorted_scopes:
         sb = by_scope[s]
         lat = _latency_summary(sb.latencies_ms)
         scopes.append(
@@ -797,44 +923,26 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
             }
         )
 
-    recent_attempts: list[JsonValue] = []
-    for item in reversed(parsed_rows[-12:]):
-        (
-            aid,
-            req_id,
-            seq,
-            c_at,
-            dur_s,
-            st,
-            has_u,
-            i_tok,
-            o_tok,
-            c_tok,
-            _cw_tok,
-            r_tok,
-            m_name,
-            sc_name,
-            k_name,
-        ) = item
-        recent_attempts.append(
-            {
-                "attempt_id": aid,
-                "request_id": req_id,
-                "model": m_name,
-                "scope": sc_name,
-                "kind": k_name,
-                "sequence": seq,
-                "outcome": st if st is not None else "running",
-                "created_at": c_at,
-                "latency_ms": round(dur_s * 1000.0, 1) if dur_s is not None else None,
-                "has_usage": has_u,
-                "input_tokens": i_tok,
-                "output_tokens": o_tok,
-                "total_tokens": i_tok + o_tok,
-                "cached_input_tokens": c_tok,
-                "reasoning_tokens": r_tok,
-            }
-        )
+    recent_attempts: list[JsonValue] = [
+        {
+            "attempt_id": item[0],
+            "request_id": item[1],
+            "model": item[12],
+            "scope": item[13],
+            "kind": item[14],
+            "sequence": item[2],
+            "outcome": item[5] if item[5] is not None else "running",
+            "created_at": item[3],
+            "latency_ms": round(item[4] * 1000.0, 1) if item[4] is not None else None,
+            "has_usage": item[6],
+            "input_tokens": item[7],
+            "output_tokens": item[8],
+            "total_tokens": item[7] + item[8],
+            "cached_input_tokens": item[9],
+            "reasoning_tokens": item[11],
+        }
+        for item in reversed(parsed_rows[-12:])
+    ]
 
     overall_lat = _latency_summary(overall.latencies_ms)
     overview: JsonObject = {
@@ -853,7 +961,6 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
         "first_attempt_at": first_at,
         "last_attempt_at": last_at,
     }
-
     return {
         "total": _usage_summary(overall.counts),
         "models": models,
@@ -865,473 +972,96 @@ def usage_statistics(connection: sqlite3.Connection, *, since: float) -> JsonObj
     }
 
 
-def _usage_summary(counts: dict[str, int]) -> JsonObject:
-    """从累计 token 计算比率，空分母或超出输入量的缓存计数无法解释为命中率。"""
-    inputs = counts["input_tokens"]
-    cached = counts["cached_input_tokens"]
-    # 与 Core 的 total_tokens 口径一致，缓存和推理子项单独展示，避免重复计数。
-    return {
-        **counts,
-        "total_tokens": inputs + counts["output_tokens"],
-        "cache_hit_rate": cached / inputs if 0 < inputs and cached <= inputs else None,
-    }
-
-
 def initialize(connection: sqlite3.Connection) -> None:
-    """在调用方启动事务内记录旧请求中断，不提交或声称模型物理停止。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-    """
-    connection.execute("SELECT request_id,evidence_json,state FROM model_requests LIMIT 0")
-    connection.execute("SELECT attempt_id,start_json,result_json FROM model_attempts LIMIT 0")
-    connection.execute("SELECT request_id,media_id FROM model_request_media LIMIT 0")
-    connection.execute("SELECT binding,request_id,anchor_json FROM capacity_usage LIMIT 0")
-    connection.execute("SELECT attempt_id,media_id FROM model_attempt_media LIMIT 0")
-    # 启动事务由 Store 持有；恢复失败不能单独提交任何子系统。
+    """核验模型账本表列，并将上次宿主异常退出时运行中的请求与尝试标记为中断。"""
+    connection.execute(
+        "SELECT request_id, owner_id, turn_id, kind, model, state, evidence_json "
+        "FROM model_requests LIMIT 0"
+    )
+    connection.execute(
+        "SELECT attempt_id, request_id, state, start_json, result_json, error_message "
+        "FROM model_attempts LIMIT 0"
+    )
+    connection.execute(
+        "SELECT request_id, request_blob, response_blob, byte_length, created_at "
+        "FROM model_debug_traces LIMIT 0"
+    )
+    connection.execute("SELECT binding, request_id, anchor_json FROM capacity_usage LIMIT 0")
+    now = time.time()
     rows: list[tuple[object, ...]] = connection.execute(
         "SELECT start_json FROM model_attempts WHERE result_json IS NULL"
     ).fetchall()
     for row in rows:
-        start = decode_start(_text(row[0]))
+        start = decode_start(as_text(row[0]))
         result = AttemptEvidence(
             start,
             "interrupted",
             None,
-            FailureEvidence("host_interrupted", "interrupted"),
+            FailureEvidence("host_interrupted", "interrupted", message="宿主重启前未取得完整响应"),
             "[]",
             "[]",
             False,
             0,
         )
-        original = _encode_authority_attempt(result)
-        archive.put(
-            connection,
-            "attempt",
-            start.attempt_id,
-            encode({"response_json": None, "argument_events_json": "[]"}),
-            original,
-            time.time(),
+        raw_body = encode(
+            {"response_json": None, "argument_events_json": "[]", "diagnostic_events_json": "[]"}
+        ).encode("utf-8")
+        metadata = _encode_attempt_metadata(
+            result,
+            usage_json=None,
+            body_digest=hashlib.sha256(raw_body).hexdigest(),
+            body_bytes=len(raw_body),
         )
-        metadata = _encode_authority_attempt(replace(result, argument_events_json=None))
         connection.execute(
-            "UPDATE model_attempts SET result_json=?,finished_at=? WHERE attempt_id=?",
-            (metadata, time.time(), start.attempt_id),
+            "UPDATE model_attempts SET state='interrupted', result_json=?, "
+            "error_type='host_interrupted', error_message=?, finished_at=? WHERE attempt_id=?",
+            (metadata, "宿主重启前未取得完整响应", now, start.attempt_id),
         )
     connection.execute(
-        "UPDATE model_requests SET state='interrupted',finished_at=? WHERE state='running'",
-        (time.time(),),
+        "UPDATE model_requests SET state='interrupted', finished_at=? WHERE state='running'",
+        (now,),
     )
 
 
-def intern_request_media(
-    connection: sqlite3.Connection,
-    encoded: str,
-) -> tuple[str, tuple[str, ...]]:
-    """在调用方事务内缩为同库媒体引用，保持 SDK 公开消息和输入结构。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        encoded: 冻结 SDK 公开 payload 的完整 JSON 编码。
-
-    Returns:
-        当前状态文本和其实际引用的来源身份，供同一请求记录关联。
-
-    Note:
-        仅识别编译 content 中的 image_url/input_image data URI 与 input_audio。
-        文本、远端 URL、工具 schema/参数和未知 Provider 项保持原文，不能因为
-        字符串看起来像媒体而修改它。返回引用由调用方与请求关系同事务保存。
-    """
-    media: set[str] = set()
-    result = _request_media(connection, encoded, media, restore=False)
-    return result, tuple(sorted(media))
-
-
-def restore_request_media(connection: sqlite3.Connection, encoded: str) -> str:
-    """用同库 BLOB 还原原编译 payload，不取远端 URL 或创建模型请求。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        encoded: 冻结 SDK 公开 payload 的完整 JSON 编码。
-    """
-    return _request_media(connection, encoded, set(), restore=True)
-
-
-def _request_media(
-    connection: sqlite3.Connection,
-    encoded: str,
-    media: set[str],
-    *,
-    restore: bool,
-) -> str:
-    """两种方向沿同一 SDK 路径遍历，防止新增一种媒体只在一侧可读取。"""
-    value = _object(encoded)
-    payload = _mapping(value["payload"])
-    result = dict(payload)
-    for field in ("messages", "input"):
-        messages = payload.get(field)
-        if not isinstance(messages, list):
-            continue
-        rewritten: list[object] = []
-        for raw in cast(list[object], messages):
-            message = _mapping(raw)
-            replacement = dict(message)
-            content = message.get("content")
-            if isinstance(content, list):
-                replacement["content"] = [
-                    _wire_media(connection, part, media, restore=restore)
-                    for part in cast(list[object], content)
-                ]
-            rewritten.append(replacement)
-        result[field] = rewritten
-    return encode({**value, "payload": result})
-
-
-def intern_core_media(
-    connection: sqlite3.Connection,
-    encoded: str,
-) -> tuple[str, tuple[str, ...]]:
-    """在调用方事务内缩为 Core 编码的媒体引用，供响应及检查点共用。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        encoded: 按 Engine 公开 Core 编码协议保存的完整材料 JSON。
-
-    Returns:
-        当前状态文本和其实际引用的来源身份，供同一请求记录关联。
-
-    Note:
-        输入是 encode 产生的请求、响应、消息或完整 ConversationCheckpoint。
-        只沿 Core 的内容关系读取 ImageBytes/AudioBytes.data，不深入工具参数、
-        Provider 元数据或 continuation。调用方负责将返回引用与其检查点或尝试
-        关系同事务保存；本函数不开始、提交或回滚事务。
-    """
-    value = _load_json(encoded)
-    media: set[str] = set()
-    return encode(_core_media(connection, value, media, restore=False)), tuple(sorted(media))
-
-
-def restore_core_media(connection: sqlite3.Connection, encoded: str) -> str:
-    """还原同库 Core 媒体字节表示，缺失或摘要不符属于权威材料损坏。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        encoded: 按 Engine 公开 Core 编码协议保存的完整材料 JSON。
-    """
-    value = _load_json(encoded)
-    return encode(_core_media(connection, value, set(), restore=True))
-
-
-def restore_attempt(connection: sqlite3.Connection, encoded: str) -> AttemptEvidence:
-    """还原权威响应，再读取可过期诊断；诊断缺口不阻断权威查询。"""
-    result = decode_attempt(encoded)
-    body, status = archive.read(connection, "attempt", result.start.attempt_id)
-    if body is not None:
-        values = _object(body)
-        result = replace(
-            result,
-            response_json=_optional_text(values["response_json"]),
-            argument_events_json=_optional_text(values["argument_events_json"]),
-        )
-    result = replace(result, body_status=status)
-    if result.response_json is not None:
-        result = replace(result, response_json=restore_core_media(connection, result.response_json))
-    try:
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT events_json,original_events_digest,diagnostics_complete,omitted_events,"
-            "expired_at "
-            "FROM model_attempt_diagnostics WHERE attempt_id=?",
-            (result.start.attempt_id,),
-        ).fetchone()
-        if row is None:
-            return replace(result, diagnostics_unavailable=True)
-        events, digest = _text(row[0]), _text(row[1])
-        complete, omitted = _integer(row[2]), _integer(row[3])
-        expired = _optional_number(row[4])
-        if (
-            digest != _text(_object(encoded)["diagnostic_events_digest"])
-            or complete != int(result.diagnostics_complete)
-            or omitted != result.omitted_events
-            or (expired is None and retention.diagnostic_events_digest(events) != digest)
-            or (expired is not None and events != "[]")
-        ):
-            raise StorageError("模型诊断材料不匹配。", code="invalid_diagnostics")
-        return replace(result, diagnostic_events_json=events, diagnostics_expired_at=expired)
-    except (sqlite3.Error, StorageError) as error:
-        _logger.warning(
-            "模型诊断不可读取；保留权威响应及原始参数。",
-            extra={"attempt_id": result.start.attempt_id, "error_type": type(error).__name__},
-        )
-        return replace(result, diagnostics_unavailable=True)
-
-
-def _mapping(value: object) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise StorageError("公开模型材料结构损坏。", code="invalid_record")
-    return _Fields(cast(Mapping[str, object], value))
-
-
-def _wire_media(
-    connection: sqlite3.Connection,
-    value: object,
-    media: set[str],
-    *,
-    restore: bool,
-) -> object:
-    """只在编译器明确的媒体槽位更换字符串，正文和工具内容不按模式猜测。"""
-    part = _mapping(value)
-    result = dict(part)
-    if part.get("type") == "image_url":
-        image = _mapping(part["image_url"])
-        result["image_url"] = {
-            **image,
-            "url": _media_slot(connection, image["url"], media, restore=restore, data_uri=True),
-        }
-    elif part.get("type") == "input_image":
-        result["image_url"] = _media_slot(
-            connection, part["image_url"], media, restore=restore, data_uri=True
-        )
-    elif part.get("type") == "input_audio":
-        audio = _mapping(part["input_audio"])
-        result["input_audio"] = {
-            **audio,
-            "data": _media_slot(connection, audio["data"], media, restore=restore),
-        }
-    return result
-
-
-def _core_media(
-    connection: sqlite3.Connection,
-    value: object,
-    media: set[str],
-    *,
-    restore: bool,
-) -> object:
-    """恢复同库保存的完整原生媒体，缺失或损坏时保留权威错误。"""
-    if isinstance(value, list):
-        return [
-            _core_media(connection, item, media, restore=restore)
-            for item in cast(list[object], value)
-        ]
-    item = _mapping(value)
-    result = dict(item)
-    kind = item.get("type")
-    fields: tuple[str, ...] = ()
-    if kind == "ConversationCheckpoint":
-        fields = ("history", "reminders")
-    elif kind == "ConversationState":
-        fields = ("messages",)
-    elif kind == "ReminderState":
-        fields = ("reminders",)
-    elif kind == "ModelRequest":
-        fields = ("messages", "instructions", "reminders")
-    elif kind == "ModelResponse":
-        fields = ("message",)
-    elif kind in ("Message", "SystemInstruction", "SystemReminder", "ToolResultBlock"):
-        fields = ("content",)
-    elif kind in ("ImageBlock", "AudioBlock"):
-        fields = ("source",)
-    elif kind in ("ImageBytes", "AudioBytes"):
-        data = _mapping(item["data"])
-        if data.get("type") != "bytes":
-            raise StorageError("Core 媒体字节表示损坏。", code="invalid_record")
-        result["data"] = {
-            **data,
-            "base64": _media_slot(connection, data["base64"], media, restore=restore),
-        }
-    for field in fields:
-        result[field] = _core_media(connection, item[field], media, restore=restore)
-    return result
-
-
-def _media_slot(
-    connection: sqlite3.Connection,
-    value: object,
-    media: set[str],
-    *,
-    restore: bool,
-    data_uri: bool = False,
-) -> object:
-    """引用格式仅出现于原字符串槽位，不占用工具 JSON 的命名空间。"""
-    if restore and isinstance(value, Mapping):
-        # Mapping 的参数尚未经过校验，先保留 object 边界再逐字段解码。
-        reference = _mapping(cast(object, value))
-        media_id = _text(reference["purrcept_media_id"])
-        row: tuple[object, ...] | None = connection.execute(
-            "SELECT content FROM media WHERE media_id=?", (media_id,)
-        ).fetchone()
-        if row is None or not isinstance(row[0], bytes):
-            raise StorageError("模型引用媒体缺失。", code="invalid_record")
-        if hashlib.sha256(row[0]).hexdigest() != media_id:
-            raise StorageError("模型媒体摘要不符。", code="invalid_record")
-        return _text(reference["prefix"]) + base64.b64encode(row[0]).decode("ascii")
-    original = _text(value)
-    if restore:
-        return original
-    prefix, encoded = "", original
-    if data_uri:
-        header, separator, body = original.partition(",")
-        if not separator or not header.startswith("data:") or not header.endswith(";base64"):
-            return original
-        prefix, encoded = header + separator, body
-    try:
-        content = base64.b64decode(encoded, validate=True)
-    except ValueError:
-        if data_uri:
-            # 不可解码的 URL 尚不是已取得像素；保留原 URL 供 SDK 自己判断。
-            return original
-        raise StorageError(
-            "已取得音频或 Core 媒体不是有效 base64。", code="invalid_record"
-        ) from None
-    if base64.b64encode(content).decode("ascii") != encoded:
-        if data_uri:
-            # URL 原文可能采用其他表达方式。仅缩为可无损还原的规范表示，
-            # 不通过重新编码改变实际模型输入。
-            return original
-        raise StorageError("Core 媒体编码不是规范 base64。", code="invalid_record")
-    media_id = hashlib.sha256(content).hexdigest()
-    existing: tuple[object, ...] | None = connection.execute(
-        "SELECT content FROM media WHERE media_id=?", (media_id,)
-    ).fetchone()
-    if existing is None:
-        connection.execute("INSERT INTO media VALUES (?, ?)", (media_id, content))
-    elif existing != (content,):
-        raise StorageError("已保存媒体与内容摘要不符。", code="invalid_record")
-    media.add(media_id)
-    return {"purrcept_media_id": media_id, "prefix": prefix}
-
-
-def _object(encoded: str) -> Mapping[str, object]:
-    value = _load_json(encoded)
-    if not isinstance(value, dict):
-        raise StorageError("模型材料对象损坏。", code="invalid_record")
-    return _Fields(cast(dict[str, object], value))
-
-
-def _load_json(encoded: str) -> object:
-    """持久化 JSON 是独立信任边界，拒绝非有限数字及损坏结构。"""
-    try:
-        value: object = json.loads(
-            encoded, parse_constant=_reject_constant, parse_float=_finite_float
-        )
-    except (ValueError, TypeError, RecursionError) as error:
-        raise StorageError("模型材料 JSON 损坏。", code="invalid_record") from error
-    return value
-
-
-def _reject_constant(value: str) -> object:
-    raise ValueError(f"非标准 JSON 常量：{value}")
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("模型 JSON 数字必须有限。")
-    return number
-
-
-class _Fields(dict[str, object]):
-    """持久化读取将缺字段转换为明确损坏，而不是泄漏无上下文 KeyError。"""
-
-    def __missing__(self, key: str) -> object:
-        raise StorageError(f"模型材料缺少字段：{key}", code="invalid_record")
-
-
-_text = as_text
-
-
-def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise StorageError("模型材料数字损坏。", code="invalid_record")
-    return float(value)
-
-
-def _integer(value: object) -> int:
-    return as_int(value, "模型材料整数损坏。", minimum=None)
-
-
-def _optional_number(value: object) -> float | None:
-    return None if value is None else _number(value)
-
-
-_optional_text = as_opt_text
-
-
-def _strings(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise StorageError("模型引用列表损坏。", code="invalid_record")
-    return tuple(_text(item) for item in cast(list[object], value))
-
-
 def decode_request(encoded: str) -> RequestEvidence:
-    """重建逻辑身份与冻结材料，不解码为可执行请求或客户端。
-
-    Args:
-        encoded: 数据库保存的一份完整 RequestEvidence JSON。
-
-    Returns:
-        可重建的完整逻辑请求材料。
-
-    Raises:
-        StorageError: 模型请求种类损坏。
-    """
+    """将数据库保存的 ``evidence_json`` 解码为 ``RequestEvidence``。"""
     row = _object(encoded)
     scope = _object(encode(row["scope"]))
     kind = row["kind"]
     if kind not in ("generation", "decision"):
         raise StorageError("模型请求种类损坏。", code="invalid_record")
     return RequestEvidence(
-        _text(row["request_id"]),
+        as_text(row["request_id"]),
         RequestScope(
-            _text(scope["owner_id"]),
-            _text(scope["turn_id"]),
+            as_text(scope["owner_id"]),
+            as_text(scope["turn_id"]),
             _strings(scope["input_ids"]),
             _strings(scope["material_refs"]),
         ),
         kind,
-        _text(row["model"]),
-        _optional_text(row["materials_json"]),
-        _text(row["compiler"]),
-        _integer(row["attempts"]),
-        _number(row["attempt_seconds"]),
-        _number(row["total_seconds"]),
-        _optional_text(row["capacity_json"]),
+        as_text(row["model"]),
+        as_opt_text(row["materials_json"]),
+        as_text(row["compiler"]),
+        as_int(row["attempts"], minimum=None),
+        as_float(row["attempt_seconds"]),
+        as_float(row["total_seconds"]),
+        as_opt_text(row["capacity_json"]),
     )
 
 
 def decode_start(encoded: str) -> AttemptStart:
-    """重建已保存开始身份，单调截止只用于本次宿主的诊断。
-
-    Args:
-        encoded: 数据库保存的一份完整 AttemptStart JSON。
-
-    Returns:
-        该次真实尝试的开始事实。
-    """
+    """将数据库保存的 ``start_json`` 解码为 ``AttemptStart``。"""
     row = _object(encoded)
     return AttemptStart(
-        _text(row["request_id"]),
-        _text(row["attempt_id"]),
-        _integer(row["sequence"]),
-        _number(row["deadline"]),
+        as_text(row["request_id"]),
+        as_text(row["attempt_id"]),
+        as_int(row["sequence"], minimum=None),
+        as_float(row["deadline"]),
     )
 
 
 def decode_attempt(encoded: str) -> AttemptEvidence:
-    """重建一项独立结果。
-
-    Args:
-        encoded: 数据库保存的一份完整 AttemptEvidence JSON。
-
-    Returns:
-        该次尝试实际响应或失败的不可变证据。
-
-    Raises:
-        StorageError: 模型尝试结果损坏；诊断覆盖标记损坏。
-
-    Note:
-        不将失败诊断转换成可执行助手响应。
-    """
+    """将数据库保存的尝试元数据解码为 ``AttemptEvidence``（含 ``FailureEvidence.message``）。"""
     row = _object(encoded)
     state = row["state"]
     if state not in ("succeeded", "failed", "timed_out", "cancelled", "interrupted"):
@@ -1340,11 +1070,12 @@ def decode_attempt(encoded: str) -> AttemptEvidence:
     if row["failure"] is not None:
         item = _object(encode(row["failure"]))
         failure = FailureEvidence(
-            _text(item["error_type"]),
-            _text(item["category"]),
-            None if item["status_code"] is None else _integer(item["status_code"]),
-            _optional_text(item["provider_code"]),
-            _optional_number(item["retry_after_seconds"]),
+            as_text(item["error_type"]),
+            as_text(item["category"]),
+            None if item["status_code"] is None else as_int(item["status_code"], minimum=None),
+            as_opt_text(item["provider_code"]),
+            as_opt_float(item["retry_after_seconds"]),
+            as_opt_text(item.get("message")),
         )
     complete = row["diagnostics_complete"]
     unavailable = row["diagnostics_unavailable"]
@@ -1353,14 +1084,14 @@ def decode_attempt(encoded: str) -> AttemptEvidence:
     return AttemptEvidence(
         decode_start(encode(row["start"])),
         state,
-        _optional_text(row["response_json"]),
+        as_opt_text(row["response_json"]),
         failure,
-        _optional_text(row["argument_events_json"]),
-        _text(row["diagnostic_events_json"]),
+        as_opt_text(row["argument_events_json"]),
+        as_text(row["diagnostic_events_json"]),
         complete,
-        _integer(row["omitted_events"]),
-        _optional_number(row["retry_wait_seconds"]),
-        _optional_number(row["diagnostics_expired_at"]),
+        as_int(row["omitted_events"], minimum=None),
+        as_opt_float(row["retry_wait_seconds"]),
+        as_opt_float(row["diagnostics_expired_at"]),
         unavailable,
-        usage_json=_optional_text(row.get("usage_json")),
+        usage_json=as_opt_text(row.get("usage_json")),
     )

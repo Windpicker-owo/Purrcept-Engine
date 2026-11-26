@@ -1,7 +1,13 @@
-"""验证冻结格式16的原子迁移，以及不再支持的旧格式拒绝边界。
+"""验证 v16/v18 -> v19 安全 Copy-Compact 迁移与不支持旧格式的拒绝边界。
 
-DDL 样本独立于当前模式。升级保留模型正文及行为评审，删除旧认识与记忆整理责任，原业务事实、
-媒体和结果保持可读。完整检查或后置解码失败必须回滚模式、版本和恢复事实。
+严禁使用 ``connection.backup()``。迁移验证覆盖：
+- 剥离检查点中 O(N^2) 传递摘要 metadata['evidence']；
+- 导出保留媒体到外部 ``media/`` 目录并固定贴纸与手机头像；
+- 映射旧 12 态活动到 6 态；
+- 保留人工审查链接与评价（human_feedback_links + human_feedback）；
+- 丢弃全部自动反思/行为评审/墓碑膨胀表与触发器；
+- 升级后自动启用 WAL + auto_vacuum=INCREMENTAL 且文件大幅瘦身；
+- 失败或不支持版本绝不篡改原文件。
 """
 
 from __future__ import annotations
@@ -9,234 +15,337 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
 
-from purrcept_engine.domain.evidence.models import (
-    BehaviorConclusion,
-    EvidenceSlice,
-    EvidenceSnapshot,
-    FinishSubmission,
-    ObservationScope,
-    ReflectionBatch,
-    ReflectionReceipt,
-    Review,
-    SupervisionNotice,
-)
+from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.models import RequestEvidence, RequestScope
 from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite import archive
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.serialization import encode
 
 
-def old_database(path: Path) -> tuple[RequestEvidence, str]:
-    """用冻结DDL和明确原件生成隔离的格式16样本。"""
+def _build_legacy_db(path: Path, *, version: int = 16) -> dict[str, str]:
+    """用冻结 v16 DDL 构造含历史膨胀数据、媒体、活动、人工评价和摘要检查点的旧库样本。"""
     statements = json.loads(
         (Path(__file__).parent / "fixtures/schema_v16.json").read_text(encoding="utf-8")
     )
+    now = time.time()
     request = RequestEvidence(
-        "original",
-        RequestScope("foreground", "turn"),
+        "legacy-req",
+        RequestScope("foreground", "turn-1"),
         "generation",
-        "test",
-        '{"payload":{}}',
-        "original-compiler",
+        "openai/legacy",
+        '{"payload":{"messages":[{"role":"user","content":"hi"}]}}',
+        "legacy-compiler",
         1,
         10,
         10,
     )
-    media = hashlib.sha256(b"original-media").hexdigest()
-    snapshot = EvidenceSnapshot(
-        evidence_id="fact",
+    sticker_bytes = b"\x89PNG\r\n\x1a\nsticker-bytes-payload"
+    sticker_mid = hashlib.sha256(sticker_bytes).hexdigest()
+    avatar_bytes = b"\x89PNG\r\n\x1a\navatar-bytes-payload"
+    avatar_mid = hashlib.sha256(avatar_bytes).hexdigest()
+    session_bytes = b"\x89PNG\r\n\x1a\nsession-image-payload"
+    session_mid = hashlib.sha256(session_bytes).hexdigest()
+
+    bloated_checkpoint: dict[str, object] = {
+        "type": "ConversationCheckpoint",
+        "history": {
+            "type": "ConversationState",
+            "messages": [
+                {
+                    "type": "Message",
+                    "role": "user",
+                    "content": [
+                        {"type": "TextBlock", "text": "旧摘要正文"},
+                        {
+                            "type": "ImageBlock",
+                            "source": {
+                                "type": "ImageBytes",
+                                "media_type": "image/png",
+                                "data": {
+                                    "type": "bytes",
+                                    "base64": {
+                                        "purrcept_media_id": session_mid,
+                                        "prefix": "",
+                                    },
+                                },
+                            },
+                        },
+                    ],
+                    "metadata": {
+                        "evidence": [
+                            "summary:cov-latest",
+                            "summary:cov-parent",
+                            "summary:cov-grandparent",
+                            *(f"input-old-{i}" for i in range(500)),
+                        ]
+                    },
+                },
+                {
+                    "type": "Message",
+                    "role": "assistant",
+                    "content": [{"type": "TextBlock", "text": "收到"}],
+                },
+            ],
+            "continuation": None,
+            "turn_index": 1,
+            "turn_boundaries": [2],
+        },
+        "reminders": {"type": "ReminderState", "reminders": []},
+    }
+
+    hf_snapshot = EvidenceSnapshot(
+        evidence_id="human-feedback:rev-1",
         version=1,
-        kind="test",
-        text="原始事实。",
-        source_json="{}",
-        occurred_at=1,
+        kind="human_feedback",
+        text='{"source":"human_feedback","rating":"bad","comment":"保留这条人工评价"}',
+        source_json='{"source":"human_feedback","request_id":"rev-1","rating":"bad","comment":"保留这条人工评价"}',
+        occurred_at=now - 10,
     )
-    with sqlite3.connect(path) as connection:
+    fact_snapshot = EvidenceSnapshot(
+        evidence_id="fact-doc",
+        version=1,
+        kind="document",
+        text="需要保留的文档事实。",
+        source_json="{}",
+        occurred_at=now - 20,
+    )
+    redundant_input_snapshot = EvidenceSnapshot(
+        evidence_id="inp-1",
+        version=1,
+        kind="input",
+        text="重复输入副本，迁移时应跳过。",
+        source_json="{}",
+        occurred_at=now - 30,
+    )
+
+    with sqlite3.connect(path) as conn:
         for statement in statements:
-            connection.execute(statement)
-        connection.execute("PRAGMA application_id=0x50555245")
-        connection.execute("PRAGMA user_version=16")
-        connection.execute("INSERT INTO media VALUES(?,?)", (media, b"original-media"))
-        archive.put(
-            connection,
-            "request",
-            request.request_id,
-            request.materials_json or "",
-            encode(request),
-            1.0,
+            conn.execute(statement)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS human_feedback_links ("
+            "evidence_id TEXT NOT NULL, version INTEGER NOT NULL, "
+            "target_kind TEXT NOT NULL, target_id TEXT NOT NULL, created_at REAL NOT NULL, "
+            "PRIMARY KEY(evidence_id, version))"
         )
-        connection.execute(
-            "INSERT INTO model_requests VALUES(?,?,'succeeded',1,2)",
-            (request.request_id, encode(request)),
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS stickers ("
+            "sticker_id TEXT PRIMARY KEY, tag TEXT NOT NULL UNIQUE, media_id TEXT NOT NULL, "
+            "media_type TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, created_at REAL NOT NULL)"
         )
-        connection.execute(
-            "INSERT INTO knowledge_evidence VALUES('fact',1,?,1,1)", (snapshot.model_dump_json(),)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS phone_profile ("
+            "plugin TEXT PRIMARY KEY, media_id TEXT, media_type TEXT, revision INTEGER NOT NULL)"
         )
-        fragment = EvidenceSlice(
-            slice_ref="old-source", evidence_id="fact", version=1, start=0, end=len(snapshot.text)
+        conn.execute("PRAGMA application_id=0x50555245")
+        conn.execute(f"PRAGMA user_version={version}")
+
+        # 写入真实媒体和大量垃圾 model_bodies（模拟 GB 级膨胀表）
+        conn.executemany(
+            "INSERT INTO media VALUES(?,?)",
+            [
+                (sticker_mid, sticker_bytes),
+                (avatar_mid, avatar_bytes),
+                (session_mid, session_bytes),
+            ],
         )
-        connection.execute(
-            "INSERT INTO knowledge_slices VALUES('old-source','fact',1,?)",
-            (fragment.model_dump_json(),),
+        conn.execute(
+            "INSERT INTO stickers VALUES('stk-1','猫猫',?,'image/png','dig-1',?)",
+            (sticker_mid, now),
         )
-        patch = {"id": "old-memory", "content": "旧认识。", "sources": ["old-source"]}
-        connection.execute(
-            "INSERT INTO memories VALUES('old-memory',1,?,1,NULL)", (json.dumps(patch),)
+        conn.execute(
+            "INSERT INTO phone_profile VALUES('phone',?,'image/png',1)",
+            (avatar_mid,),
         )
-        connection.execute("INSERT INTO memory_sources VALUES('old-memory',1,'old-source')")
-        connection.execute(
-            "INSERT INTO knowledge_cursors VALUES('old-memory-cursor','old-memory',1,0,8000,"
-            "'memory')"
+        conn.execute(
+            "INSERT INTO subject_sessions VALUES('foreground',5,?,NULL)",
+            (json.dumps(bloated_checkpoint, ensure_ascii=False),),
         )
-        conclusion = BehaviorConclusion(
-            decision="no_intervention", conclusion="保留行为评审。", evidence=(fragment.slice_ref,)
+        conn.execute("INSERT INTO session_media VALUES('foreground',?)", (session_mid,))
+        conn.execute(
+            "INSERT INTO inputs VALUES('inp-1','console','acc','room','message','ev-1',NULL,NULL,"
+            "'hello','2026-10-12T08:00:00+00:00','2026-10-12T08:00:01+00:00',5,'{}',NULL,'fp-1')"
         )
-        receipt = ReflectionReceipt(
-            batch_id="kept-batch",
-            version=1,
-            completed_at=1.0,
-            submission=FinishSubmission(
-                reviews=(
-                    Review(
-                        issue="已核对",
-                        evidence=(fragment.slice_ref,),
-                        conclusion="无需干预。",
-                        reason="原文支持。",
-                    ),
-                ),
-                deferred=(),
-                findings=(),
-                behavior=conclusion,
-            ),
+        conn.execute(
+            "INSERT INTO actions VALUES("
+            "'act-1','cat','pass','completed',?,?, '', NULL, NULL, 'inp-1')",
+            (now - 50, now - 49),
         )
-        legacy = receipt.model_dump(mode="json")
-        legacy["written"] = []
-        legacy["submission"]["abandoned_writes"] = []
-        legacy["submission"]["reviews"][0]["memory_decision"] = "no_change"
-        batch = ReflectionBatch(
-            batch_id="kept-batch",
-            version=1,
-            required_slice_refs=(fragment.slice_ref,),
-            purpose="behavior",
-            state="completed",
+        conn.execute(
+            "INSERT INTO model_requests VALUES(?,?,'succeeded',?,?)",
+            (request.request_id, encode(request), now - 100, now - 99),
         )
-        payload = batch.model_dump(mode="json")
-        payload["receipt"] = legacy
-        connection.execute(
-            "INSERT INTO reflection_batches VALUES('kept-batch',1,?,'completed',?)",
-            (json.dumps(payload), json.dumps(legacy)),
-        )
-        connection.execute(
-            "INSERT INTO behavior_reviews VALUES('kept-batch',1,?,1)",
-            (conclusion.model_dump_json(),),
-        )
-        notice = SupervisionNotice(
-            id="kept-notice",
-            issue="真实意见",
-            suggestion="核对再行动。",
-            evidence=(fragment.slice_ref,),
-            scope=ObservationScope(adapter_id="test"),
-            expected_change="核对实际事实",
-        )
-        connection.execute(
-            "INSERT INTO knowledge_supervision VALUES('kept-notice',?,'open',NULL,1)",
-            (notice.model_dump_json(),),
-        )
-        connection.execute("INSERT INTO pending_knowledge VALUES('fact',1,1,'pending',NULL)")
-        for purpose in ("memory", "behavior"):
-            connection.execute(
-                "INSERT INTO analysis_work(purpose,evidence_id,version,state,queued_at) "
-                "VALUES(?,'fact',1,'pending',1)",
-                (purpose,),
+        for idx in range(25):
+            conn.execute(
+                "INSERT INTO model_bodies(kind,id,content_json,digest,original_bytes,"
+                "record_digest,summary,created_at,expired_at,expired_reason) "
+                "VALUES('request',?,?,'dead-digest',?,'rec-dig','summary',?,?, 'expired')",
+                (f"bloat-{idx}", "X" * 20_000, 20_000, now - 500, now - 400),
             )
-    return request, media
+        conn.execute(
+            "INSERT INTO activities VALUES('actv-1','demo','目标','budget_exhausted',1,1,"
+            "100,100,NULL,0,0,0,'cmd-1','{}',NULL,?,?,1)",
+            (now - 60, now - 50),
+        )
+        conn.execute(
+            "INSERT INTO knowledge_evidence VALUES('human-feedback:rev-1',1,?,1,?)",
+            (hf_snapshot.model_dump_json(), now - 10),
+        )
+        conn.execute(
+            "INSERT INTO human_feedback_links VALUES('human-feedback:rev-1',1,'action','act-1',?)",
+            (now - 10,),
+        )
+        conn.execute(
+            "INSERT INTO knowledge_evidence VALUES('fact-doc',1,?,1,?)",
+            (fact_snapshot.model_dump_json(), now - 20),
+        )
+        conn.execute(
+            "INSERT INTO knowledge_evidence VALUES('inp-1',1,?,1,?)",
+            (redundant_input_snapshot.model_dump_json(), now - 30),
+        )
+        conn.execute(
+            "INSERT INTO feedback_deliveries VALUES('supervision','sup-1','{}',?,NULL)",
+            (now - 15,),
+        )
+        conn.execute(
+            "INSERT INTO feedback_deliveries VALUES('human_feedback','human-feedback:rev-1',"
+            '\'{"rating":"bad"}\',?,NULL)',
+            (now - 10,),
+        )
+        conn.execute("INSERT INTO behavior_reviews VALUES('b-1',1,'{}',1)")
+        conn.execute("INSERT INTO pending_knowledge VALUES('fact-doc',1,1,'pending',NULL)")
+
+    return {
+        "request_id": request.request_id,
+        "sticker_mid": sticker_mid,
+        "avatar_mid": avatar_mid,
+        "session_mid": session_mid,
+    }
 
 
-def dump(path: Path) -> tuple[str, ...]:
-    """比较实际模式和记录，拒绝时不能留下新表或部分恢复写入。"""
+def _dump(path: Path) -> tuple[str, ...]:
     with sqlite3.connect(path) as connection:
         return tuple(connection.iterdump())
 
 
-async def test_format16_preserves_business_facts_and_separates_analysis_responsibility(
-    tmp_path: Path,
+@pytest.mark.parametrize("legacy_version", [16, 18])
+async def test_copy_compact_migration_compacts_db_exports_media_and_strips_bloat(
+    tmp_path: Path, legacy_version: int
 ) -> None:
     path = tmp_path / "engine.sqlite3"
-    request, media = old_database(path)
+    refs = _build_legacy_db(path, version=legacy_version)
+    size_before = path.stat().st_size
+
     store = await Store.open(path)
     try:
-        actual = await store.get_request(request.request_id)
-        assert actual is not None and actual.request == request
-        assert await store.get_media(media) == b"original-media"
-        fact = await store.evidence.get_evidence("fact")
-        assert fact is not None and fact.text == "原始事实。"
-        kept = await store.evidence.get_reflection("kept-batch", 1)
-        assert kept.receipt is not None and kept.receipt.submission.behavior is not None
-        assert kept.receipt.submission.behavior.conclusion == "保留行为评审。"
-        assert {item.notice.id for item in await store.evidence.pending_supervision()} == {
-            "kept-notice"
-        }
-        for purpose in ("behavior",):
-            assert (await store.feedback.reflection_state(purpose=purpose)).oldest_queued_at == 1
+        # 保留媒体已外置到 <db_dir>/media/，贴纸与头像被固定为 pinned=1。
+        assert await store.get_media(refs["sticker_mid"]) is not None
+        assert await store.get_media(refs["avatar_mid"]) is not None
+        assert await store.get_media(refs["session_mid"]) is not None
+
+        # 业务事实、人工评价与文档快照保留；冗余 input 副本不复制到 evidence_items。
+        req = await store.get_request(refs["request_id"])
+        assert req is not None and req.request.model == "openai/legacy"
+        doc = await store.evidence.get_evidence("fact-doc")
+        assert doc is not None and doc.text == "需要保留的文档事实。"
+        detail = await store.human_feedback.detail("act-1")
+        assert detail is not None and isinstance(detail["feedback"], list)
+        assert len(detail["feedback"]) == 1
+
+        # 旧 12 态 budget_exhausted 正确映射为 6 态 paused。
+        actv = await store.get_activity("actv-1")
+        assert actv is not None and actv.state == "paused"
+
+        # 检查点中的 O(N^2) 传递摘要数组已收敛为 [own] + parent_summary。
+        session = await store.get_session("foreground")
+        assert session.version == 5 and session.checkpoint_json is not None
+        parsed_cp = json.loads(session.checkpoint_json)
+        first_meta = parsed_cp["history"]["messages"][0]["metadata"]
+        assert first_meta["evidence"] == ["summary:cov-latest"]
+        assert first_meta["parent_summary"] == "summary:cov-parent"
     finally:
         await store.close()
-    assert path.with_name(path.name + ".v16-backup").exists()
-    reopened = await Store.open(path)
-    await reopened.close()
-    with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (18,)
-        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        tables = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        assert not {"memories", "memory_sources", "memory_conflicts", "pending_knowledge"} & tables
+
+    backup = path.with_name(f"engine.sqlite3.v{legacy_version}.bak")
+    assert backup.is_file()
+    assert not path.with_name(f"engine.sqlite3.v{legacy_version}-backup").exists()
+    assert not path.with_name("engine.sqlite3.migrating").exists()
+    assert path.stat().st_size < size_before
+
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (19,)
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        triggers = conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()
+        assert triggers == []
+        for removed in (
+            "model_bodies",
+            "retained_body_totals",
+            "storage_statistics",
+            "model_attempt_diagnostics",
+            "summary_dependencies",
+            "behavior_reviews",
+            "analysis_work",
+            "reflection_batches",
+            "knowledge_supervision",
+            "memories",
+            "pending_knowledge",
+            "knowledge_cursors",
+        ):
+            assert removed not in tables
+        # 仅保留非 supervision 的投递，冗余 input 副本不入 evidence_items。
+        assert conn.execute("SELECT kind FROM feedback_deliveries ORDER BY kind").fetchall() == [
+            ("human_feedback",)
+        ]
         assert (
-            connection.execute("SELECT 1 FROM knowledge_cursors WHERE kind='memory'").fetchone()
+            conn.execute("SELECT 1 FROM evidence_items WHERE evidence_id='inp-1'").fetchone()
             is None
         )
-        assert connection.execute("SELECT purpose FROM analysis_work").fetchall() == [("behavior",)]
+        pinned = {r[0]: r[1] for r in conn.execute("SELECT media_id, pinned FROM media").fetchall()}
+        assert pinned[refs["sticker_mid"]] == 1
+        assert pinned[refs["avatar_mid"]] == 1
+        assert pinned[refs["session_mid"]] == 0
 
 
-@pytest.mark.parametrize(
-    "failure", ["missing_reference", "invalid_payload", "invalid_request_kind"]
-)
-async def test_failed_migration_rolls_back_schema_version_and_recovery(
+@pytest.mark.parametrize("failure", ["invalid_payload", "invalid_request_kind"])
+async def test_failed_migration_leaves_legacy_db_untouched_and_cleans_staging(
     tmp_path: Path, failure: str
 ) -> None:
     path = tmp_path / "engine.sqlite3"
-    old_database(path)
-    with sqlite3.connect(path) as connection:
-        if failure == "missing_reference":
-            connection.execute("INSERT INTO model_request_media VALUES('original','missing')")
-        elif failure == "invalid_request_kind":
+    _build_legacy_db(path, version=18)
+    with sqlite3.connect(path) as conn:
+        if failure == "invalid_request_kind":
             payload = json.loads(
-                connection.execute("SELECT evidence_json FROM model_requests").fetchone()[0]
+                conn.execute("SELECT evidence_json FROM model_requests").fetchone()[0]
             )
             payload["kind"] = "invalid"
-            connection.execute("UPDATE model_requests SET evidence_json=?", (json.dumps(payload),))
+            conn.execute("UPDATE model_requests SET evidence_json=?", (json.dumps(payload),))
         else:
-            connection.execute("UPDATE knowledge_evidence SET payload_json='{}'")
-    before = dump(path)
-    with pytest.raises(StorageError):
+            conn.execute("UPDATE knowledge_evidence SET payload_json='{}'")
+    before = _dump(path)
+    with pytest.raises(StorageError) as failed:
         await Store.open(path)
-    assert dump(path) == before
-    with sqlite3.connect(path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+    assert failed.value.code == "invalid_record"
+    assert _dump(path) == before
+    assert not path.with_name("engine.sqlite3.migrating").exists()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (18,)
 
 
 @pytest.mark.parametrize("version", [12, 13, 14, 15, 999])
 async def test_unsupported_format_is_preserved(tmp_path: Path, version: int) -> None:
     path = tmp_path / "engine.sqlite3"
-    old_database(path)
-    with sqlite3.connect(path) as connection:
-        connection.execute(f"PRAGMA user_version={version}")
-    before = dump(path)
+    _build_legacy_db(path, version=16)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"PRAGMA user_version={version}")
+    before = _dump(path)
     with pytest.raises(StorageError) as failed:
         await Store.open(path)
-    assert failed.value.code == "unsupported_format" and dump(path) == before
+    assert failed.value.code == "unsupported_format" and _dump(path) == before

@@ -18,12 +18,13 @@ from typing import Literal
 from uuid import uuid4
 
 from purrcept_engine.domain.execution.catalog import Catalog
-from purrcept_engine.domain.execution.errors import (
+from purrcept_engine.domain.execution.models import (
+    ActionOutcome,
+    ActionRecord,
     ExecutionBusy,
     ExecutionClosed,
     ExecutionLimitError,
 )
-from purrcept_engine.domain.execution.models import ActionOutcome, ActionRecord
 from purrcept_engine.domain.execution.ports import ExecutionJournal
 from purrcept_engine.domain.execution.providers import (
     CallContext,
