@@ -1,4 +1,4 @@
-"""WorkerSession 的执行资源协作；不创建另一份行动资格或权威记录。"""
+"""隔离 Worker 进程的启动、目录分块握手、IPC 帧分发、资源监督与清理。"""
 
 from __future__ import annotations
 
@@ -12,9 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from purrcept_engine.domain.execution.providers import (
-    CallContext,
-)
+from purrcept_engine.domain.execution.providers import CallContext
 from purrcept_engine.infrastructure.execution.protocol import FrameChannel
 from purrcept_engine.infrastructure.execution.state import (
     CapabilityCall,
@@ -29,15 +27,53 @@ if TYPE_CHECKING:
     from purrcept_engine.infrastructure.execution.service import ExecutionService
 
 
+def _split_binding_chunks(action_id: str, text: str, frame_bytes: int) -> list[str]:
+    """按单帧字节上限切分目录 JSON 文本，确保每个 binding_chunk 帧编码后不超限。"""
+    chunks: list[str] = []
+    offset = 0
+    total = len(text)
+    while offset < total:
+        envelope_bytes = len(
+            encode_json(
+                {
+                    "kind": "binding_chunk",
+                    "action_id": action_id,
+                    "index": len(chunks),
+                    "data": "",
+                }
+            )
+        )
+        budget = frame_bytes - envelope_bytes
+        if budget <= 0:
+            raise ActionProtocolError(
+                "行动帧上限过小，无法容纳目录分块信封。", code="frame_too_large"
+            )
+        # 先按剩余字节预算截取，若 JSON 转义或 UTF-8 多字节导致超限再按超额量收缩。
+        size = min(total - offset, budget)
+        while size > 1:
+            encoded_len = len(
+                encode_json(
+                    {
+                        "kind": "binding_chunk",
+                        "action_id": action_id,
+                        "index": len(chunks),
+                        "data": text[offset : offset + size],
+                    }
+                )
+            )
+            if encoded_len <= frame_bytes:
+                break
+            overflow = encoded_len - frame_bytes
+            size = max(1, min(size - 1, size - (overflow + 1) // 2))
+        chunks.append(text[offset : offset + size])
+        offset += size
+    return chunks
+
+
 class WorkerSession:
-    """由执行器构造并独占，借用同一运行状态；资源关闭仍归执行器。"""
+    """由 ``ExecutionService`` 独占的 Worker 会话管理协作者。"""
 
     def __init__(self, runtime: ExecutionService) -> None:
-        """固定唯一执行器借用，不取得额外 Provider、账本或后台任务。
-
-        Args:
-            runtime: 创建此协作者的领域或执行运行实例，不跨实例共享状态。
-        """
         self.runtime = runtime
 
     async def release_worker(
@@ -46,22 +82,7 @@ class WorkerSession:
         action: ScriptAction,
         monitor: asyncio.Task[None] | None,
     ) -> BaseException | None:
-        """逐项收回实际资源，管道错误不能跳过 Job 收尾或抹掉原始失败。
-
-        Args:
-            worker: 当前会话实际拥有的隔离进程资源。
-            action: 本次执行服务接管的冻结脚本或结构化调用。
-            monitor: 观察当前 Worker 资源限制的任务；None 表示尚未创建。
-
-        Returns:
-            当前所有者锁存的原始故障，调用者可据此停止后续派发。 未取得对应记录或素材时返回
-            None；读取故障仍抛出。
-
-        Note:
-            只有确认 Job 已退出才清理宿主持有的临时目录。任何收回失败都保留
-            action 对资源的引用，供关闭状态报告；不重建另一 Worker 或重复关闭
-            可能已经被操作系统复用的 FD。
-        """
+        """按顺序回收读取线程、IPC 通道、Job 进程、监控任务与临时目录，汇总全部回收异常。"""
         errors: list[BaseException] = []
         try:
             if worker.process.poll() is None and action.stop_error is not None:
@@ -75,7 +96,7 @@ class WorkerSession:
             except BaseException as error:
                 errors.append(error)
         try:
-            # terminal 后 reader 已返回；关闭写端的 EOF 让 Worker 接收者退出。
+            # 关闭写端触发 EOF，通知正常结束的 Worker 退出其接收线程。
             await asyncio.to_thread(worker.channel.close)
         except BaseException as error:
             errors.append(error)
@@ -109,15 +130,7 @@ class WorkerSession:
         return None
 
     def launch(self) -> WorkerHandle:
-        """在文件工作线程建立仅本次拥有的目录和管道，Job 创建原子交接句柄。
-
-        Returns:
-            实际创建的隔离进程及其 IPC 与 Job 资源所有权。
-
-        Raises:
-            ValueError: 行动临时目录越过指定根路径。
-            RuntimeError: CPython 未提供真实基础解释器路径。
-        """
+        """创建独立临时目录与匿名 IPC 管道，并在 Windows Job 约束下启动隔离 Worker 进程。"""
         root = self.runtime.scratch_root.resolve()
         root.mkdir(parents=True, exist_ok=True)
         directory = TemporaryDirectory(prefix="action-", dir=root)
@@ -154,7 +167,6 @@ class WorkerSession:
                 inherited_handles=(read_handle, write_handle),
             )
         except BaseException:
-            # 资源取得边界仅清理本次所有权并原样传播，不把启动错误变为空成功。
             for descriptor in descriptors:
                 os.close(descriptor)
             directory.cleanup()
@@ -164,28 +176,19 @@ class WorkerSession:
         return WorkerHandle(process, channel, directory)
 
     def start_reader(self, action: ScriptAction) -> None:
-        """每个 Worker 只有一个真实接收线程，队列容量来自单行动帧数上界。
-
-        Args:
-            action: 本次执行服务接管的冻结脚本或结构化调用。
-
-        Raises:
-            RuntimeError: Worker 尚未接管。
-        """
+        """启动专属管道读取线程，将 Worker 发来的 IPC 帧安全投递到事件循环队列。"""
         worker = action.worker
         if worker is None:
             raise RuntimeError("Worker 尚未接管。")
         loop = asyncio.get_running_loop()
 
         def publish(message: JsonObject | BaseException) -> None:
-            """在所属事件循环公开已完成的结果，线程不直接修改 Future。"""
             try:
                 action.messages.put_nowait(message)
             except asyncio.QueueFull:
                 self.runtime.stop(action, "ProtocolQueueLimit")
 
         def receive() -> None:
-            """持续读取当前 Worker 的有界 IPC 帧，并交回所属事件循环。"""
             try:
                 while True:
                     message = worker.channel.read()
@@ -199,14 +202,7 @@ class WorkerSession:
         worker.reader.start()
 
     async def bootstrap(self, action: ScriptAction) -> None:
-        """完整目录以摘要绑定的 UTF-8 分块交付，不因单帧上限删掉声明。
-
-        Args:
-            action: 本次执行服务接管的冻结脚本或结构化调用。
-
-        Raises:
-            RuntimeError: Worker 尚未接管。
-        """
+        """发送 bootstrap 首帧及带 SHA-256 摘要校验的目录分块帧。"""
         worker = action.worker
         if worker is None:
             raise RuntimeError("Worker 尚未接管。")
@@ -222,26 +218,9 @@ class WorkerSession:
                 ]
             }
         )
-        # ASCII 转义后的信封仍可能比原 UTF-8 大；逐块按真实编码检查，绝不
-        # 直接把 byte 切片当成可解码字符串，也不猜一份目录能装进一帧。
-        text = bindings.decode("utf-8")
-        chunks: list[str] = []
-        while text:
-            low, high = 1, len(text)
-            while low < high:
-                midpoint = (low + high + 1) // 2
-                frame = {
-                    "kind": "binding_chunk",
-                    "action_id": action.action_id,
-                    "index": len(chunks),
-                    "data": text[:midpoint],
-                }
-                if len(encode_json(frame)) <= self.runtime.settings.frame_bytes:
-                    low = midpoint
-                else:
-                    high = midpoint - 1
-            chunks.append(text[:low])
-            text = text[low:]
+        chunks = _split_binding_chunks(
+            action.action_id, bindings.decode("utf-8"), self.runtime.settings.frame_bytes
+        )
         limits = {
             "max_calls": self.runtime.settings.max_calls,
             "source_bytes": self.runtime.settings.source_bytes,
@@ -276,17 +255,7 @@ class WorkerSession:
             )
 
     async def monitor(self, action: ScriptAction) -> None:
-        """监督整个 Job 的总 CPU 与接管起算墙钟。
-
-        Args:
-            action: 本次执行服务接管的冻结脚本或结构化调用。
-
-        Raises:
-            RuntimeError: Worker 尚未接管。
-
-        Note:
-            结束资格先于终止请求。
-        """
+        """周期监督 Worker 墙钟、Job 总 CPU 及退出码，超限或关闭时立即停止行动。"""
         worker = action.worker
         if worker is None:
             raise RuntimeError("Worker 尚未接管。")
@@ -297,8 +266,6 @@ class WorkerSession:
                 self.runtime.stop(action, "WorkerCpuLimit")
             elif self.runtime.closed:
                 self.runtime.stop(action, "ServiceClosed")
-            # Windows 默认单调时钟分辨率可为 15.6ms，10ms 定时器可能提前
-            # 唤醒而热轮询。此等待只限制监督频率，资格仍核验绝对期限和总 CPU。
             await asyncio.sleep(0.02)
         code = worker.process.poll()
         if code == 71:
@@ -309,15 +276,7 @@ class WorkerSession:
             action.stop_error = action.stop_error or "WorkerCpuLimit"
 
     async def frames(self, action: ScriptAction) -> None:
-        """严格关联每次连续调用，先保存准备事实，再进入有界普通/控制队列。
-
-        Args:
-            action: 本次执行服务接管的冻结脚本或结构化调用。
-
-        Raises:
-            ActionProtocolError: 字段不符合冻结 IPC 协议，帧被截断、超限，或通道所有权/I/O
-                失败。
-        """
+        """消费 Worker 发来的调用帧与终态帧，校验协议后登记账本并入队派发。"""
         while True:
             message = await action.messages.get()
             if isinstance(message, BaseException):
@@ -340,8 +299,7 @@ class WorkerSession:
                 raise ActionProtocolError("Worker 调用帧形状错误。")
             sequence = message.get("sequence")
             if (
-                isinstance(sequence, bool)
-                or not isinstance(sequence, int)
+                type(sequence) is not int
                 or sequence != action.sequence + 1
                 or sequence > self.runtime.settings.max_calls
             ):
@@ -376,8 +334,6 @@ class WorkerSession:
                 ),
                 not binding.declaration.control,
             )
-            # 已退出 Worker 的迟到 Provider 仍占用本次全局额度；名额在数据库
-            # 等待前取得，不让多个接收者同时穿过最后一个空位。
             accepted = self.runtime.call_dispatcher.reserve_call(call)
             try:
                 await self.runtime.store.begin_call(
@@ -401,21 +357,7 @@ class WorkerSession:
             self.runtime.call_dispatcher.dispatch()
 
     def terminal(self, message: JsonObject) -> WorkerTerminal:
-        """只保存脚本整体结果。
-
-        Args:
-            message: 已解码的原生协议对象。
-
-        Returns:
-            Worker 报告的终态及协议材料；实际能力事实仍以宿主账本为准。
-
-        Raises:
-            ActionProtocolError: 字段不符合冻结 IPC 协议，帧被截断、超限，或通道所有权/I/O
-                失败。
-
-        Note:
-            真实能力效果只能来自独立 Provider 回执。
-        """
+        """校验 Worker 上报的 completed / failed 终态帧并提取结果、输出与错误。"""
         output = message.get("stdout")
         if (
             not isinstance(output, str)
@@ -429,27 +371,15 @@ class WorkerSession:
             if len(result) > self.runtime.settings.result_bytes:
                 raise ActionProtocolError("Worker 最终结果超过额度。")
             return WorkerTerminal("completed", result.decode("utf-8"), output, None)
-        else:
-            if set(message) != {"kind", "action_id", "error_type", "error", "stdout"}:
-                raise ActionProtocolError("Worker 失败帧形状错误。")
-            error_type, error = message.get("error_type"), message.get("error")
-            if not isinstance(error_type, str) or not error_type or not isinstance(error, str):
-                raise ActionProtocolError("Worker 失败字段类型错误。")
-            return WorkerTerminal("failed", None, output, f"{error_type}: {error}")
+        if set(message) != {"kind", "action_id", "error_type", "error", "stdout"}:
+            raise ActionProtocolError("Worker 失败帧形状错误。")
+        error_type, error = message.get("error_type"), message.get("error")
+        if not isinstance(error_type, str) or not error_type or not isinstance(error, str):
+            raise ActionProtocolError("Worker 失败字段类型错误。")
+        return WorkerTerminal("failed", None, output, f"{error_type}: {error}")
 
     async def deliver(self, call: CapabilityCall, response: JsonObject) -> None:
-        """只向仍接收结果的 Worker 交付。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            response: 当前后端或原生协议实际交付的完整响应。
-
-        Raises:
-            RuntimeError: Worker 交付只能使用真实脚本所有者。
-
-        Note:
-            管道失败不覆盖已入账的真实效果。
-        """
+        """将能力调用结果帧发回仍在运行的 Worker；发送失败时停止该行动。"""
         action = call.action
         if not isinstance(action, ScriptAction):
             raise RuntimeError("Worker 交付只能使用真实脚本所有者。")

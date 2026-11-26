@@ -1,4 +1,4 @@
-"""CallDispatcher 的执行资源协作；不创建另一份行动资格或权威记录。"""
+"""能力调用的排队、来源轮转、目标串行、超时观察与持久化回执调度器。"""
 
 from __future__ import annotations
 
@@ -26,26 +26,13 @@ if TYPE_CHECKING:
 
 
 class CallDispatcher:
-    """由执行器构造并独占，借用同一运行状态；资源关闭仍归执行器。"""
+    """由 ``ExecutionService`` 独占的能力派发协作者，负责普通/控制队列与 Provider 生命周期。"""
 
     def __init__(self, runtime: ExecutionService) -> None:
-        """固定唯一执行器借用，不取得额外 Provider、账本或后台任务。
-
-        Args:
-            runtime: 创建此协作者的领域或执行运行实例，不跨实例共享状态。
-        """
         self.runtime = runtime
 
     def reserve_call(self, call: CapabilityCall) -> bool:
-        """预留等待及实际收尾位置，普通满额不能挤掉宿主登记的控制类别。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-
-        Note:
-            两类都以既有 Worker 数乘每行动调用数限定未完成记录；这不是额外的
-            Provider 并发额度。已结束观察但仍在返回的 Provider 继续占用原位置。
-        """
+        """为普通或控制调用预留独立容量配额，防止普通请求挤占控制通道。"""
         capacity = self.runtime.settings.max_workers * self.runtime.settings.max_calls
         pending = self.runtime.pending_ordinary if call.ordinary else self.runtime.pending_controls
         if pending >= capacity:
@@ -58,11 +45,7 @@ class CallDispatcher:
         return True
 
     def release_call(self, call: CapabilityCall) -> None:
-        """只在未接管失败或真实调用任务结束时归还其分类位置。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-        """
+        """归还已预留的调用名额，并通知结构化调用归还等待者。"""
         self.runtime.pending_calls -= 1
         if call.ordinary:
             self.runtime.pending_ordinary -= 1
@@ -73,14 +56,7 @@ class CallDispatcher:
             released.set_result(None)
 
     def enqueue(self, call: CapabilityCall) -> None:
-        """进入共用队列。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-
-        Note:
-            来源内保持接管次序，控制不进入普通轮转。
-        """
+        """将调用加入普通来源队列或独立控制队列。"""
         if call.ordinary:
             source_id = call.source_id
             if source_id not in self.runtime.ordinary:
@@ -91,7 +67,7 @@ class CallDispatcher:
             self.runtime.controls.append(call)
 
     def dispatch(self) -> None:
-        """普通请求按来源轮转且保留来源内次序，控制请求不等待普通名额。"""
+        """推进队列派发：控制调用优先、普通调用按来源轮转并遵守 target_serial 约束。"""
         if self.runtime.dispatch_timer is not None:
             self.runtime.dispatch_timer.cancel()
             self.runtime.dispatch_timer = None
@@ -151,28 +127,16 @@ class CallDispatcher:
             )
 
     def start_call(self, call: CapabilityCall, *, reserved: bool) -> None:
-        """把已分配名额的调用交给独立所有者，回调在真实结束后归还额度。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            reserved: 是否占用独立控制名额，具体计数由所属所有者维护。
-        """
+        """创建独立执行任务并挂接收尾回调。"""
         task = asyncio.create_task(self.invoke_call(call, reserved=reserved))
         self.runtime.owned_calls.add(task)
         task.add_done_callback(lambda task: self.call_done(task, call))
 
     def call_done(self, task: asyncio.Task[None], call: CapabilityCall) -> None:
-        """内部故障撤销服务派发而保留原始异常，不能让后台任务静默失踪。
-
-        Args:
-            task: 当前所有者创建并负责回收结果的任务。
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-        """
+        """回收已完成调用的名额，并将未预期内部异常上报至执行服务。"""
         self.runtime.owned_calls.discard(task)
         self.release_call(call)
         if task.cancelled() and isinstance(call.action, StructuredAction):
-            # 资格端口自身取消时还未进入 Provider；仍须唤醒已接管行动所有者，
-            # 让原取消沿其持久收尾传播，不能留下永远等待的首版 Future。
             if not call.action.receipt.done():
                 call.action.receipt.cancel()
         if not task.cancelled() and (error := task.exception()) is not None:
@@ -187,18 +151,11 @@ class CallDispatcher:
             self.dispatch()
 
     async def invoke_call(self, call: CapabilityCall, *, reserved: bool) -> None:
-        """持久启动门槛之后再次核验。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            reserved: 是否占用独立控制名额，具体计数由所属所有者维护。
-
-        Raises:
-            BaseExceptionGroup: 未开始回执提交与资格收尾均失败；
-                未知回执提交与迟到真实结果提交均失败。
+        """执行单次能力调用，处理资格核验、超时记 unknown 及迟到结果补录。
 
         Note:
-            超时保留真实任务并独立澄清未知回执。
+            超时后不强行取消已进入 Provider 的任务，先落盘 unknown 回执，再等其真实返回
+            补录最终回执并归还目标占用与并发名额。
         """
         try:
             if not reserved or not self.call_eligible(call):
@@ -212,8 +169,7 @@ class CallDispatcher:
             provider = asyncio.create_task(self.enter_provider(call, implementation))
             ready = call.action.start_ready if isinstance(call.action, StructuredAction) else None
             if ready is not None:
-                # 资格异步核验与实际效果属于不同阶段。未完成资格时超时不生成
-                # unknown；它从未进入 Provider。实际开始后使用收紧后的期限。
+                # 启动前资格核验若超时，尚未进入 Provider，直接记录 not_started。
                 remaining = max(0.0, call.context.deadline - asyncio.get_running_loop().time())
                 qualified, _ = await asyncio.wait(
                     (provider, ready), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
@@ -224,8 +180,6 @@ class CallDispatcher:
                     try:
                         await self.not_started(call, reason="启动资格核验未在期限内完成。")
                     except BaseException as receipt_error:
-                        # 权威失败立即关闭派发，但资格任务的实际取消清理仍归
-                        # 本次调用；不能先归还位置，再遗留一个无所有者 Task。
                         self.runtime.closed = True
                         for owner in self.runtime.actions.values():
                             self.runtime.stop(owner, "ExecutionInternalFailure")
@@ -240,6 +194,7 @@ class CallDispatcher:
                         raise
                     await provider
                     return
+
             remaining = max(0.0, call.context.deadline - asyncio.get_running_loop().time())
             done, _ = await asyncio.wait((provider,), timeout=remaining)
             timed_out = not done
@@ -255,8 +210,6 @@ class CallDispatcher:
                         ),
                     )
                 except BaseException as error:
-                    # 权威提交失败立即阻止新派发，但不能提前归还实际 Provider
-                    # 仍借用的目标和名额。先保留原故障，等真实返回后原样报告。
                     receipt_failure = error
                     self.runtime.closed = True
                     for owner in self.runtime.actions.values():
@@ -289,22 +242,7 @@ class CallDispatcher:
     async def enter_provider(
         self, call: CapabilityCall, implementation: CapabilityImplementation
     ) -> CallOutcome | None:
-        """异步资格与真实 Provider 分界。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            implementation: 本次真实调用绑定的能力实现。
-
-        Returns:
-            实际确认、失败或未知结论，以及可 JSON 化的业务值和原生媒体引用。
-           
-
-        Raises:
-            ValueError: 启动资格必须返回正有限剩余秒数或 None。
-
-        Note:
-            权威故障不能被翻译成业务失败。
-        """
+        """完成可选的异步资格复核后调用真实 Provider，并将 Provider 异常映射为 CallOutcome。"""
         if not self.call_eligible(call):
             return None
         action = call.action
@@ -331,8 +269,7 @@ class CallDispatcher:
                 call.context,
                 deadline=min(call.context.deadline, asyncio.get_running_loop().time() + remaining),
             )
-        # 资格 await 后复核服务、宿主同步门槛与收紧的 deadline。从这里到
-        # invoke 不再交还事件循环，暂停/结束不能夹在旧资格与实际启动之间。
+        # 资格核验 await 之后立即复核资格，确保到 invoke() 之间无事件循环让出。
         if not self.call_eligible(call):
             return None
         call.provider_started = True
@@ -341,25 +278,16 @@ class CallDispatcher:
         try:
             return await implementation.invoke(call.arguments, call.context)
         except asyncio.CancelledError:
-            # 此时实际 Provider 已开始。其自身取消不能证明外部效果撤销。
             return CallOutcome("unknown", None, "CancelledError", "Provider 已取消，效果未确认。")
         except CapabilityInputError as error:
             call.diagnostic_error = error
             return CallOutcome("failed", None, type(error).__name__, str(error))
         except Exception as error:
-            # 只在真实扩展边界保留程序失败；资格/权威异常不进入此翻译范围。
             call.diagnostic_error = error
             return CallOutcome("failed", None, type(error).__name__, str(error))
 
     def call_eligible(self, call: CapabilityCall) -> bool:
-        """脚本已派发后独立运行。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-
-        Note:
-            结构化资格仍在真实 Provider 前复核。
-        """
+        """检查调用在进入 Provider 前是否仍在期限内且未被关闭或撤销。"""
         if (
             self.runtime.closed
             or not call.action.eligible
@@ -380,16 +308,7 @@ class CallDispatcher:
         error_type: str = "CallNotStarted",
         reason: str = "调用在开始前失去资格或期限。",
     ) -> None:
-        """保存未进入 Provider 的事实，再向原观察者交付。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            error_type: 回执中稳定的错误类别，无错误时为 None。 默认 'CallNotStarted'。
-            reason: 供后续核对的明确处置原因。 默认 '调用在开始前失去资格或期限。'。
-
-        Note:
-            不产生未知效果。
-        """
+        """落盘 not_started 回执并交付给结构化等待者或 Worker。"""
         receipt = await self.runtime.store.record_call_result(
             call.context.call_id,
             state="not_started",
@@ -408,19 +327,7 @@ class CallDispatcher:
     async def record(
         self, call: CapabilityCall, outcome: CallOutcome, *, deliver: bool = True
     ) -> None:
-        """原始结果先完整入账。
-
-        Args:
-            call: 当前真实能力或 Core 工具调用的冻结材料。
-            outcome: 此次操作的真实结论，不由期望效果推断成功。
-            deliver: 当前观察是否仍允许把结果交回 Worker，不影响真实回执保存。 默认 True。
-
-        Raises:
-            TypeError: Provider 未返回声明的 CallOutcome。
-
-        Note:
-            交付超限只改变交付结果，不改变效果或自动重做。
-        """
+        """将 Provider 返回的 CallOutcome 写入账本、记录日志并按需交付给调用方。"""
         if not isinstance(outcome, CallOutcome) or outcome.state not in {
             "confirmed",
             "failed",
@@ -436,11 +343,7 @@ class CallDispatcher:
             error=outcome.error,
             media=outcome.media,
         )
-        detail = (
-            f"（{outcome.error}）"
-            if outcome.error and call.diagnostic_error is None
-            else ""
-        )
+        detail = f"（{outcome.error}）" if outcome.error and call.diagnostic_error is None else ""
         logging.getLogger(__name__).log(
             logging.WARNING
             if receipt.state == "unknown"
@@ -471,8 +374,6 @@ class CallDispatcher:
         call.diagnostic_error = None
 
         if isinstance(call.action, StructuredAction):
-            # 结构化观察直接读取已提交事实，没有 IPC 交付上限或虚构 Worker。
-            # 超时已交付首版未知时，迟到回执仅追加原调用，不能复活旧观察。
             if deliver and not call.action.receipt.done():
                 call.action.receipt.set_result(receipt)
             return
@@ -502,8 +403,6 @@ class CallDispatcher:
                 encode_json({"error_type": response["error_type"], "error": response["error"]})
             )
             if error_bytes > self.runtime.settings.call_result_bytes:
-                # 极小配置连错误及身份也不能交付；明确终止并保留原回执，
-                # 不能为了报错再次发送超额度数据，让 Worker 误报协议损坏。
                 self.runtime.stop(
                     call.action, f"ResultDeliveryLimit: call_id={call.context.call_id}"
                 )

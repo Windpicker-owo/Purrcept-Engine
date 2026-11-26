@@ -1,12 +1,8 @@
-"""在创建时即归入独立 Windows Job 的短期进程所有者。
+"""基于 Windows Job Object 的隔离子进程启动与资源监督。
 
-``WindowsProcess.launch`` 先建立 Job 限制，再用 JOB_LIST 原子关联子进程；
-HANDLE_LIST 只交接调用方明确提供的 IPC 句柄。Job 留在宿主，最后一个句柄
-关闭会终止所属进程。本模块不解释脚本、解析 IPC 或保存业务回执。
-
-原生 CPU 限制只计用户态时间；``total_cpu_seconds`` 提供用户态与内核态之和，
-由执行宿主核对总 CPU 预算。提交内存限制拒绝超额分配，不保证进程自动退出；
-资源违规的识别与后续派发撤销仍属于执行宿主和可信 Worker 入口。
+启动时通过 ``PROC_THREAD_ATTRIBUTE_JOB_LIST`` 将子进程原子归入独立 Job，并通过
+``HANDLE_LIST`` 仅移交调用方显式提供的可继承 IPC 句柄。Job 开启 ``KILL_ON_CLOSE``，
+确保宿主异常退出或关闭句柄时自动回收整个子进程树。
 """
 
 from __future__ import annotations
@@ -14,10 +10,11 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import list2cmdline
-from typing import Protocol, Self
+from typing import Protocol, Self, cast
 
 __all__ = ["WindowsLimits", "WindowsProcess"]
 
@@ -40,8 +37,6 @@ _ABORT_WAIT_MS = 5000
 
 
 class _BasicLimits(ctypes.Structure):
-    """winnt.h 的用户时间、标志和指针宽度字段；原生布局由 ctypes 对齐。"""
-
     PerProcessUserTimeLimit: int
     PerJobUserTimeLimit: int
     LimitFlags: int
@@ -65,8 +60,6 @@ class _BasicLimits(ctypes.Structure):
 
 
 class _IoCounters(ctypes.Structure):
-    """IO_COUNTERS 的六个 64 位计数，仅作为扩展限制的原生布局组成。"""
-
     _fields_ = [
         (name, ctypes.c_uint64)
         for name in (
@@ -81,8 +74,6 @@ class _IoCounters(ctypes.Structure):
 
 
 class _ExtendedLimits(ctypes.Structure):
-    """提交内存按 SIZE_T 表示；512 MiB 不代表工作集或 RSS。"""
-
     BasicLimitInformation: _BasicLimits
     ProcessMemoryLimit: int
     JobMemoryLimit: int
@@ -97,8 +88,6 @@ class _ExtendedLimits(ctypes.Structure):
 
 
 class _StartupInfo(ctypes.Structure):
-    """STARTUPINFOW 的固定字段及标准流句柄，不让 Job 句柄进入此结构。"""
-
     cb: int
     dwFlags: int
     hStdInput: int
@@ -127,16 +116,12 @@ class _StartupInfo(ctypes.Structure):
 
 
 class _StartupInfoEx(ctypes.Structure):
-    """扩展属性列表在 CreateProcessW 返回前一直由 launch 持有。"""
-
     StartupInfo: _StartupInfo
     lpAttributeList: int | None
     _fields_ = [("StartupInfo", _StartupInfo), ("lpAttributeList", ctypes.c_void_p)]
 
 
 class _ProcessInfo(ctypes.Structure):
-    """CreateProcessW 交接的两个真实句柄及身份，不能以 PID 替代所有权。"""
-
     hProcess: int | None
     hThread: int | None
     dwProcessId: int
@@ -149,16 +134,12 @@ class _ProcessInfo(ctypes.Structure):
 
 
 class _FileTime(ctypes.Structure):
-    """FILETIME 的两个 32 位部分，组合后以 100 纳秒计量。"""
-
     low: int
     high: int
     _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
 
 
 class _Accounting(ctypes.Structure):
-    """累计 Job 内所有进程的 CPU，包含已退出的 venv 重定向器或解释器。"""
-
     TotalUserTime: int
     TotalKernelTime: int
     ActiveProcesses: int
@@ -174,412 +155,101 @@ class _Accounting(ctypes.Structure):
     ]
 
 
-class _Function(Protocol):
-    """ctypes 函数的装配元数据；具体调用签名由各个原生 API 声明。"""
-
+class _CtypesFunc(Protocol):
     argtypes: tuple[object, ...]
     restype: object
 
 
-class _CreateJob(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, security: None, name: None) -> int | None:
-        """创建当前所有者独占的原生 Job Object。
-
-        Args:
-            security: 原生安全属性；None 使用默认属性。
-            name: 当前声明、字段或协议操作的明确名称。
-        """
-        ...
-
-
-class _SetJob(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, job: int, kind: int, data: object, size: int) -> int:
-        """向已有 Job 写入明确的原生资源限制结构。
-
-        Args:
-            job: 当前所有者创建的 Windows Job Object 句柄。
-            kind: 此业务值所属的稳定种类。
-            data: 当前边界接收的原始协议或媒体内容。
-            size: 当前缓冲区的字节容量。
-        """
-        ...
-
-
-class _QueryJob(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, job: int, kind: int, data: object, size: int, returned: None) -> int:
-        """读取当前 Job 的原生资源事实到给定缓冲。
-
-        Args:
-            job: 当前所有者创建的 Windows Job Object 句柄。
-            kind: 此业务值所属的稳定种类。
-            data: 当前边界接收的原始协议或媒体内容。
-            size: 当前缓冲区的字节容量。
-            returned: 原生 API 返回实际写入长度的输出位置。
-        """
-        ...
-
-
-class _CloseHandle(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, handle: int) -> int:
-        """释放当前所有者已经取得的原生句柄。
-
-        Args:
-            handle: 当前所有者持有的原生句柄。
-        """
-        ...
-
-
-class _InitializeAttributes(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, data: object, count: int, flags: int, size: object) -> int:
-        """为显式进程启动属性分配初始化范围。
-
-        Args:
-            data: 当前边界接收的原始协议或媒体内容。
-            count: 原生缓冲区或句柄数组的有效元素数量。
-            flags: 原生 API 的显式标志位组合。
-            size: 当前缓冲区的字节容量。
-        """
-        ...
-
-
-class _UpdateAttributes(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(
-        self,
-        data: object,
-        flags: int,
-        kind: int,
-        value: object,
-        size: int,
-        previous: None,
-        returned: None,
-    ) -> int:
-        """将明确的可继承句柄等原生属性写入启动结构。
-
-        Args:
-            data: 当前边界接收的原始协议或媒体内容。
-            flags: 原生 API 的显式标志位组合。
-            kind: 此业务值所属的稳定种类。
-            value: 此校验边界接收的原始值，校验失败时保留明确错误。
-            size: 当前缓冲区的字节容量。
-            previous: 调用方持有的先前预设版本，用于拒绝覆盖并发修改。
-            returned: 原生 API 返回实际写入长度的输出位置。
-        """
-        ...
-
-
-class _DeleteAttributes(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, data: object) -> None:
-        """释放当前进程启动属性列表的原生存储。
-
-        Args:
-            data: 当前边界接收的原始协议或媒体内容。
-        """
-        ...
-
-
-class _CreateProcess(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(
-        self,
-        executable: str,
-        command: object,
-        process_security: None,
-        thread_security: None,
-        inherit: bool,
-        flags: int,
-        environment: object,
-        directory: str | None,
-        startup: object,
-        output: object,
-    ) -> int:
-        """按显式命令和启动属性创建隔离子进程。
-
-        Args:
-            executable: 显式配置的外部程序路径，不自动寻找或安装替代程序。
-            command: Windows CreateProcessW 使用的可变原生命令行缓冲。
-            process_security: 原生进程安全属性，此适配层传 None。
-            thread_security: 原生线程安全属性，此适配层传 None。
-            inherit: 是否允许原生句柄继承，仍受显式继承列表限制。
-            flags: 原生 API 的显式标志位组合。
-            environment: 子进程启动的原生环境块。
-            directory: 本次操作使用的明确目录。
-            startup: 已填写的原生启动属性结构。
-            output: 接收原生 API 输出的已分配结构或指针。
-        """
-        ...
-
-
-class _HandleInformation(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, handle: int, flags: object) -> int:
-        """为当前句柄设置明确的继承标志。
-
-        Args:
-            handle: 当前所有者持有的原生句柄。
-            flags: 原生 API 的显式标志位组合。
-        """
-        ...
-
-
-class _IsProcessInJob(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, process: int, job: int, result: object) -> int:
-        """查询实际进程与 Job 的归属关系。
-
-        Args:
-            process: 当前所有者持有的 Windows 进程句柄。
-            job: 当前所有者创建的 Windows Job Object 句柄。
-            result: 接收原生 API 返回结果的已分配结构或指针。
-        """
-        ...
-
-
-class _Wait(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, process: int, milliseconds: int) -> int:
-        """在原生毫秒期限内等待实际进程结束。
-
-        Args:
-            process: 当前所有者持有的 Windows 进程句柄。
-            milliseconds: 原生进程等待的毫秒上限。
-        """
-        ...
-
-
-class _ExitCode(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, process: int, code: object) -> int:
-        """读取实际进程报告的原生退出码。
-
-        Args:
-            process: 当前所有者持有的 Windows 进程句柄。
-            code: 供调用方分类处理的稳定错误码。
-        """
-        ...
-
-
-class _TerminateJob(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, job: int, exit_code: int) -> int:
-        """结束当前 Job 中的实际进程并保留退出码。
-
-        Args:
-            job: 当前所有者创建的 Windows Job Object 句柄。
-            exit_code: 请求终止 Job 时使用的原生退出码。
-        """
-        ...
-
-
-class _ProcessTimes(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(
-        self,
-        process: int,
-        creation: object,
-        exit_time: object,
-        kernel: object,
-        user: object,
-    ) -> int:
-        """取得进程实际 CPU 与创建、退出时间。
-
-        Args:
-            process: 当前所有者持有的 Windows 进程句柄。
-            creation: 接收原生进程创建时间的输出位置。
-            exit_time: 接收原生进程退出时间的输出位置。
-            kernel: 接收进程内核态累计 CPU 时间的输出位置。
-            user: 接收进程用户态累计 CPU 时间的输出位置。
-        """
-        ...
-
-
-class _WindowsDirectory(_Function, Protocol):
-    """限定原生库在此适配层使用的调用形状。
-
-    Note:
-        具体资源由外层驱动创建和关闭；该协议不负责加载库或扩大原生 API 范围。
-    """
-
-    def __call__(self, buffer: object, size: int) -> int:
-        """读取系统实际 Windows 目录到给定缓冲。
-
-        Args:
-            buffer: 本次操作使用的有界缓冲或原生缓冲地址。
-            size: 当前缓冲区的字节容量。
-        """
-        ...
-
-
 class _Kernel32(ctypes.WinDLL):
-    """按 Win32 返回值和显式 argtypes 绑定有限 API，避免 64 位句柄截断。"""
+    """绑定所需的 kernel32 函数并显式配置 64 位句柄签名，避免默认 c_int 截断。"""
 
-    CreateJobObjectW: _CreateJob
-    SetInformationJobObject: _SetJob
-    QueryInformationJobObject: _QueryJob
-    CloseHandle: _CloseHandle
-    InitializeProcThreadAttributeList: _InitializeAttributes
-    UpdateProcThreadAttribute: _UpdateAttributes
-    DeleteProcThreadAttributeList: _DeleteAttributes
-    CreateProcessW: _CreateProcess
-    GetHandleInformation: _HandleInformation
-    IsProcessInJob: _IsProcessInJob
-    WaitForSingleObject: _Wait
-    GetExitCodeProcess: _ExitCode
-    TerminateJobObject: _TerminateJob
-    GetProcessTimes: _ProcessTimes
-    GetWindowsDirectoryW: _WindowsDirectory
+    CreateJobObjectW: Callable[[None, None], int | None]
+    SetInformationJobObject: Callable[[int, int, object, int], int]
+    QueryInformationJobObject: Callable[[int, int, object, int, None], int]
+    CloseHandle: Callable[[int], int]
+    InitializeProcThreadAttributeList: Callable[[object, int, int, object], int]
+    UpdateProcThreadAttribute: Callable[[object, int, int, object, int, None, None], int]
+    DeleteProcThreadAttributeList: Callable[[object], None]
+    CreateProcessW: Callable[
+        [str, object, None, None, bool, int, object, str | None, object, object], int
+    ]
+    GetHandleInformation: Callable[[int, object], int]
+    IsProcessInJob: Callable[[int, int, object], int]
+    WaitForSingleObject: Callable[[int, int], int]
+    GetExitCodeProcess: Callable[[int, object], int]
+    TerminateJobObject: Callable[[int, int], int]
+    GetProcessTimes: Callable[[int, object, object, object, object], int]
+    GetWindowsDirectoryW: Callable[[object, int], int]
+
+
+_KERNEL32_SIGNATURES: tuple[tuple[str, tuple[object, ...], object], ...] = (
+    ("CreateJobObjectW", (ctypes.c_void_p, ctypes.c_wchar_p), ctypes.c_void_p),
+    (
+        "SetInformationJobObject",
+        (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32),
+        ctypes.c_int,
+    ),
+    (
+        "QueryInformationJobObject",
+        (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p),
+        ctypes.c_int,
+    ),
+    ("CloseHandle", (ctypes.c_void_p,), ctypes.c_int),
+    (
+        "InitializeProcThreadAttributeList",
+        (ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p),
+        ctypes.c_int,
+    ),
+    (
+        "UpdateProcThreadAttribute",
+        (
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ),
+        ctypes.c_int,
+    ),
+    ("DeleteProcThreadAttributeList", (ctypes.c_void_p,), None),
+    (
+        "CreateProcessW",
+        (
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ),
+        ctypes.c_int,
+    ),
+    ("GetHandleInformation", (ctypes.c_void_p, ctypes.c_void_p), ctypes.c_int),
+    ("IsProcessInJob", (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p), ctypes.c_int),
+    ("WaitForSingleObject", (ctypes.c_void_p, ctypes.c_uint32), ctypes.c_uint32),
+    ("GetExitCodeProcess", (ctypes.c_void_p, ctypes.c_void_p), ctypes.c_int),
+    ("TerminateJobObject", (ctypes.c_void_p, ctypes.c_uint32), ctypes.c_int),
+    (
+        "GetProcessTimes",
+        (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+        ctypes.c_int,
+    ),
+    ("GetWindowsDirectoryW", (ctypes.c_void_p, ctypes.c_uint32), ctypes.c_uint32),
+)
 
 
 def _kernel32() -> _Kernel32:
-    """为本次所有者建立原生调用声明，不修改进程全局 SDK 或 Registry。"""
     api = _Kernel32("kernel32", use_last_error=True)
-    api.CreateJobObjectW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p)
-    api.CreateJobObjectW.restype = ctypes.c_void_p
-    api.SetInformationJobObject.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-    )
-    api.SetInformationJobObject.restype = ctypes.c_int
-    api.QueryInformationJobObject.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    )
-    api.QueryInformationJobObject.restype = ctypes.c_int
-    api.CloseHandle.argtypes = (ctypes.c_void_p,)
-    api.CloseHandle.restype = ctypes.c_int
-    api.InitializeProcThreadAttributeList.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-    )
-    api.InitializeProcThreadAttributeList.restype = ctypes.c_int
-    api.UpdateProcThreadAttribute.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    )
-    api.UpdateProcThreadAttribute.restype = ctypes.c_int
-    api.DeleteProcThreadAttributeList.argtypes = (ctypes.c_void_p,)
-    api.DeleteProcThreadAttributeList.restype = None
-    api.CreateProcessW.argtypes = (
-        ctypes.c_wchar_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_wchar_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    )
-    api.CreateProcessW.restype = ctypes.c_int
-    api.GetHandleInformation.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-    api.GetHandleInformation.restype = ctypes.c_int
-    api.IsProcessInJob.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-    api.IsProcessInJob.restype = ctypes.c_int
-    api.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
-    api.WaitForSingleObject.restype = ctypes.c_uint32
-    api.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-    api.GetExitCodeProcess.restype = ctypes.c_int
-    api.TerminateJobObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
-    api.TerminateJobObject.restype = ctypes.c_int
-    api.GetProcessTimes.argtypes = (
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    )
-    api.GetProcessTimes.restype = ctypes.c_int
-    api.GetWindowsDirectoryW.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
-    api.GetWindowsDirectoryW.restype = ctypes.c_uint32
+    for name, argtypes, restype in _KERNEL32_SIGNATURES:
+        fn = cast(_CtypesFunc, getattr(api, name))
+        fn.argtypes = argtypes
+        fn.restype = restype
     return api
 
 
@@ -595,7 +265,7 @@ def _close(api: _Kernel32, handle: int) -> None:
 def _configure_job(
     api: _Kernel32, job: int, cpu_ticks: int | None, memory_bytes: int | None
 ) -> None:
-    """创建前落实所有权和所选硬限制，可信设备辅助进程可只选择所有权。"""
+    """配置 Job 的 KILL_ON_CLOSE 及可选的用户态 CPU 与提交内存硬限制。"""
     info = _ExtendedLimits()
     info.BasicLimitInformation.LimitFlags = _KILL_ON_CLOSE
     if cpu_ticks is not None:
@@ -613,15 +283,10 @@ def _configure_job(
 
 
 def _verify_owned_job(api: _Kernel32, job: int) -> None:
-    """只验证可信设备辅助进程的归属，不返回虚假的零 CPU/内存额度。"""
     info = _ExtendedLimits()
     _check(
         api.QueryInformationJobObject(
-            job,
-            _EXTENDED_LIMITS,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-            None,
+            job, _EXTENDED_LIMITS, ctypes.byref(info), ctypes.sizeof(info), None
         )
     )
     if info.BasicLimitInformation.LimitFlags != _KILL_ON_CLOSE:
@@ -629,7 +294,7 @@ def _verify_owned_job(api: _Kernel32, job: int) -> None:
 
 
 def _environment(api: _Kernel32) -> ctypes.Array[ctypes.c_wchar]:
-    """只给解释器系统目录，不把宿主环境中的账号先交给 Worker 再清空。"""
+    """构造仅含 SystemRoot 的最小环境块，避免将宿主凭据传入隔离 Worker。"""
     buffer = ctypes.create_unicode_buffer(32768)
     length = api.GetWindowsDirectoryW(buffer, len(buffer))
     if not length:
@@ -641,19 +306,7 @@ def _environment(api: _Kernel32) -> ctypes.Array[ctypes.c_wchar]:
 
 @dataclass(frozen=True, slots=True)
 class WindowsLimits:
-    """所属 Job 已启用的设置；更严格的上级 Job 限制仍可能先发生。
-
-    Attributes:
-        user_cpu_seconds: 原生进程报告的用户态累计 CPU 秒数。
-        memory_bytes: 此 Worker 允许使用的内存字节上限。
-        kill_on_close: 关闭 Job 句柄时是否结束其仍持有的进程。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        用户态 CPU 与提交内存对本次 Job 累计和其中单进程采用同值。此快照
-        不代表已经验证资源违规后的业务收尾，也不把上级约束误称为本次额度。
-    """
+    """Job Object 当前已生效的用户态 CPU、提交内存与关闭即终止设置。"""
 
     user_cpu_seconds: float
     memory_bytes: int
@@ -661,7 +314,6 @@ class WindowsLimits:
 
 
 def _read_limits(api: _Kernel32, job: int) -> WindowsLimits:
-    """回读有效标志和数值；只写入字段而未启用标志不能算额度成立。"""
     info = _ExtendedLimits()
     _check(
         api.QueryInformationJobObject(
@@ -685,22 +337,9 @@ def _read_limits(api: _Kernel32, job: int) -> WindowsLimits:
 
 
 class WindowsProcess:
-    """独占进程和 Job 的宿主资源所有者，不向 Worker 暴露 Job 句柄。
-
-    调用方须在实际退出后 close；取消 wait 只停止该等待。terminate 终止本次
-    Job，不能用于外部设备进程。启动和资源状态操作由同一宿主所有者串行调用，
-    不支持与 close 并发访问句柄。进程初始就在 Job 内，父进程异常退出也能收回它。
-    """
+    """独占子进程及关联 Windows Job 的宿主资源所有者。"""
 
     def __init__(self, api: _Kernel32, pid: int, process: int, job: int) -> None:
-        """接管 launch 已经确认的真实句柄，构造不再创建操作系统资源。
-
-        Args:
-            api: 当前 Windows 进程使用的显式 Kernel32 调用表。
-            pid: 需要纳入隔离资源约束的原生进程 ID。
-            process: 当前所有者持有的 Windows 进程句柄。
-            job: 当前所有者创建的 Windows Job Object 句柄。
-        """
         self._api = api
         self._pid = pid
         self._process: int | None = process
@@ -721,35 +360,11 @@ class WindowsProcess:
         directory: Path | None = None,
         inherit_environment: bool = False,
     ) -> Self:
-        """不经 shell 创建进程，限制与归属失败时回收本次全部资源。
-
-        Args:
-            command: 子进程使用的明确可执行文件与参数序列。
-            cpu_seconds: 此 Worker 允许使用的 CPU 秒数上限。 默认 15.0。
-            memory_bytes: 此 Worker 允许使用的内存字节上限。
-            inherited_handles: 子进程启动时唯一允许继承的原生句柄集合。 默认不附加此类条目。
-            standard_handles: 显式标准输入、输出、错误句柄，必须都在继承列表中。
-            directory: 子进程的绝对工作目录；None 沿用宿主目录。
-            inherit_environment: 可信宿主命令可显式继承环境；隔离 Worker 保持默认 False。
-
-        Returns:
-            已验证 Job 归属并独占主进程及 Job 句柄的所有者。
-
-        Raises:
-            ValueError: 标准流不在继承列表中、目录不是绝对路径，或继承句柄未标记为可继承。
-            ctypes.WinError: 参数、材料或当前状态不满足此入口的约束。
-            OSError: 典型拒绝原因：Job 回读额度与请求不一致；CreateProcessW
-                未返回完整进程所有权；新进程未归入指定 Job，拒绝采用；
-                启动失败后的进程终止尚未确认。
-            BaseExceptionGroup: 进程启动失败且资源回收失败。
+        """创建归属于独立 Job 的受限子进程，任一步骤失败时自动回收进程与全部句柄。
 
         Note:
-            executable 必须是绝对路径。明确传入的句柄须已经标记为可继承；本入口
-            不临时扩大其他句柄的继承资格。默认环境只包含操作系统给出的 SystemRoot。
-            标准流、目录和环境只影响本次创建，不修改宿主全局状态。
-            原生失败传播 OSError；清理同时失败时汇总原始异常，不伪报成功。
-            两项额度同时为 None 时只取得可信宿主能力进程的完整进程树所有权。
-            隔离行动 Worker 启动始终传入已校验正额度，不能通过此选择取消 Worker 限制。
+            ``cpu_seconds`` 与 ``memory_bytes`` 同时为 None 时，仅启用 ``KILL_ON_CLOSE``
+            管理辅助进程树所有权；隔离行动 Worker 始终传入显式正数配额。
         """
         cpu_ticks = _validate_launch(command, cpu_seconds, memory_bytes, inherited_handles)
         if standard_handles is not None and (
@@ -767,6 +382,7 @@ class WindowsProcess:
             raise ValueError("子进程工作目录必须是绝对路径。")
         if type(inherit_environment) is not bool:
             raise ValueError("inherit_environment 必须是布尔值。")
+
         api = _kernel32()
         for handle in inherited_handles:
             flags = ctypes.c_uint32()
@@ -791,7 +407,6 @@ class WindowsProcess:
                     raise OSError("Job 回读额度与请求不一致。")
             environment = None if inherit_environment else _environment(api)
 
-            # Initialize 的第一次失败仅用于取得必需字节数，不是可忽略的设置失败。
             attribute_size = ctypes.c_size_t()
             attribute_count = 1 + bool(inherited_handles)
             initialized = api.InitializeProcThreadAttributeList(
@@ -812,7 +427,7 @@ class WindowsProcess:
                         attributes, 0, _JOB_LIST, jobs, ctypes.sizeof(jobs), None, None
                     )
                 )
-                # 两个数组都保持存活至 CreateProcessW 返回；Job 本身不在继承列表中。
+                # 句柄数组须存活至 CreateProcessW 返回；Job 本身不放入继承列表。
                 handles = (ctypes.c_void_p * len(inherited_handles))(*inherited_handles)
                 if inherited_handles:
                     _check(
@@ -823,7 +438,6 @@ class WindowsProcess:
                 startup = _StartupInfoEx()
                 startup.StartupInfo.cb = ctypes.sizeof(startup)
                 if standard_handles is not None:
-                    # STARTF_USESTDHANDLES 只接入显式管道，不能继承宿主终端或 IPC。
                     startup.StartupInfo.dwFlags = 0x00000100
                     (
                         startup.StartupInfo.hStdInput,
@@ -849,8 +463,7 @@ class WindowsProcess:
             finally:
                 api.DeleteProcThreadAttributeList(attributes)
 
-            process = process_info.hProcess
-            thread = process_info.hThread
+            process, thread = process_info.hProcess, process_info.hThread
             if process is None or thread is None:
                 raise OSError("CreateProcessW 未返回完整进程所有权。")
             belongs = ctypes.c_int()
@@ -862,16 +475,12 @@ class WindowsProcess:
             return cls(api, process_info.dwProcessId, process, job)
         except BaseException as error:
             cleanup_errors: list[BaseException] = []
-            # 原子 JOB_LIST 保证已创建的进程在此 Job 内。关闭最后 Job 句柄
-            # 先请求终止，再等待进程实际退出，避免仅关闭进程句柄留下运行者。
             try:
                 _close(api, job)
             except OSError as cleanup_error:
                 cleanup_errors.append(cleanup_error)
             if process_info.hProcess is not None:
                 try:
-                    # 原生清理失败不能让启动失败路径无限阻塞宿主。结束确认失败
-                    # 与原始启动异常共同报告，不能把请求终止冒充已经退出。
                     status = api.WaitForSingleObject(process_info.hProcess, _ABORT_WAIT_MS)
                     if status == _WAIT_FAILED:
                         raise ctypes.WinError(ctypes.get_last_error())
@@ -893,37 +502,18 @@ class WindowsProcess:
 
     @property
     def pid(self) -> int:
-        """返回本次创建身份。
-
-        Note:
-            资源处置始终使用原始句柄，避免 PID 重用。
-        """
+        """返回子进程 PID。"""
         return self._pid
 
     @property
     def process_handle(self) -> int:
-        """借出只在 close 前有效的原始句柄。
-
-        Raises:
-            RuntimeError: 进程所有者已经关闭。
-
-        Note:
-            调用者不能关闭或转交所有权。
-        """
+        """返回原始进程句柄（仅在 close 前有效）。"""
         if self._process is None:
             raise RuntimeError("进程所有者已经关闭。")
         return self._process
 
     def poll(self) -> int | None:
-        """读取实际进程退出状态。
-
-        Raises:
-            ctypes.WinError: 参数、材料或当前状态不满足此入口的约束。
-            OSError: 进程等待返回无效状态。
-
-        Note:
-            活跃时返回 None，不误解退出码 259。
-        """
+        """非阻塞检查进程与 Job 内全部活动进程是否退出；仍在运行时返回 None。"""
         if self._exit_code is not None:
             return self._exit_code
         status = self._api.WaitForSingleObject(self.process_handle, 0)
@@ -935,29 +525,19 @@ class WindowsProcess:
             raise OSError("进程等待返回无效状态。")
         code = ctypes.c_uint32()
         _check(self._api.GetExitCodeProcess(self.process_handle, ctypes.byref(code)))
-        # 一个 venv executable 可以由重定向器和真实解释器组成。主进程退出
-        # 不能代替所有所属进程实际退出；剩余者仍消耗本次 Job 的同一份额度。
+        # venv 重定向器退出后真实解释器可能仍在 Job 中运行，须确认 ActiveProcesses 归零。
         if self._accounting().ActiveProcesses:
             return None
         self._exit_code = code.value
         return self._exit_code
 
     async def wait(self) -> int:
-        """观察本次进程直至实际退出。
-
-        Note:
-            取消等待不会终止进程或释放句柄。
-
-            观察回调目标间隔为 20 毫秒，避开 Windows 常见的 15.6 毫秒时钟
-            分辨率造成的提前热轮询。实际调度仍受事件循环影响，不承诺零延迟
-            终止确认。资源限额由 Job 执行，此等待不负责追加或重置额度。
-        """
+        """以 20ms 间隔异步等待子进程及所属 Job 完全退出并返回退出码。"""
         loop = asyncio.get_running_loop()
         result: asyncio.Future[int] = loop.create_future()
         scheduled: asyncio.TimerHandle | None = None
 
         def observe_exit() -> None:
-            """至多保留一个观察回调，不为进程等待创建不可取消的阻塞线程。"""
             nonlocal scheduled
             if result.done():
                 return
@@ -979,17 +559,7 @@ class WindowsProcess:
                 scheduled.cancel()
 
     def terminate(self, exit_code: int = 1) -> None:
-        """请求终止本次 Job。
-
-        Args:
-            exit_code: 请求终止 Job 时使用的原生退出码。 默认 1。
-
-        Raises:
-            ValueError: 退出码必须是无符号 32 位整数。
-
-        Note:
-            之后仍须 wait 确认并 close 释放所有权。
-        """
+        """向整个 Job 发送终止请求；调用后仍需 ``wait()`` 并 ``close()`` 释放句柄。"""
         if (
             isinstance(exit_code, bool)
             or not isinstance(exit_code, int)
@@ -1001,11 +571,7 @@ class WindowsProcess:
 
     @property
     def process_cpu_seconds(self) -> float:
-        """读取主进程的用户态与内核态 CPU。
-
-        Note:
-            不能代替 Job 内真实解释器总量。
-        """
+        """返回主进程累计用户态与内核态 CPU 秒数。"""
         if self._final_process_cpu is not None:
             return self._final_process_cpu
         created, exited, kernel, user = (_FileTime() for _ in range(4))
@@ -1023,14 +589,13 @@ class WindowsProcess:
 
     @property
     def total_cpu_seconds(self) -> float:
-        """读取整个所属 Job 的用户态与内核态累计 CPU，供宿主监督同一额度。"""
+        """返回整个 Job（含已退出子进程）累计用户态与内核态 CPU 秒数。"""
         if self._final_cpu is not None:
             return self._final_cpu
         accounting = self._accounting()
         return (accounting.TotalUserTime + accounting.TotalKernelTime) / 10_000_000
 
     def _accounting(self) -> _Accounting:
-        """Job 的累计量包含已经终止的所属进程，不因解释器转交重置计量。"""
         if self._job is None:
             raise RuntimeError("Job 所有者已经关闭。")
         info = _Accounting()
@@ -1042,30 +607,13 @@ class WindowsProcess:
         return info
 
     def query_limits(self) -> WindowsLimits:
-        """回读硬额度。
-
-        Returns:
-            已对当前 Worker 生效的平台资源约束。
-
-        Raises:
-            RuntimeError: Job 所有者已经关闭。
-
-        Note:
-            仅启用进程树所有权的辅助 Job 明确抛 OSError。
-        """
+        """回读并校验当前 Job 上已生效的 CPU 与内存限制。"""
         if self._job is None:
             raise RuntimeError("Job 所有者已经关闭。")
         return _read_limits(self._api, self._job)
 
     def close(self) -> None:
-        """仅在实际退出后关闭进程和 Job。
-
-        Raises:
-            RuntimeError: 进程仍在运行，须先终止并等待实际退出。
-
-        Note:
-            重复调用不重新关闭已释放句柄。
-        """
+        """在确认进程已退出后幂等释放进程句柄与 Job 句柄。"""
         if self.poll() is None:
             raise RuntimeError("进程仍在运行，须先终止并等待实际退出。")
         if self._process is not None:
@@ -1084,7 +632,6 @@ def _validate_launch(
     memory_bytes: int | None,
     handles: tuple[int, ...],
 ) -> int | None:
-    """只在真实原生边界核验 Python 值，拒绝溢出与隐式 PATH/shell 选择。"""
     if not isinstance(command, tuple) or not command:
         raise ValueError("command 必须是包含绝对 executable 的非空元组。")
     if any(not isinstance(part, str) or "\0" in part for part in command):

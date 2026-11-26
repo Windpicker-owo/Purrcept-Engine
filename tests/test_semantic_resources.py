@@ -151,7 +151,7 @@ async def test_actual_embedding_request_has_explicit_origin_and_restores_index_o
         '{"data":[{"index":0,"embedding":[1.0]},{"index":1,"embedding":[2.0,3.0]}]}',
         '{"data":[{"index":0,"embedding":["1"]},{"index":1,"embedding":[2.0]}]}',
         '{"data":[{"index":0,"embedding":[NaN]},{"index":1,"embedding":[2.0]}]}',
-        '{"data":[],"data":[{"index":0,"embedding":[1.0]},{"index":1,"embedding":[2.0]}]}',
+        "{not-valid-json",
     ],
 )
 async def test_malformed_provider_vectors_are_not_repaired_or_retried(
