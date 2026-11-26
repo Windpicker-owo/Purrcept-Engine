@@ -1,149 +1,67 @@
-# 本机面板源码
+# Purrcept Engine WebUI 前端源码
 
-产品入口是 `src/main.tsx`，外壳是 `src/App.tsx`（导航轨 + 主舞台，选择对象后才展开 Inspector，
-窄屏为五项具名底栏与 Sheet；行为审查始终在主工作区）。`contracts.ts` 在真实 HTTP 与浏览器恢复入口校验数据，`client.ts` 持有观察
-与稳定请求身份；React 只呈现这些事实，不拥有设备或业务状态。快照断线后仍可阅读，
-但控制关闭并注明过期。刷新只查询状态，不连接或启动任何设备。
+本目录包含 Purrcept Engine 本机管理与调试后台的 React 前端源码（React 19 + TypeScript + Vite 8 + 仓内固定的 `@purrcept/cel` 设计系统）。
 
-## 结构
+编译后的静态资源直接输出至 [`src/purrcept_engine/app/static/`](../src/purrcept_engine/app/static/) 并随 Python wheel 一同分发，**最终用户运行时不需要安装 Node.js**。
 
-| 位置 | 职责 |
-| --- | --- |
-| `src/model/agent.ts` | 全站唯一的主体状态推导：首页吉祥物、顶栏与标签页标题共用 |
-| `src/model/attention.ts` | 待处理事项（发生了什么 → 影响 → 下一步），首页、徽标与待处理页共用 |
-| `src/model/devices.ts` | 设备展示注册表：人话摘要、行为说明、允许的快捷控制与完整技术事实 |
-| `src/model/timeline.ts` | 行动与本页控制合并的时间线与过滤 |
-| `src/model/routes.ts` | hash 深链；浏览器后退即返回上一层级 |
-| `src/model/home-path.ts` | 首页有限摘要，保留调用身份、优先异常并明确省略数量 |
-| `src/model/review-workspace.ts` | 本次页面生命周期内的审查草稿、筛选、游标与返回位置 |
-| `src/model/names.ts` / `controls.ts` | 能力与插件的用户命名；控制资格与同操作合并 |
-| `src/semantics.ts` | 原始状态值到 Cel 状态与用户状态词的唯一映射 |
-| `src/pages/*` | 首页、待处理、时间线、设备、活动、系统 |
-| `src/pages/Reviews.tsx` | 历史行为分页、完整刺激与行动、人工好坏评价及留言 |
-| `src/ui/*` | 状态标记（每屏一处持续运动）、技术细节折叠、Inspector 详情 |
+---
 
-主视图只使用用户语言；实例 ID、代次、回执版本等实现事实原样保留在 Inspector 的
-“技术细节”折叠区。导航图标来自 Design 的导航图标组，不借用状态图标。
+## 导航与页面结构
 
-## 构建与检查
+后台采用清晰的 **7 项统一导航工作台**（桌面左侧导航轨 + 主舞台 + 按需展开 Inspector；窄屏自动切换为底部导航与抽屉），支持单主体与多主体顶部快速切换：
 
-前端依赖由本目录的 `package.json` 和 `package-lock.json` 独立声明。Node 24 下先运行
-`npm ci`，再运行 `npm run typecheck`、`npm test`、`npm run styles` 和 `npm run build`。
-Cel 来自仓内 `vendor/purrcept-cel.tgz`，包含已提交 Design 版本的组件、Token 和类型；
-来源提交、许可证状态及 SHA-256 见 `vendor/README.md`。普通构建无需 Design 仓库。
-更新上游快照用根目录 `scripts/vendor_design.py --source <仓库> --revision <提交>`；
-脚本只读取 Git 对象，不取用或覆盖上游未提交修改。
+1. **首页**：主体实时运行状态、当前行动路径摘要、待处理提示与快捷状态总览。
+2. **对话**：直接与主体发起实时聊天调试，查看思考进度，并一键跳转至本轮时间线行动详情。
+3. **记忆**：浏览、检索、新建、重命名、删除与在线编辑 Notebook 的 Markdown 手账与技能文件，查看后台增量整理状态。
+4. **设备**：管理 QQ 连接恢复、安卓手机（Purrcept Go）设置与扫码配对、电脑观察、麦克风收音与 VAD 自动停播开关、内嵌声线调音室（FFmpeg DSP 对比试听）与 Live2D 表演参数热调。
+5. **记录**：合并展示只读行动时间线与后台活动（如 `subagent`），选中任意行动即可在 Inspector 中查看触发刺激、Python 行动源码、输出与逐次调用回执。
+6. **用量**：按模型与时间范围统计输入/输出 Token、缓存命中率与请求延迟趋势。
+7. **设置**：可视化 + TOML 源码双模式编辑角色卡、模型（含 `proxy`、`supports_contents`、`reasoning_effort` 与仅限 `kind = "decision"` 的快速注意选择器）、存储保留策略与插件配置，使用 `tomlkit` 无损写回并自动滚动备份，同时展示 SQLite 数据库体积与一键清理入口。
 
-构建脚本为 `../scripts/build_web.mjs`，输出到 `src/purrcept_engine/app/static` 的
-`index.html`、`panel.js`、`panel.css`、`purrcept.css`。wheel 包含完整静态产物，运行时
-无需 Node、开发服务器或同级源码。CI 独立运行 npm 安装、类型检查、测试和构建。
+---
 
-启动期间先查询 `/api/health` 显示阶段；业务操作等待宿主就绪。运行中主体停止
-派发时显示故障，不将空闲会话误判为安静待命。系统页显示各组件故障关联 ID、
-后台合批／冷却／额度／容量／证据等待原因，以及最近维护统计和建议观察状态。
+## 本地开发与构建
 
-“系统 → 她的思考”提供主动思考开关，状态、控制版本和空闲间隔均取自宿主。
-无新刺激或主脑未激活达到间隔时，由宿主在主脑空闲后唤起，暂存输入一起处理；
-注意判断不复位主脑激活期限。
-浏览器通过原控制客户端提交布尔 enabled，成功快照更新后才改变开关显示；
-断线和同操作在途时禁用，不在页面创建空闲计时器，也不改写配置文件。
+需要 **Node.js 24**：
 
-“设备 → 收音”提供独立的“VAD 自动停播”开关，读取插件快照并通过已声明的
-`set_vad_interrupt(enabled=...)` 控制修改。本次运行有效，关闭保持正常收音；
-同操作在途、断线、状态或控制版本缺失时禁用，不乐观改写宿主状态。
+```powershell
+cd frontend
+npm ci
+npm run typecheck
+npm test
+npm run styles
+npm run build
+```
 
-浏览器验收在 Engine 根目录运行 `node scripts/check_web.mjs`（需要 Node 24 和系统
-Edge）。它只启动回环静态服务并提供内存合成数据，不加载 Engine 配置，不接入模型或设备，
-除主动思考、VAD 开关与人工评价专测阶段的内存模拟控制外，任何写入与外网请求都使检查失败。
-开关专测覆盖鼠标、键盘切换、宿主快照刷新、稳定请求身份和断线禁止切换；
-人工评价覆盖完整合批刺激、好坏评分与留言保存、桌面/窄屏表单及断线禁止提交。
-同时覆盖首次连接等待、普通动效下快速切页的 28 帧、
-七页的 320/390/768/1024/1440 宽度、时间线搜索与键盘筛选、部分失败详情、窄屏 Sheet、
-断线禁用和当前行动路径；另行检查减少动效、五项导航的 44px 触控区域、真实 200% 文本缩放、
-30 条长中文活动、系统字体回退，以及审查草稿保留。截图等待字体与有限进场动画结束后保存到
-`.validation/webui/`。截图中的设备、活动和行动均为测试样本。
+或从仓库根目录直接执行：
 
-## 设计参考与取舍
+```powershell
+npm ci --prefix frontend
+npm run typecheck --prefix frontend
+npm test --prefix frontend
+npm run build --prefix frontend
+```
 
-- [Linear：A calmer interface for a product in motion](https://linear.app/now/behind-the-latest-design-refresh)：
-  借鉴退后的导航、稳定的顶栏位置、依靠留白建立层级。落实为玻璃导航岛、位置栏、
-  浮起的面板与对齐的时间线；导航岛、品牌色当前项与猫头标志的颜色与尺寸均来自 Cel。
-- [LangGraph Studio](https://www.langchain.com/blog/langgraph-studio-the-first-agent-ide)：
-  借鉴运行过程与所选对象详情联动。落实为可筛选的记录、固定 Inspector 与手机 Sheet，
-  不引入编辑执行状态或重放行动的功能。
+构建脚本 [`scripts/build_web.mjs`](../scripts/build_web.mjs) 会生成 `index.html`、`panel.js`、`panel.css` 与 `purrcept.css` 到 `src/purrcept_engine/app/static/`。
 
-外壳遵循仓内固定的 Cel 0.3 岛屿式三层结构：canvas 与背景美术在底层，玻璃导航岛、
-主舞台中的面板与 Inspector 面板浮在其上，以 island-gap 分开；面板之间不画线、不嵌套，面板内的对象使用平涂色阶。交互使用品牌“猫眼蓝”，“运行中”状态为青色。
-手机保留首页、待处理、记录、设备和更多五个具名入口；行为审查、活动、系统在更多 Sheet 中。
-底栏考虑安全区，未选择对象时不预留 Inspector。CSS 与 matchMedia 共用 Design 的 layout 模块，
-构建期解析命名断点，拼写错误直接失败。字体使用离线系统栈，不依赖网络字体。
+---
 
-首页保持吉祥物为唯一视觉中心及持续运动源；状态舞台面板与行动路径组成完整首屏区域。
-下方左列为近期记录与持续目标两块面板，右列为待处理与设备两块面板；窄屏先呈现待处理，
-然后记录、目标与连接。异常状态的路径只关联该事项对应的行动；摘要保留最多四次调用，优先异常与在途，
-省略数量始终可见，同名调用不合并。设置组、时间线表格与行为审查列表各是一块面板；设备与活动是 canvas 上可选择的
-浮起对象卡。时间线搜索只匹配当前已取得记录的
-内容标题与结果文案，清除筛选不会改变已选择的回执或发起业务控制。
+## 浏览器端冒烟检查
 
-同级页面与桌面 Inspector 使用 Cel 的 `pc-enter`：旧内容立即移除、不保留退场页，新面板以 arrive 弹簧升起并错峰，透明度从 0.4 起步避免白闪；导航当前项指示块以 move 弹簧滑向新位置，
-文字与指示块同帧切换，避免颜色过渡造成短暂不可读。减少动效时内容直接出现。窄屏 Sheet 使用 Design 的 snap 弹簧保留
-进出层级方向。首次连接等待不展示断线警告，取得失败结果后才显示恢复入口。
-微交互跟随 Cel：悬停只在能悬停的指针上生效，触屏不残留悬停色，行与导航项按下时换成选中色阶；
-待处理事项解决后只淡出，其余事项以 move 弹簧补位；面向人的数字一律使用表格数字（lint PC008）。
+在仓库根目录可运行离线浏览器检查（需要 Node 24 与系统 Edge，仅连接本地回环内存替身，不访问外网或真实模型）：
 
-## 控制与结果
+```powershell
+node scripts/check_web.mjs
+node scripts/check_phone_web.mjs
+```
 
-“行为审查”从 `/api/reviews?kind=action|turn|call` 按真实目标游标分页，不限于快照的最近 12 次行动。
-桌面选中后并排显示列表与材料，窄屏在主工作区切换并提供返回入口；未提交的评分和留言按宿主/目标保存在
-App 内存中，返回列表、切页与调整视口均保留，刷新浏览器后清空。筛选、游标及详情返回位置也由外壳持有。
-没有行动的轮次仍可评价遗漏回应，不创建行动。详情读取 `/api/reviews/{target}` 的完整刺激、调用参数、回执和历史评价，
-原始图片/音频从该审查实际关联的同库媒体读取；普通快照继续只提供预览。
-评价通过原客户端提交 `action:{id}`、`turn:{id}` 或 `call:{id}` 的 `review` 操作，arguments 含 good/bad 的 rating
-及可选 comment，expected_revision 是实际读到的材料摘要。网络未知时查询或
-原样重传同一请求；断线、未结束行动和旧材料均不能提交新的评价。页面明确区分
-“评价已保存”和模型后续采用，反馈原文及两个消费者的责任由后端持久持有。
+---
 
-控制接管与真实结果分开。HTTP 202/控制 finished 仅说明取得业务返回；逐调用
-confirmed/failed/unknown/not_started、活动 command 的 status/actual_state/applied
-决定结果文案。网络未确认可以查询或以原 ID 原参数重传；业务失败不提供自动重做。
-刷新保存最近 16 条页面控制身份到该标签页 sessionStorage，令牌只保存在内存中；
-宿主实例变化后保留旧身份供核对，不向新宿主重传。保存失败会明确提示，当前页面
-内的请求去重仍然有效。宿主侧控制历史接入前，“我的操作”只属于当前标签页。
+## 更新 `@purrcept/cel` 设计包
 
-收音卡片显示实际选择的输入设备，以及宿主从权威账本补充的最近发言处理状态；点击“设置收音”后才显示
-麦克风、收听方式、VAD 与启停控制。电脑缓存预览也只在选中详情内读取。
-开启收音、收到输入、处理成功和语音播放分别呈现。语音输出只有 `started` 为真时
-才显示播放器开始，合成中的活动对象不冒充已经发声。原声模式同时受模型能力和
-媒体计量准入约束；CLI 已提供 LiteLLM token 规则与 Gemini 3 内联媒体规则，
-配置后可选择原声输入。计量失败仍显示真实失败阶段，不冒充已回应或已播放。
+前端依赖仓内固定的 `frontend/vendor/purrcept-cel.tgz`（来源与校验值见 [`vendor/README.md`](vendor/README.md)），普通开发与 CI 无需上游 Design 仓库。如需同步上游新版本：
 
-设备控制还受产品范围约束：QQ 只恢复连接，收音只枚举/开始/停止，音频只停止输出，
-电脑只连接/断开/开始或暂停观察，Live2D 只读。收音设备由明确枚举操作填充缓存，
-每次快照只读取缓存；未提供设备、模式或对应 readiness 时不会启用开始。停止与
-活动结束不受其它在途操作锁住，相同操作才合并等待。
-
-共享 Panel、Field 与 Switch 统一区域、字段关联和受控开关；宿主确认前不乐观翻转。
-共享 OutcomeList 按“已经发生 / 结果未知 / 失败 / 进行中 / 没有发生”呈现真实调用回执。
-PartialFailure 的恢复入口由调用方显式提供，默认只读；Engine 不推断不存在的逐步重试端口，
-也不给逐调用 confirmed 额外声称独立效果观察。
-
-## 安卓手机接入
-
-「设备 → 连接安卓手机」使用独立的 `/api/phone/setup` 和
-`/api/phone/{instance}/pairing` 本机端口。普通读取不会开启或延长邀请；显式
-点击才生成两分钟窗口，刷新会撤销旧码。二维码只驻留当前页面，过期、消费、
-断线或读取失败时撤下。React 使用经过边界校验的整数格路径画 SVG，不注入 HTML，
-不把邀请放入普通快照、控制历史或浏览器存储。
-
-首次设置只编辑 CLI 当前配置，预览后保存并备份，正常重启后生效。WebUI 借用
-当前宿主已持有的数据目录锁，不另外启动 Engine 或强制停止主体。直接嵌入
-WebServer 未提供配置路径时，仍可以对已有 Phone 配对，但不编辑本机文件。
-
-`node scripts/check_phone_web.mjs` 使用真实打包产物、实际 ASGI 路由生成的合成
-二维码以及内存设置替身，覆盖显式显示/刷新、过期/断线撤下、已配对状态、
-设置预览/保存和 320/390/1440 宽度；不接入真实手机或模型。
-
-重装 App 后可使用「重新配对」确认入口。确认传入页面观察到的旧 device_id，
-后端在配对锁内复核身份、撤销旧凭据及连接，再生成新窗口；取消不写入。
-认证/accept 期间跨越撤销边界的旧 WSS 也会拒绝，在途效果仍按 unknown 保留，
-不会向新手机重做。此操作不进入主体能力目录，不清除 Engine 中的历史记录。
+```powershell
+uv run python scripts/vendor_design.py --source <Design仓库路径> --revision <完整提交哈希>
+npm install --prefix frontend ./vendor/purrcept-cel.tgz
+```
