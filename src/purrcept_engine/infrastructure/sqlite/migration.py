@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from purrcept_engine.domain.evidence.models import EvidenceInputError
 from purrcept_engine.domain.notebook.search import index_terms
 from purrcept_engine.errors import StorageError
+from purrcept_engine.infrastructure.sqlite import evidence as evidence_storage
 from purrcept_engine.infrastructure.sqlite import media as media_storage
 from purrcept_engine.infrastructure.sqlite.rows import as_int, as_opt_text, as_text
 
@@ -852,7 +854,70 @@ def _copy_compact(
                         )
 
             # 9. Notebook 其余表并重建 FTS5 搜索索引
-            for nb_table in ("notebook_work", "notebook_publications", "notebook_vectors"):
+            if "notebook_work" in tables:
+                nb_cols = _column_set(src, "notebook_work")
+                select_cols = (
+                    "plugin",
+                    "path",
+                    "file_version",
+                    "cursor" if "cursor" in nb_cols else "NULL",
+                    "queued_at",
+                    "changes",
+                    "next_attempt_at" if "next_attempt_at" in nb_cols else "0",
+                    "attempts" if "attempts" in nb_cols else "0",
+                    "reason" if "reason" in nb_cols else "NULL",
+                )
+                work_cursor = src.execute(f"SELECT {', '.join(select_cols)} FROM notebook_work")
+                reset_count = 0
+                while batch := work_cursor.fetchmany(256):
+                    migrated_rows: list[tuple[object, ...]] = []
+                    for row in batch:
+                        (
+                            plugin_id,
+                            nb_path,
+                            file_ver,
+                            raw_cursor,
+                            queued_at,
+                            changes,
+                            next_at,
+                            attempts,
+                            reason,
+                        ) = row
+                        cur = as_opt_text(raw_cursor)
+                        if cur is not None:
+                            try:
+                                evidence_storage.decode_cursor(cur)
+                            except EvidenceInputError:
+                                cur = None
+                                next_at = 0.0
+                                attempts = 0
+                                reason = None
+                                reset_count += 1
+                        migrated_rows.append(
+                            (
+                                plugin_id,
+                                nb_path,
+                                file_ver,
+                                cur,
+                                queued_at,
+                                changes,
+                                next_at,
+                                attempts,
+                                reason,
+                            )
+                        )
+                    dst.executemany(
+                        "INSERT OR IGNORE INTO notebook_work("
+                        "plugin, path, file_version, cursor, queued_at, changes, "
+                        "next_attempt_at, attempts, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        migrated_rows,
+                    )
+                if reset_count:
+                    _logger.info(
+                        "迁移 v19 已重置 %d 条失效的旧版 notebook_work 续读游标。",
+                        reset_count,
+                    )
+            for nb_table in ("notebook_publications", "notebook_vectors"):
                 if nb_table in tables:
                     cols = sorted(_column_set(src, nb_table))
                     placeholders = ",".join("?" for _ in cols)

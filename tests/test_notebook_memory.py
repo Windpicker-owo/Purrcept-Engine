@@ -27,6 +27,7 @@ from purrcept_core.models.tools import ToolSet
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
 from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.notebook_resources import NotebookAccess
+from purrcept_engine.domain.context.capacity import CapacityError
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.service import RequestBudget
 from purrcept_engine.domain.notebook.contracts import Publication
@@ -1040,3 +1041,107 @@ async def test_host_worker_action_and_next_foreground_share_only_notebook_files(
         assert isinstance(notebooks, dict) and "notes" in notebooks
     finally:
         await host.close()
+
+
+async def test_invalid_legacy_cursor_self_heals_and_consolidates_cleanly(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """已迁移 v19 库若遗留失效续读游标，整理时应告警、重置游标并当轮从头完成整理。"""
+    _, notebook, access, model = resources
+    await notebook.append("小雨约好周五晚上一起去天文馆。")
+    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
+        connection.execute(
+            "UPDATE notebook_work SET cursor = ?, attempts = 3, reason = 'old' "
+            "WHERE plugin = 'notes'",
+            ("cursor:deadbeef123456",),
+        )
+    pending_before = await access.pending()
+    assert len(pending_before) == 1 and pending_before[0].cursor == "cursor:deadbeef123456"
+
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "c1",
+                "create_memory",
+                path="memory/people/小雨.md",
+                summary="与小雨约定周五去天文馆",
+                content="- 小雨约好周五晚上一起去天文馆。",
+                sources=["S1"],
+            )
+        ),
+        lambda _m, _s: ModelResponse(Message.assistant("已重置游标并完成整理。")),
+    ]
+    worker = NotebookMemory(
+        notebook, access, model, ConsolidationSettings(enabled=True, model="test")
+    )
+    with caplog.at_level("WARNING"):
+        await worker.consolidate(pending_before)
+
+    assert worker.state != "cooldown"
+    assert worker.last_error is None
+    assert await access.pending() == ()
+    assert any("续读游标已失效，自动重置并从头整理" in record.message for record in caplog.records)
+    material = json.loads(model.requests[0][0].text)
+    assert "天文馆" in material["source_pages"][0]["text"]
+    assert (tmp_path / "notes/memory/people/小雨.md").exists()
+
+
+async def test_invalid_cursor_self_heal_carries_reset_across_capacity_retry_and_postpone(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """游标重置后的 Work 应同步传给超容收缩重试与失败暂缓，避免重复重置或退避不归零。"""
+    _, notebook, access, model = resources
+    await notebook.append("周五去天文馆看流星雨。" * 40)
+    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
+        connection.execute(
+            "UPDATE notebook_work SET cursor = ?, attempts = 5, reason = 'legacy_bad' "
+            "WHERE plugin = 'notes'",
+            ("cursor:deadbeef123456",),
+        )
+    pending_before = await access.pending()
+    stale_work = pending_before[0]
+
+    def fail_capacity(_m: tuple[Message, ...], _s: tuple[str, ...]) -> ModelResponse:
+        raise CapacityError("单页材料过大，需收缩页长重试。", code="capacity_exceeded")
+
+    def fail_upstream(_m: tuple[Message, ...], _s: tuple[str, ...]) -> ModelResponse:
+        raise ModelError("上游服务临时超时")
+
+    model.steps = [fail_capacity, fail_upstream]
+    worker = NotebookMemory(
+        notebook, access, model, ConsolidationSettings(enabled=True, model="test")
+    )
+    with caplog.at_level("WARNING"):
+        await worker.consolidate(pending_before)
+
+    reset_warnings = [
+        record
+        for record in caplog.records
+        if "续读游标已失效，自动重置并从头整理" in record.message
+    ]
+    assert len(reset_warnings) == 1
+    assert worker.state == "cooldown"
+    pending_after = await access.pending()
+    assert len(pending_after) == 1 and pending_after[0].cursor is None
+    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
+        row = connection.execute(
+            "SELECT cursor, attempts, reason FROM notebook_work WHERE plugin = 'notes'"
+        ).fetchone()
+        assert row is not None and row[0] is None and row[1] == 1 and "ModelError" in row[2]
+
+    # 确认 reset_cursor 仅作用于匹配 file_version 的行，不会误伤更新后的新版本。
+    await notebook.append("追加新内容生成新版本。")
+    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
+        connection.execute(
+            "UPDATE notebook_work SET attempts = 2, reason = 'keep' WHERE plugin = 'notes'"
+        )
+    await access.reset_cursor(stale_work)
+    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
+        row = connection.execute(
+            "SELECT attempts, reason FROM notebook_work WHERE plugin = 'notes'"
+        ).fetchone()
+        assert row == (2, "keep")

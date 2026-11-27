@@ -200,6 +200,20 @@ class NotebookLedger:
 
         await self._run(commit, write=True)
 
+    async def reset_cursor(self, work: Work) -> None:
+        """重置匹配文件版本的失效续读游标与退避计数，使其立即从头整理。"""
+
+        def commit(c: sqlite3.Connection) -> None:
+            with c:
+                c.execute(
+                    "UPDATE notebook_work "
+                    "SET cursor = NULL, next_attempt_at = 0, attempts = 0, reason = NULL "
+                    "WHERE plugin = ? AND path = ? AND file_version = ?",
+                    (self.instance_id, work.document.path, work.document.file_version),
+                )
+
+        await self._run(commit, write=True)
+
     async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
         """为整理失败的文档按指数退避设置下次重试冷却时间（上限 1 小时）。"""
 

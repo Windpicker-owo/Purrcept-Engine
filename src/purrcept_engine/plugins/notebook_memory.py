@@ -26,7 +26,11 @@ from purrcept_core.models import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from purrcept_engine.domain.context.capacity import CapacityError
-from purrcept_engine.domain.evidence.models import EvidenceInputError, EvidencePage
+from purrcept_engine.domain.evidence.models import (
+    EvidenceConflict,
+    EvidenceInputError,
+    EvidencePage,
+)
 from purrcept_engine.domain.health import ComponentHealth
 from purrcept_engine.domain.model_requests.service import RequestBudget
 from purrcept_engine.domain.notebook.contracts import (
@@ -331,6 +335,7 @@ class _ConsolidationSession:
             ValueError,
             NotebookError,
             EvidenceInputError,
+            EvidenceConflict,
             FileExistsError,
         ) as err:
             return Message.tool(
@@ -771,9 +776,17 @@ class NotebookMemory:
                     current_work = work
                     if not await self.notebook.source_matches(work.document):
                         continue
-                    next_cursor = await self._consolidate_work(work, budget)
+
+                    def _on_work_updated(updated: Work) -> None:
+                        nonlocal current_work
+                        current_work = updated
+
+                    next_cursor = await self._consolidate_work(
+                        work, budget, on_work_updated=_on_work_updated
+                    )
                     if next_cursor is not None:
-                        remaining.append(work.model_copy(update={"cursor": next_cursor}))
+                        assert current_work is not None
+                        remaining.append(current_work.model_copy(update={"cursor": next_cursor}))
                     current_work = None
         except (
             ModelError,
@@ -781,6 +794,7 @@ class NotebookMemory:
             TimeoutError,
             CapacityError,
             EvidenceInputError,
+            EvidenceConflict,
             ValidationError,
             ValueError,
             NotebookError,
@@ -798,7 +812,13 @@ class NotebookMemory:
             await self.store.postpone(unfinished or works, self.last_error)
             self.state = "cooldown"
 
-    async def _consolidate_work(self, work: Work, budget: RequestBudget) -> str | None:
+    async def _consolidate_work(
+        self,
+        work: Work,
+        budget: RequestBudget,
+        *,
+        on_work_updated: Callable[[Work], None] | None = None,
+    ) -> str | None:
         """对单条源笔记页执行有界多轮工具循环；返回下一页游标（若有）。"""
         assert self.store is not None and self.model is not None
         page_chars = self.notebook.evidence.page_chars
@@ -807,7 +827,9 @@ class NotebookMemory:
 
         # 1. 准备紧凑的首轮材料（仅含当前源笔记片段、显式引用与 memory/ 目录大纲），遇超容逐步收缩。
         while True:
-            page, pages, gaps = await self._load_source_pages(work, page_chars)
+            work, page, pages, gaps = await self._load_source_pages(work, page_chars)
+            if on_work_updated is not None:
+                on_work_updated(work)
             source_aliases, references = self._build_aliases(pages)
             outline = await self._memory_outline(limit=outline_limit)
             material = {
@@ -885,14 +907,33 @@ class NotebookMemory:
 
     async def _load_source_pages(
         self, work: Work, page_chars: int
-    ) -> tuple[EvidencePage, list[EvidencePage], list[str]]:
-        """读取当前源笔记页并展开正文显式引用的 slice 原文。"""
-        page = await self.notebook.evidence.read_evidence(
-            work.document.evidence_id,
-            version=work.document.version,
-            cursor=work.cursor,
-            max_chars=page_chars,
-        )
+    ) -> tuple[Work, EvidencePage, list[EvidencePage], list[str]]:
+        """读取当前源笔记页并展开正文显式引用的 slice 原文；失效游标会自动重置并从头续读。"""
+        assert self.store is not None
+        try:
+            page = await self.notebook.evidence.read_evidence(
+                work.document.evidence_id,
+                version=work.document.version,
+                cursor=work.cursor,
+                max_chars=page_chars,
+            )
+        except EvidenceInputError as error:
+            if work.cursor is None:
+                raise
+            _logger.warning(
+                "Notebook(%s) 源笔记 %s 续读游标已失效，自动重置并从头整理：%s",
+                self.notebook.instance_id,
+                work.document.path,
+                _format_error(error),
+            )
+            await self.store.reset_cursor(work)
+            work = work.model_copy(update={"cursor": None})
+            page = await self.notebook.evidence.read_evidence(
+                work.document.evidence_id,
+                version=work.document.version,
+                cursor=None,
+                max_chars=page_chars,
+            )
         assert page.slice is not None
         pages = [page]
         gaps: list[str] = []
@@ -905,9 +946,9 @@ class NotebookMemory:
                     gaps.append(reference + ": 原生媒体未交付，不能据此声称已核对。")
                 else:
                     pages.append(quoted)
-            except EvidenceInputError:
+            except (EvidenceInputError, EvidenceConflict):
                 gaps.append(reference + ": 来源缺失或已撤销。")
-        return page, pages, gaps
+        return work, page, pages, gaps
 
     @staticmethod
     def _build_aliases(pages: Sequence[EvidencePage]) -> tuple[dict[str, str], tuple[str, ...]]:

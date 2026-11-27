@@ -75,6 +75,10 @@ class NotebookStore(Protocol):
         """推进匹配文件版本的整理游标；cursor 为 None 时结案。"""
         ...
 
+    async def reset_cursor(self, work: Work) -> None:
+        """重置匹配文件版本的失效续读游标与退避状态，使其从头整理。"""
+        ...
+
     async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
         """对未完成任务登记指数退避冷却并记录原因。"""
         ...

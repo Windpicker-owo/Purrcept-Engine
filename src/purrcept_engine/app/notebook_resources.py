@@ -167,6 +167,10 @@ class NotebookAccess:
         """为仍匹配的源版本推进实际处理范围。"""
         await self.ledger.advance(work, cursor)
 
+    async def reset_cursor(self, work: Work) -> None:
+        """重置仍匹配源版本的失效续读游标，避免旧游标陷入退避死循环。"""
+        await self.ledger.reset_cursor(work)
+
     async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
         """保留未完成范围，并持久保存失败冷却。"""
         await self.ledger.postpone(works, reason)

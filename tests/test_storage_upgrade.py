@@ -23,7 +23,9 @@ import pytest
 
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.models import RequestEvidence, RequestScope
+from purrcept_engine.domain.notebook.contracts import Document
 from purrcept_engine.errors import StorageError
+from purrcept_engine.infrastructure.sqlite import evidence as evidence_storage
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.serialization import encode
 
@@ -350,3 +352,142 @@ async def test_unsupported_format_is_preserved(tmp_path: Path, version: int) -> 
     with pytest.raises(StorageError) as failed:
         await Store.open(path)
     assert failed.value.code == "unsupported_format" and _dump(path) == before
+
+
+async def test_migration_resets_legacy_opaque_notebook_work_cursor_and_keeps_valid_v19_cursor(
+    tmp_path: Path,
+) -> None:
+    """v18 -> v19 迁移应重置旧版不透明 notebook_work.cursor，同时保留合法 v19 无状态游标。"""
+    path = tmp_path / "engine.sqlite3"
+    _build_legacy_db(path, version=18)
+    now = time.time()
+    valid_cursor = evidence_storage.encode_cursor("notebook:notes:journal/valid.md", 1, 8, 8000)
+
+    legacy_doc = Document(
+        path="journal/legacy.md",
+        file_version="ver-legacy",
+        evidence_id="notebook:notes:journal/legacy.md",
+        version=1,
+        summary="旧游标笔记",
+        updated_at=now - 30,
+        generated=False,
+        skill=False,
+    )
+    valid_doc = Document(
+        path="journal/valid.md",
+        file_version="ver-valid",
+        evidence_id="notebook:notes:journal/valid.md",
+        version=1,
+        summary="新游标笔记",
+        updated_at=now - 20,
+        generated=False,
+        skill=False,
+    )
+    fresh_doc = Document(
+        path="journal/fresh.md",
+        file_version="ver-fresh",
+        evidence_id="notebook:notes:journal/fresh.md",
+        version=1,
+        summary="无游标笔记",
+        updated_at=now - 10,
+        generated=False,
+        skill=False,
+    )
+
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS notebook_documents ("
+            "plugin TEXT NOT NULL, path TEXT NOT NULL, file_version TEXT NOT NULL, "
+            "payload_json TEXT NOT NULL, PRIMARY KEY(plugin, path))"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS notebook_work ("
+            "plugin TEXT NOT NULL, path TEXT NOT NULL, file_version TEXT NOT NULL, "
+            "cursor TEXT, queued_at REAL NOT NULL, changes INTEGER NOT NULL, "
+            "next_attempt_at REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, "
+            "reason TEXT, PRIMARY KEY(plugin, path))"
+        )
+        for doc, text in (
+            (legacy_doc, "旧版不透明游标对应的日记正文。"),
+            (valid_doc, "新版无状态游标对应的日记正文内容，足够长以供分页。"),
+            (fresh_doc, "尚未开始整理的日记正文。"),
+        ):
+            snap = EvidenceSnapshot(
+                evidence_id=doc.evidence_id,
+                version=doc.version,
+                kind="notebook",
+                text=text,
+                source_json=json.dumps({"plugin": "notes", "path": doc.path}),
+                occurred_at=doc.updated_at,
+            )
+            conn.execute(
+                "INSERT INTO knowledge_evidence VALUES (?, ?, ?, 1, ?)",
+                (snap.evidence_id, snap.version, snap.model_dump_json(), doc.updated_at),
+            )
+            conn.execute(
+                "INSERT INTO notebook_documents VALUES (?, ?, ?, ?)",
+                ("notes", doc.path, doc.file_version, doc.model_dump_json()),
+            )
+        conn.executemany(
+            "INSERT INTO notebook_work VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "notes",
+                    legacy_doc.path,
+                    legacy_doc.file_version,
+                    "cursor:deadbeef123456",
+                    now - 30,
+                    2,
+                    now + 3600,
+                    4,
+                    "EvidenceInputError: 续读游标不存在或格式无效。",
+                ),
+                (
+                    "notes",
+                    valid_doc.path,
+                    valid_doc.file_version,
+                    valid_cursor,
+                    now - 20,
+                    1,
+                    now + 60,
+                    1,
+                    "temp",
+                ),
+                (
+                    "notes",
+                    fresh_doc.path,
+                    fresh_doc.file_version,
+                    None,
+                    now - 10,
+                    1,
+                    0.0,
+                    0,
+                    None,
+                ),
+            ],
+        )
+
+    store = await Store.open(path)
+    try:
+        pending = {work.document.path: work for work in await store.notebook("notes").pending()}
+        assert pending["journal/legacy.md"].cursor is None
+        assert pending["journal/legacy.md"].next_attempt_at == 0.0
+        assert pending["journal/valid.md"].cursor == valid_cursor
+        assert pending["journal/valid.md"].next_attempt_at == pytest.approx(now + 60)
+        assert pending["journal/fresh.md"].cursor is None
+    finally:
+        await store.close()
+
+    with closing(sqlite3.connect(path)) as conn:
+        rows = {
+            row[0]: row[1:]
+            for row in conn.execute(
+                "SELECT path, cursor, next_attempt_at, attempts, reason "
+                "FROM notebook_work WHERE plugin = 'notes'"
+            ).fetchall()
+        }
+        assert rows["journal/legacy.md"] == (None, 0.0, 0, None)
+        assert rows["journal/valid.md"][0] == valid_cursor
+        assert rows["journal/valid.md"][1] == pytest.approx(now + 60)
+        assert rows["journal/valid.md"][2:] == (1, "temp")
+        assert rows["journal/fresh.md"] == (None, 0.0, 0, None)
