@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from typing import cast
+
+from purrcept_core.models import MessageRole
 
 from purrcept_engine.domain.context.capacity import UsageAnchor
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint
@@ -449,6 +452,32 @@ def begin_turn(
     )
 
 
+def _accepted_failure_ids(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, (tuple, list)):
+        return None
+    items = cast(tuple[object, ...] | list[object], value)
+    if not all(isinstance(item, str) for item in items):
+        return None
+    return tuple(cast(str, item) for item in items)
+
+
+def _session_message_count(connection: sqlite3.Connection, scope: SessionScope) -> int:
+    """读取当前已提交检查点的消息条数（不展开外部媒体字节）。"""
+    row: tuple[object, ...] | None = connection.execute(
+        "SELECT checkpoint_json FROM subject_sessions WHERE scope = ?", (scope,)
+    ).fetchone()
+    if row is None or row[0] is None:
+        return 0
+    raw = decode_object(as_text(row[0]).encode("utf-8"))
+    history = raw.get("history")
+    if not isinstance(history, dict):
+        raise StorageError("已保存会话检查点缺少 history 对象。", code="invalid_record")
+    messages = history.get("messages")
+    if not isinstance(messages, list):
+        raise StorageError("已保存会话检查点缺少 messages 列表。", code="invalid_record")
+    return len(messages)
+
+
 def finish_turn(
     connection: sqlite3.Connection,
     turn: TurnRecord,
@@ -467,14 +496,13 @@ def finish_turn(
         raise ValueError("成功轮次已回应全部中途输入，不能释放。")
     if error_json is not None:
         decode_object(error_json.encode("utf-8"))
-    if accepted_failures:
+    checkpoint = None
+    expected_failures = tuple(accepted_failures)
+    if expected_failures:
         if outcome != "succeeded" or checkpoint_json is None:
             raise ValueError("只有成功轮次可以确认承接失败经历。")
         checkpoint = decode_checkpoint(checkpoint_json)
-        boundaries = checkpoint.history.turn_boundaries
-        start = boundaries[-2] if len(boundaries) > 1 else 0
-        initial = checkpoint.history.messages[start]
-        if initial.metadata.get("accepted_failures") != accepted_failures:
+        if not checkpoint.history.turn_boundaries:
             raise ValueError("成功历史初始材料没有携带待承接的失败身份。")
 
     with connection:
@@ -482,6 +510,22 @@ def finish_turn(
         current = session_state(connection, checked)
         if current.version != turn.session_version or current.active_turn != turn.turn_id:
             raise StorageError("会话提交已失去原版本资格。", code="session_conflict")
+        if expected_failures:
+            assert checkpoint is not None
+            boundaries = checkpoint.history.turn_boundaries
+            prev_boundary = boundaries[-2] if len(boundaries) > 1 else 0
+            # Note: 历史摘要不占伪 turn_boundary，旧历史压缩到尾部时上一版检查点消息条数
+            # 会大于最后边界；本轮初始 USER 消息始终紧接在上一版已提交消息之后。
+            start = max(_session_message_count(connection, checked), prev_boundary)
+            if start >= len(checkpoint.history.messages):
+                raise ValueError("成功历史初始材料没有携带待承接的失败身份。")
+            initial = checkpoint.history.messages[start]
+            if (
+                initial.role is not MessageRole.USER
+                or _accepted_failure_ids(initial.metadata.get("accepted_failures"))
+                != expected_failures
+            ):
+                raise ValueError("成功历史初始材料没有携带待承接的失败身份。")
         actual_turn = get_turn(connection, turn.turn_id)
         if actual_turn is None:
             raise StorageError("活动轮次缺少权威记录。", code="invalid_record")

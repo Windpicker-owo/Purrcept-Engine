@@ -1,5 +1,6 @@
 """以隔离权威库验证筛选交接、失败恢复和会话安装的真实事务。"""
 
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -229,3 +230,208 @@ async def test_source_context_is_deduplicated_as_fact_and_text_cannot_wake(tmp_p
     assert conflict.value.code == "source_conflict"
     assert (await store.get_input(admitted.input_id)) is not None
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_finish_turn_accepts_failures_on_fresh_and_trailing_summary_checkpoints(
+    tmp_path: Path,
+) -> None:
+    """首次承接、全量摘要后承接、钉选后尾部摘要承接都能精确定位本轮初始消息且不触发存储故障。"""
+    path = tmp_path / "accepted.sqlite3"
+    store = await Store.open(path)
+    try:
+        # 1) 空白会话：Turn 1 失败 -> Turn 2 成功承接 Turn 1。
+        in1 = await store.admit(submission("t1", wake=True))
+        turn1 = await store.begin_turn("turn-1", "foreground", 0, 1, (in1.input_id,))
+        await store.finish_turn(turn1, "failed", error_json='{"error_type":"OfflineError"}')
+        assert tuple(f.turn_id for f in await store.failed_turns("foreground")) == ("turn-1",)
+
+        in2 = await store.admit(submission("t2", wake=True))
+        turn2 = await store.begin_turn("turn-2", "foreground", 0, 2, (in2.input_id,))
+        cp2 = ConversationCheckpoint(
+            ConversationState(
+                (
+                    Message.user("承接一", metadata={"accepted_failures": ["turn-1"]}),
+                    Message.assistant("完成一"),
+                ),
+                turn_index=1,
+                turn_boundaries=(2,),
+            ),
+            ReminderState(),
+        )
+        committed2 = await store.finish_turn(
+            turn2,
+            "succeeded",
+            checkpoint_json=encode_checkpoint(cp2),
+            accepted_failures=("turn-1",),
+        )
+        assert committed2.version == 1
+        assert await store.failed_turns("foreground") == ()
+        assert store.authority_failure is None
+
+        # 2) 全量摘要后（messages=(summary,), turn_boundaries=()）：新轮次承接失败经历。
+        summary_only = ConversationCheckpoint(
+            ConversationState(
+                (Message.user("内部历史摘要", metadata={"evidence": ["summary:cov1"]}),),
+                turn_index=0,
+                turn_boundaries=(),
+            ),
+            ReminderState(),
+        )
+        in3 = await store.admit(submission("t3", wake=True))
+        turn3 = await store.begin_turn("turn-3", "foreground", 1, 3, (in3.input_id,))
+        await store.finish_turn(turn3, "failed", error_json='{"error_type":"CapacityError"}')
+        # 模拟 protected_turns=0 安装全量摘要后的会话检查点。
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "UPDATE subject_sessions SET version = 2, checkpoint_json = ? "
+                "WHERE scope = 'foreground'",
+                (encode_checkpoint(summary_only),),
+            )
+        in4 = await store.admit(submission("t4", wake=True))
+        turn4 = await store.begin_turn("turn-4", "foreground", 2, 4, (in4.input_id,))
+        cp4 = ConversationCheckpoint(
+            ConversationState(
+                (
+                    *summary_only.history.messages,
+                    Message.user("全量摘要后承接", metadata={"accepted_failures": ["turn-3"]}),
+                    Message.assistant("全量摘要后完成"),
+                ),
+                turn_index=1,
+                turn_boundaries=(3,),
+            ),
+            ReminderState(),
+        )
+        committed4 = await store.finish_turn(
+            turn4,
+            "succeeded",
+            checkpoint_json=encode_checkpoint(cp4),
+            accepted_failures=("turn-3",),
+        )
+        assert committed4.version == 3
+        assert await store.failed_turns("foreground") == ()
+        assert store.authority_failure is None
+
+        # 3) 钉选首轮 + 尾部摘要（messages=(u0, a0, summary), turn_boundaries=(2,)）。
+        pinned_tail_summary = ConversationCheckpoint(
+            ConversationState(
+                (
+                    Message.user("钉选首轮"),
+                    Message.assistant("首轮回复"),
+                    Message.user("尾部历史摘要", metadata={"evidence": ["summary:cov2"]}),
+                ),
+                turn_index=1,
+                turn_boundaries=(2,),
+            ),
+            ReminderState(),
+        )
+        in5 = await store.admit(submission("t5", wake=True))
+        turn5 = await store.begin_turn("turn-5", "foreground", 3, 5, (in5.input_id,))
+        await store.finish_turn(turn5, "failed", error_json='{"error_type":"TimeoutError"}')
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "UPDATE subject_sessions SET version = 4, checkpoint_json = ? "
+                "WHERE scope = 'foreground'",
+                (encode_checkpoint(pinned_tail_summary),),
+            )
+        in6 = await store.admit(submission("t6", wake=True))
+        turn6 = await store.begin_turn("turn-6", "foreground", 4, 6, (in6.input_id,))
+        cp6 = ConversationCheckpoint(
+            ConversationState(
+                (
+                    *pinned_tail_summary.history.messages,
+                    Message.user("尾部摘要后承接", metadata={"accepted_failures": ["turn-5"]}),
+                    Message.user("中途补充"),
+                    Message.assistant("尾部摘要后完成"),
+                ),
+                turn_index=2,
+                turn_boundaries=(2, 6),
+            ),
+            ReminderState(),
+        )
+        committed6 = await store.finish_turn(
+            turn6,
+            "succeeded",
+            checkpoint_json=encode_checkpoint(cp6),
+            accepted_failures=("turn-5",),
+        )
+        assert committed6.version == 5
+        assert await store.failed_turns("foreground") == ()
+        assert store.authority_failure is None
+        with sqlite3.connect(path) as connection:
+            presented = dict(
+                connection.execute("SELECT turn_id, presented_in FROM failed_turns").fetchall()
+            )
+        assert presented == {"turn-1": "turn-2", "turn-3": "turn-4", "turn-5": "turn-6"}
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper", ["missing", "wrong_id", "only_on_older_turn"])
+async def test_finish_turn_rejects_tampered_checkpoint_missing_accepted_failures(
+    tmp_path: Path, tamper: str
+) -> None:
+    """被篡改、缺少或错置 accepted_failures 的检查点仍必须被 ValueError 拒绝。"""
+    store = await Store.open(tmp_path / f"tampered-{tamper}.sqlite3")
+    try:
+        if tamper == "only_on_older_turn":
+            seed_in = await store.admit(submission("seed", wake=True))
+            seed_turn = await store.begin_turn("seed-turn", "foreground", 0, 1, (seed_in.input_id,))
+            seed_cp = ConversationCheckpoint(
+                ConversationState(
+                    (
+                        Message.user("旧轮次", metadata={"accepted_failures": ["failed-turn"]}),
+                        Message.assistant("旧回复"),
+                    ),
+                    turn_index=1,
+                    turn_boundaries=(2,),
+                ),
+                ReminderState(),
+            )
+            await store.finish_turn(
+                seed_turn, "succeeded", checkpoint_json=encode_checkpoint(seed_cp)
+            )
+            version = 1
+            prior_messages = seed_cp.history.messages
+            prior_boundaries = seed_cp.history.turn_boundaries
+        else:
+            version = 0
+            prior_messages = ()
+            prior_boundaries = ()
+
+        failed_in = await store.admit(submission("fail", wake=True))
+        failed_turn = await store.begin_turn(
+            "failed-turn", "foreground", version, 2, (failed_in.input_id,)
+        )
+        await store.finish_turn(failed_turn, "failed", error_json='{"error_type":"OfflineError"}')
+
+        next_in = await store.admit(submission("next", wake=True))
+        next_turn = await store.begin_turn(
+            "next-turn", "foreground", version, 3, (next_in.input_id,)
+        )
+        metadata: dict[str, list[str]] = (
+            {"accepted_failures": ["other-turn"]} if tamper == "wrong_id" else {}
+        )
+        messages = (
+            *prior_messages,
+            Message.user("缺少真实承接", metadata=metadata),
+            Message.assistant("伪造完成"),
+        )
+        tampered = ConversationCheckpoint(
+            ConversationState(
+                messages,
+                turn_index=len(prior_boundaries) + 1,
+                turn_boundaries=(*prior_boundaries, len(messages)),
+            ),
+            ReminderState(),
+        )
+        with pytest.raises(ValueError, match="待承接的失败身份"):
+            await store.finish_turn(
+                next_turn,
+                "succeeded",
+                checkpoint_json=encode_checkpoint(tampered),
+                accepted_failures=("failed-turn",),
+            )
+    finally:
+        await store.close()

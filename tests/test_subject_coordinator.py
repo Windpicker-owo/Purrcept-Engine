@@ -1535,3 +1535,196 @@ async def test_close_waits_for_already_finished_commit_callback(
     monkeypatch.setattr(service.session, "close", finish_session)
     await service.close()
     assert not service.commits and service.failure is None
+
+
+@pytest.mark.asyncio
+async def test_foreground_accepts_failed_turn_across_multi_turn_and_mid_turn_intake(
+    rig: _Rig,
+) -> None:
+    """真实 Store+ContinuousSession+ForegroundService：多轮失败承接与中途并入不破坏边界校验。"""
+    from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+
+    # Turn 1 成功；Turn 2 两次尝试均失败；Turn 3 首轮调用工具触发中途并入，随后完成；Turn 4 成功。
+    rig.generation.blocks[4] = asyncio.Event()
+    rig.generation.responses.extend(
+        (
+            ModelResponse(Message.assistant("第一轮完成")),
+            ModelUnavailableError("turn2-attempt1"),
+            ModelUnavailableError("turn2-attempt2"),
+            ModelResponse(
+                Message(
+                    MessageRole.ASSISTANT,
+                    (
+                        ToolCallBlock(
+                            "echo-t3",
+                            "play_action",
+                            arguments={
+                                "action_code": "from world import me\n"
+                                'return await me.console.echo(text="turn3-tool")'
+                            },
+                        ),
+                    ),
+                )
+            ),
+            ModelResponse(Message.assistant("第三轮承接并融合中途输入后完成")),
+            ModelResponse(Message.assistant("第四轮正常继续")),
+        )
+    )
+    await rig.coordinator.start()
+
+    in1 = await _admit(rig, "multi-1", "第一轮输入", context=InputContext(minimum_wake=True))
+    await _stage(rig, in1, "processed")
+    assert (await rig.store.get_session("foreground")).version == 1
+
+    in2 = await _admit(rig, "multi-2", "第二轮会失败", context=InputContext(minimum_wake=True))
+    await _stage(rig, in2, "failed")
+    failures = await rig.store.failed_turns("foreground")
+    assert len(failures) == 1
+    failed_turn_id = failures[0].turn_id
+    assert (await rig.store.get_session("foreground")).version == 1
+
+    # Turn 3 承接 Turn 2，并在工具返回前中途并入新刺激。
+    in3 = await _admit(rig, "multi-3", "第三轮初始输入", context=InputContext(minimum_wake=True))
+    for _ in range(4):
+        await asyncio.wait_for(rig.generation.arrivals.get(), 5)
+    intake_id = await _admit(
+        rig, "multi-3-intake", "第三轮中途补充", context=InputContext(minimum_wake=True)
+    )
+    await _stage(rig, intake_id, "foreground")
+    rig.generation.blocks[4].set()
+    await _stage(rig, in3, "processed")
+    await _stage(rig, intake_id, "processed")
+
+    assert rig.store.authority_failure is None
+    assert rig.coordinator.failure is None
+    assert await rig.store.failed_turns("foreground") == ()
+    session_after_t3 = await rig.store.get_session("foreground")
+    assert session_after_t3.version == 2 and session_after_t3.checkpoint_json is not None
+    cp3 = decode_checkpoint(session_after_t3.checkpoint_json)
+    assert len(cp3.history.turn_boundaries) == 2
+    t3_start = cp3.history.turn_boundaries[0]
+    assert cp3.history.messages[t3_start].metadata.get("accepted_failures") == (failed_turn_id,)
+    assert any("第三轮中途补充" in message.text for message in cp3.history.messages[t3_start + 1 :])
+    with sqlite3.connect(rig.directory / "state.sqlite3") as connection:
+        row = connection.execute(
+            "SELECT presented_in FROM failed_turns WHERE turn_id = ?", (failed_turn_id,)
+        ).fetchone()
+    assert row is not None and isinstance(row[0], str) and row[0] != failed_turn_id
+
+    # Turn 4 继续正常运行。
+    in4 = await _admit(rig, "multi-4", "第四轮输入", context=InputContext(minimum_wake=True))
+    await _stage(rig, in4, "processed")
+    assert (await rig.store.get_session("foreground")).version == 3
+    assert rig.store.authority_failure is None
+    assert rig.coordinator.failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_foreground_accepts_failed_turn_after_full_or_tail_history_compaction(
+    rig: _Rig, pinned: bool
+) -> None:
+    """复现真实线上崩溃：历史压缩将旧轮次压到尾部（全量或钉选后尾部摘要）后承接失败轮次。"""
+    from purrcept_engine.app.config import ContextSettings, RetrySettings
+    from purrcept_engine.domain.context.capacity import assess_capacity
+    from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+    from purrcept_engine.domain.context.history import HistoryMaintenance, HistoryPreparation
+    from purrcept_engine.domain.evidence.models import WakeupPlan
+
+    summary_backend = _Generation(
+        responses=deque((ModelResponse(Message.assistant('{"summary":"已压缩早期完整对话。"}')),))
+    )
+    maintenance = HistoryMaintenance(
+        rig.store,
+        rig.store,
+        summary_backend,
+        model="openai/summary",
+        retry=RetrySettings(attempts=1),
+        summary_capacity=lambda payload: check_capacity(payload, GenerationCapacity(300_000, 256)),
+        output_tokens=256,
+        diagnostic_bytes=1024,
+        compiler=compile_materials,
+    )
+    # 先装配紧凑容量评估器，在 2 轮长文本后触发 protected_turns=0 回退压缩。
+    preparation = HistoryPreparation(
+        rig.store,
+        maintenance,
+        backend=rig.generation,
+        model="openai/test",
+        assess=lambda payload: assess_capacity(payload, GenerationCapacity(8_000, 1000)),
+        context=ContextSettings(protected_turns=2),
+        compiler=compile_materials,
+    )
+    try:
+        await rig.coordinator.start()
+        # 前 2 轮正常完成（暂不开启历史压缩，积累足量旧消息）。
+        first_id = await _admit(
+            rig,
+            "compact-1",
+            "第一轮长对话：" + "甲" * 3500,
+            context=InputContext(minimum_wake=True),
+        )
+        await _stage(rig, first_id, "processed")
+        second_id = await _admit(
+            rig,
+            "compact-2",
+            "第二轮长对话：" + "乙" * 3500,
+            context=InputContext(minimum_wake=True),
+        )
+        await _stage(rig, second_id, "processed")
+        if pinned:
+            await rig.store.evidence.plan_wakeup(
+                WakeupPlan(
+                    id="pin-turn-0", due=time.time() + 3600, reason="钉选首轮", evidence=first_id
+                )
+            )
+
+        # Turn 3 失败并记入 failed_turns。
+        rig.generation.responses.extend(
+            (ModelUnavailableError("turn3-offline-1"), ModelUnavailableError("turn3-offline-2"))
+        )
+        third_id = await _admit(
+            rig, "compact-3", "第三轮失败输入", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, third_id, "failed")
+        failures = await rig.store.failed_turns("foreground")
+        assert len(failures) == 1
+        failed_turn_id = failures[0].turn_id
+
+        # Turn 4 前启用 HistoryPreparation：因只有 2 轮且超预算，触发 protected_turns=0 压缩！
+        # pinned=False -> messages=(summary,), turn_boundaries=()
+        # pinned=True  -> messages=(u0, a0, summary), turn_boundaries=(2,)
+        rig.coordinator.prepare_history = preparation
+        fourth_id = await _admit(
+            rig, "compact-4", "第四轮承接失败", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, fourth_id, "processed")
+
+        assert len(summary_backend.requests) == 1
+        assert rig.store.authority_failure is None
+        assert rig.coordinator.failure is None
+        assert await rig.store.failed_turns("foreground") == ()
+        saved = await rig.store.get_session("foreground")
+        assert saved.checkpoint_json is not None
+        cp = decode_checkpoint(saved.checkpoint_json)
+        expected_initial_index = 3 if pinned else 1
+        assert "已压缩早期完整对话" in cp.history.messages[expected_initial_index - 1].text
+        assert cp.history.messages[expected_initial_index].metadata.get("accepted_failures") == (
+            failed_turn_id,
+        )
+        with sqlite3.connect(rig.directory / "state.sqlite3") as connection:
+            row = connection.execute(
+                "SELECT presented_in FROM failed_turns WHERE turn_id = ?", (failed_turn_id,)
+            ).fetchone()
+        assert row is not None and isinstance(row[0], str) and row[0] != failed_turn_id
+
+        # 后续轮次继续正常提交。
+        rig.coordinator.prepare_history = None
+        fifth_id = await _admit(
+            rig, "compact-5", "第五轮继续", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, fifth_id, "processed")
+        assert rig.store.authority_failure is None
+        assert rig.coordinator.failure is None
+    finally:
+        await preparation.close()
