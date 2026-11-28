@@ -30,10 +30,9 @@ uv run purrcept-engine catalog           # 查看当前配置实际装配的 me.
 | `gpt_image` | `me.computer.gpt_image.*` | 无 | [常用工具、生图与子代理](utilities.md#openai-生图与编辑gpt_image) |
 | `subagent` | `me.activity` | 无 | [常用工具、生图与子代理](utilities.md#后台子代理subagent) |
 
-## 宿主默认能力与随仓本地插件
+## 宿主默认基础能力
 
 - **默认装配的基础能力**（无需写 `[[plugins]]` 即可使用）：`me.view_image`、`me.listen_audio`、`me.stickers.*`，说明见 [常用工具、生图与子代理](utilities.md#宿主默认基础能力)。
-- **随仓提供的本地插件**：[B 站只读插件（`local/bilibili:factory`）](bilibili.md)，位于仓库根目录 `plugins/bilibili/`（不随 wheel 发行，克隆仓库即可启用）。
 
 ## 编写与加载外部插件
 

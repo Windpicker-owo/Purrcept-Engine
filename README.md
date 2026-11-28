@@ -143,7 +143,7 @@ uv run python examples/action.py          # 加载本地 purrcept.toml（需先 
 | `gpt_image` | `me.computer.gpt_image.*` | 调用 OpenAI Images API 生成与编辑图像 | 无 |
 | `subagent` | `me.activity` | 受控后台子代理（调研 / 起草 / 自定义白名单能力委托） | 无 |
 
-此外，宿主默认装配看图（`me.view_image`）、听音频（`me.listen_audio`）与跨通道贴纸库（`me.stickers.*`）。仓库根目录 `plugins/bilibili/` 还随仓提供了一个只读 B 站本地插件（`local/bilibili:factory`）。详细说明见 **[插件目录](docs/plugins/README.md)**。
+此外，宿主默认装配看图（`me.view_image`）、听音频（`me.listen_audio`）与跨通道贴纸库（`me.stickers.*`）。详细说明见 **[插件目录](docs/plugins/README.md)**。
 
 ## 常用 CLI 命令
 
@@ -176,7 +176,7 @@ src/purrcept_engine/
 | [快速部署指南](docs/getting-started.md) | 干净 Windows 环境从零克隆、安装、配置、体检到首次对话与 WebUI |
 | [配置说明](docs/configuration.md) | `schema_version = 2` 配置详解、自动迁移、JEV 判断模型、存储保留与多主体同住 |
 | [架构与核心原理](docs/architecture.md) | 3 分钟全局导读、五层依赖边界、完整运行链路与插件开发契约 |
-| [插件目录](docs/plugins/README.md) | 全部 13 个内置插件与 B 站本地插件的配置与用法说明 |
+| [插件目录](docs/plugins/README.md) | 全部 13 个内置插件与外部插件接入的配置与用法说明 |
 | [运维、调试与开发](docs/operations.md) | SQLite v19 维护与升级、日志与 VS Code 调试、前端构建与发版打包 |
 | [贡献指南](CONTRIBUTING.md) | 工程哲学、注释规范、类型与测试验证流程 |
 

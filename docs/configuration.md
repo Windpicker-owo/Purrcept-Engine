@@ -228,10 +228,10 @@ entry = "bed"
 ```
 
 外部或本地插件通过 `entry` 显式指定加载入口：
-- **本地工作区插件**：`entry = "local/包名:factory"`（从配置文件旁的 `plugins/包名/` 加载，例如仓库自带的 `local/bilibili:factory`）。
+- **本地工作区插件**：`entry = "local/包名:factory"`（从配置文件旁的 `plugins/包名/` 加载）。
 - **已安装的第三方 Python 包**：`entry = "your_package.plugin:factory"`。
 
-所有 13 个内置插件与 B 站本地插件的完整配置项见 **[插件目录](plugins/README.md)**。
+所有 13 个内置插件与外部插件接入的完整配置项见 **[插件目录](plugins/README.md)**。
 
 ---
 

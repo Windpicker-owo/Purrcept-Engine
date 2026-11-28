@@ -116,7 +116,7 @@ exclude = [
 addopts = "--strict-config --strict-markers"
 asyncio_mode = "auto"
 testpaths = ["tests"]
-pythonpath = ["src", "plugins"]
+pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100
@@ -133,7 +133,7 @@ docstring-code-format = true
 venvPath = "."
 venv = ".venv"
 include = ["src", "tests", "examples"]
-extraPaths = ["src", "plugins"]
+extraPaths = ["src"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = "error"
