@@ -98,6 +98,7 @@ class CoordinatorStore(SessionStore, RequestEvidenceSink, MediaStore, Protocol):
         reason: str,
         *,
         request_id: str | None = None,
+        observe_per_source_limit: int | None = None,
     ) -> bool: ...
 
     async def register_minimum_wake_assessment(

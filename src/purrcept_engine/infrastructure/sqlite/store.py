@@ -482,11 +482,24 @@ class Store:
         reason: str,
         *,
         request_id: str | None = None,
+        observe_per_source_limit: int | None = None,
     ) -> bool:
         """CAS 采用注意模型对批次的处置分级。"""
+        if observe_per_source_limit is not None and (
+            isinstance(observe_per_source_limit, bool)
+            or not isinstance(observe_per_source_limit, int)
+            or observe_per_source_limit <= 0
+        ):
+            raise ValueError("单来源 observe 留存上限必须是正整数或 None。")
         return await self._submit(
             lambda connection: subject_storage.decide_inputs(
-                connection, expected, level, reason, request_id=request_id
+                connection,
+                expected,
+                level,
+                reason,
+                request_id=request_id,
+                max_input_bytes=self._max_input_bytes,
+                observe_per_source_limit=observe_per_source_limit,
             ),
             logical_bytes=len(serialization.encode((expected, reason)).encode("utf-8")),
             control=True,

@@ -40,6 +40,7 @@ class CoordinatorSettings:
     turn_seconds: float = 600.0
     proactive_thinking: bool = False
     proactive_idle_seconds: float = 300.0
+    observe_inbox_per_source_limit: int | None = None
 
     def __post_init__(self) -> None:
         for value in (self.attention_batch, self.max_requests):
@@ -65,3 +66,9 @@ class CoordinatorSettings:
             or self.proactive_idle_seconds <= 0
         ):
             raise ValueError("主动思考空闲间隔必须是有限正数。")
+        if self.observe_inbox_per_source_limit is not None and (
+            isinstance(self.observe_inbox_per_source_limit, bool)
+            or not isinstance(self.observe_inbox_per_source_limit, int)
+            or self.observe_inbox_per_source_limit <= 0
+        ):
+            raise ValueError("单来源 observe 留存上限必须是正整数或 None。")

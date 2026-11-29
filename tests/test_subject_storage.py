@@ -1,6 +1,8 @@
 """以隔离权威库验证筛选交接、失败恢复和会话安装的真实事务。"""
 
 import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -9,8 +11,9 @@ from purrcept_core.models import ConversationCheckpoint, ConversationState, Mess
 
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
+from purrcept_engine.domain.subject.models import InputProcessing
 from purrcept_engine.errors import SessionVersionChanged, StorageError
-from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite.store import PeerAdmission, Store
 
 
 def submission(native_id: str, *, wake: bool = False, text: str = "原始材料") -> InputSubmission:
@@ -433,5 +436,223 @@ async def test_finish_turn_rejects_tampered_checkpoint_missing_accepted_failures
                 checkpoint_json=encode_checkpoint(tampered),
                 accepted_failures=("failed-turn",),
             )
+    finally:
+        await store.close()
+
+
+async def test_observe_inbox_cap_folds_older_entries_per_source_and_accumulates(
+    tmp_path: Path,
+) -> None:
+    """单来源 observe 超上限时折叠更早原文并累加计数提示，原记录留库且不误伤其他来源。"""
+    store = await Store.open(tmp_path / "observe-cap.sqlite3")
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+    def make_sub(conv: str, native_id: str, text: str, *, wake: bool = False) -> InputSubmission:
+        return InputSubmission(
+            InputSource("qq", "3602291932", conv, "qq.message.received", native_id),
+            text,
+            now,
+            now,
+            context=InputContext(minimum_wake=wake),
+        )
+
+    async def get_items(ids: tuple[str, ...]) -> tuple[InputProcessing, ...]:
+        items: list[InputProcessing] = []
+        for iid in ids:
+            item = await store.input_processing(iid)
+            assert item is not None
+            items.append(item)
+        return tuple(items)
+
+    try:
+        a_ids: list[str] = []
+        for idx in range(1, 4):
+            adm = await store.admit(make_sub("group:busy", f"a{idx}", f"水聊{idx}"))
+            a_ids.append(adm.input_id)
+        b_ids: list[str] = []
+        for idx in range(1, 3):
+            adm = await store.admit(make_sub("group:quiet", f"b{idx}", f"安静{idx}"))
+            b_ids.append(adm.input_id)
+
+        batch1 = tuple(a_ids + b_ids)
+        assert await store.submit_inputs(await get_items(batch1), minimum_wake=False) is True
+        assert (
+            await store.decide_inputs(
+                await get_items(batch1),
+                "observe",
+                "decision.batch_judgment",
+                request_id="req-1",
+                observe_per_source_limit=2,
+            )
+            is True
+        )
+
+        p_a1 = await store.input_processing(a_ids[0])
+        assert p_a1 is not None and p_a1.stage == "processed"
+        assert p_a1.reason == "observe.inbox_capped"
+        orig_a1 = await store.get_input(a_ids[0])
+        assert orig_a1 is not None and orig_a1.text == "水聊1"
+
+        for bid in b_ids:
+            pb = await store.input_processing(bid)
+            assert pb is not None and pb.stage == "submitted"
+
+        for idx in range(4, 6):
+            adm = await store.admit(make_sub("group:busy", f"a{idx}", f"水聊{idx}"))
+            a_ids.append(adm.input_id)
+        batch2 = (a_ids[3], a_ids[4])
+        assert await store.submit_inputs(await get_items(batch2), minimum_wake=False) is True
+        assert (
+            await store.decide_inputs(
+                await get_items(batch2),
+                "observe",
+                "decision.batch_judgment",
+                request_id="req-2",
+                observe_per_source_limit=2,
+            )
+            is True
+        )
+
+        for dropped_id in a_ids[:3]:
+            pd = await store.input_processing(dropped_id)
+            assert pd is not None and pd.stage == "processed"
+
+        wake_adm = await store.admit(make_sub("private:owner", "w1", "叫醒你", wake=True))
+        assert (
+            await store.submit_inputs(await get_items((wake_adm.input_id,)), minimum_wake=True)
+            is True
+        )
+        records = await store.take_foreground_inputs()
+        overflows = [r for r in records if r.source.event_kind == "observe.overflow"]
+        assert len(overflows) == 1
+        assert overflows[0].source.conversation_id == "group:busy"
+        assert "3 条更早的 observe 刺激" in overflows[0].text
+        texts = [r.text for r in records if r.source.event_kind != "observe.overflow"]
+        assert texts == ["安静1", "安静2", "水聊4", "水聊5", "叫醒你"]
+        rec_ids = [r.input_id for r in records]
+        assert rec_ids.index(overflows[0].input_id) < rec_ids.index(a_ids[3])
+    finally:
+        await store.close()
+
+
+async def _assess_observation(store: Store, item: InputSubmission) -> InputProcessing:
+    """接管普通输入并停在注意判断提交之前，便于控制测试中的交错顺序。"""
+    admission = await store.admit(item)
+    state = await store.input_processing(admission.input_id)
+    assert state is not None and await store.submit_inputs((state,), minimum_wake=False)
+    assessing = await store.input_processing(admission.input_id)
+    assert assessing is not None
+    return assessing
+
+
+@pytest.mark.parametrize(
+    ("max_inputs", "max_bytes", "wake_bytes", "notice_fits"),
+    [(8, 300, 1, False), (8, 512, 256, True), (2, 1024, 1, True)],
+    ids=["archive-on-fold", "reclaim-bytes", "reclaim-slot"],
+)
+async def test_observe_overflow_leaves_capacity_for_wake(
+    tmp_path: Path, max_inputs: int, max_bytes: int, wake_bytes: int, notice_fits: bool
+) -> None:
+    """折叠时遵守全局额度，唤醒准入可回收尚未交付的提示并保留记录。"""
+    path = tmp_path / "observe-quota.sqlite3"
+    store = await Store.open(path, max_inputs=max_inputs, max_input_bytes=max_bytes)
+    try:
+        for native_id in ("old", "recent"):
+            assessed = await _assess_observation(store, submission(native_id, text="x"))
+            assert await store.decide_inputs(
+                (assessed,), "observe", "观察", observe_per_source_limit=1
+            )
+
+        with closing(sqlite3.connect(path)) as connection:
+            (notice_id,) = connection.execute(
+                "SELECT input_id FROM inputs WHERE event_kind='observe.overflow'"
+            ).fetchone()
+        pending = await store.pending()
+        assert sum(record.logical_bytes for record in pending) <= max_bytes
+        assert any(record.input_id == notice_id for record in pending) is notice_fits
+
+        wake = await store.admit(submission("wake", wake=True, text="w" * wake_bytes))
+        pending = await store.take_foreground_inputs()
+        assert tuple(record.input_id for record in pending) == (assessed.input_id, wake.input_id)
+        archived_notice = await store.get_input(notice_id)
+        assert archived_notice is not None and archived_notice.state == "processed"
+        assert "1 条更早的 observe 刺激" in archived_notice.text
+        assert (await store.get_native_input(submission("old").source)) is not None
+    finally:
+        await store.close()
+
+
+async def test_observe_overflow_keeps_peer_checkpoint_across_reopen(tmp_path: Path) -> None:
+    """较晚写入的折叠提示不重置已到上限的同伴步数，重启后仍适用。"""
+    path = tmp_path / "observe-peer.sqlite3"
+    peer = PeerAdmission("partner", max_steps=1, cooldown_seconds=600)
+    store = await Store.open(path)
+    try:
+        older = await _assess_observation(store, submission("older"))
+        assert await store.decide_inputs((older,), "observe", "观察", observe_per_source_limit=1)
+        recent = await _assess_observation(store, submission("recent"))
+        assert (await store.admit(submission("peer-1"), peer=peer)).disposition == "wake"
+        assert (await store.admit(submission("peer-2"), peer=peer)).disposition == "observe"
+        checkpoint = await store.peer_checkpoint()
+        assert checkpoint[1] == 1
+        assert await store.decide_inputs((recent,), "observe", "观察", observe_per_source_limit=1)
+        assert await store.peer_checkpoint() == checkpoint
+    finally:
+        await store.close()
+
+    store = await Store.open(path)
+    try:
+        assert await store.peer_checkpoint() == checkpoint
+        assert (await store.admit(submission("peer-3"), peer=peer)).disposition == "observe"
+        ordinary = submission("peer-reset")
+        await store.admit(
+            replace(ordinary, source=replace(ordinary.source, event_kind="observe.overflow"))
+        )
+        assert (await store.peer_checkpoint())[1] == 0
+    finally:
+        await store.close()
+
+
+async def test_observe_overflow_event_name_does_not_exempt_external_inputs(tmp_path: Path) -> None:
+    """同名插件事件仍计入上限，外部上下文也不能冒充提示累计数。"""
+    store = await Store.open(tmp_path / "observe-event.sqlite3")
+    try:
+        input_ids: list[str] = []
+        for text in ("第一条", "第二条", "第三条"):
+            external = submission("external", text=text)
+            external = replace(
+                external,
+                source=replace(
+                    external.source, event_kind="observe.overflow", native_event_id=None
+                ),
+                context=InputContext(details_json='{"kind":"observe_overflow","dropped_count":99}'),
+            )
+            assessed = await _assess_observation(store, external)
+            input_ids.append(assessed.input_id)
+            assert await store.decide_inputs(
+                (assessed,), "observe", "观察", observe_per_source_limit=1
+            )
+
+        notice, retained = await store.pending()
+        assert notice.input_id not in input_ids
+        assert "2 条更早的 observe 刺激" in notice.text
+        assert retained.input_id == input_ids[-1]
+    finally:
+        await store.close()
+
+
+async def test_decide_inputs_rejects_invalid_observe_limit(tmp_path: Path) -> None:
+    store = await Store.open(tmp_path / "observe-limit-err.sqlite3")
+    try:
+        adm = await store.admit(submission("bad-lim", text="x"))
+        first = await store.input_processing(adm.input_id)
+        assert first is not None
+        assert await store.submit_inputs((first,), minimum_wake=False) is True
+        item = await store.input_processing(adm.input_id)
+        assert item is not None
+        with pytest.raises(ValueError, match="正整数"):
+            await store.decide_inputs((item,), "observe", "r", observe_per_source_limit=0)
+        with pytest.raises(ValueError, match="正整数"):
+            await store.decide_inputs((item,), "observe", "r", observe_per_source_limit=True)
     finally:
         await store.close()

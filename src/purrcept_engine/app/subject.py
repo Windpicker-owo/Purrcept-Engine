@@ -336,6 +336,7 @@ async def build_subject(
             config.subject.foreground_turn.total_seconds,
             config.subject.proactive_thinking,
             config.subject.proactive_idle_seconds,
+            config.subject.observe_inbox_per_source_limit,
         ),
         instructions=instructions,
         execute=execute,
