@@ -1,10 +1,4 @@
-"""主动思考的运行期开关、静默期限与主脑唤醒期限，不拥有额外调度循环。
-
-SubjectService 创建本对象，唯一刺激协调者在等待前调用 tick。真实新输入按同库
-接管游标只复位静默期限；主脑轮次结束后复位唤醒期限，注意处理不能推迟后者。
-任一期限到达且主脑空闲时产生一次刺激；明确睡眠暂停两个期限，起床后重新计时。
-页面切换与接管串行，重启从配置重新计时，不补发停机或忙碌期间错过的多个周期。
-"""
+"""主动思考定时调度：管理静默间隔、主脑空闲保底唤醒及运行期开关。"""
 
 from __future__ import annotations
 
@@ -25,19 +19,9 @@ if TYPE_CHECKING:
 
 
 class ProactiveThinking:
-    """主体持有的运行期选项，所有调用限定在同一事件循环。
-
-    配置给出默认开关及正间隔；控制只改变本次运行。changed 唤醒协调者，revision
-    只随开关更改递增，不因页面轮询或时间流逝失效。tick 与 set_enabled 共用锁，
-    禁用返回后不再接受新空闲刺激，已经接管的事实仍按正常队列处理。
-    """
+    """运行期主动思考开关与双期限（静默期限 / 主脑空闲期限）计时器。"""
 
     def __init__(self, runtime: SubjectService) -> None:
-        """借用主体的提交、资格与配置，不在构造时创建任务或读取数据库。
-
-        Args:
-            runtime: 创建并关闭本对象的主体所有者。
-        """
         self.runtime = runtime
         self.enabled = runtime.settings.proactive_thinking
         self.seconds = runtime.settings.proactive_idle_seconds
@@ -53,11 +37,7 @@ class ProactiveThinking:
         self.last_error: str | None = None
 
     def snapshot(self) -> JsonObject:
-        """返回有限运行状态；读取不推进计时、发刺激或改变控制版本。
-
-        Returns:
-            开关、控制版本、间隔及最近一次生成/背压事实，不泄露单调时钟原值。
-        """
+        """返回主动思考开关、修订号与最近触发状态投影。"""
         return {
             "enabled": self.enabled,
             "revision": str(self.revision),
@@ -68,16 +48,7 @@ class ProactiveThinking:
         }
 
     async def set_enabled(self, enabled: bool, *, expected_revision: str) -> None:
-        """按页面观察版本修改开关，开启时从完整间隔重新计时。
-
-        Args:
-            enabled: 本次运行是否允许周期性空闲刺激。
-            expected_revision: 页面最后看到的控制版本，等待后仍须复查。
-
-        Raises:
-            ControlError: 布尔参数无效或控制版本过期。
-            HostStateError: 主体已开始关闭。
-        """
+        """校验修订号后切换运行期主动思考开关。"""
         if not isinstance(enabled, bool):
             raise ControlError("主动思考开关必须是布尔值。")
         async with self.lock:
@@ -96,12 +67,7 @@ class ProactiveThinking:
             self.changed.set()
 
     def foreground_finished(self) -> None:
-        """前台结案后重新等待完整间隔，成功、失败与抢占使用相同起点。
-
-        Note:
-            前台在 finally 中同步调用，早于完成通知和协调者重新查询。
-            忙碌时间不计入空闲间隔，轮内请求与注意判断均不刷新此期限。
-        """
+        """前台轮次结束后重置静默与空闲唤醒计时起点。"""
         now = asyncio.get_running_loop().time()
         self.quiet_deadline = now + self.seconds
         self.wake_deadline = now + self.seconds
@@ -110,24 +76,7 @@ class ProactiveThinking:
     async def tick(
         self, *, foreground_busy: bool, attention_busy: bool, sleeping: bool = False
     ) -> float | None:
-        """协调者在等待前检查是否到期，返回下一次检查的剩余秒数。
-
-        Args:
-            foreground_busy: 是否仍持有前台调用，包括尚未结束的准备阶段。
-            attention_busy: 是否仍持有注意调用；只阻止静默触发，不推迟主脑期限。
-            sleeping: 已提交的休息事实；暂停而不改开关，起床后重新等待完整间隔。
-
-        Returns:
-            最近期限的剩余秒数或已接管后的0；禁用及主脑忙碌时为 None。
-
-        Raises:
-            StorageError: 除正式接管容量不足以外的权威故障保持原异常。
-
-        Note:
-            输入容量不足时记录 last_error，等待完整间隔再尝试新的周期，不删输入、
-            不放宽额度、不热循环。观察冲突同样等待完整间隔，但新输入和注意处理
-            不能复位主脑期限。忙碌期间不累计唤醒，结案后重新等待完整间隔。
-        """
+        """检查是否达到主动思考触发期限；触发时提交空闲刺激，否则返回距下次检查的秒数。"""
         async with self.lock:
             if sleeping:
                 self.quiet_deadline = None
@@ -149,8 +98,6 @@ class ProactiveThinking:
             self.sequence, self.blocked = sequence, blocked
             if foreground_busy:
                 return None
-            # 两个期限独立推进：新背景刺激和 observe 不能让主脑无限饥饿。
-            # 接管失败的退避独立于这两个期限，避免已到期时反复撞满缓存。
             if self.next_attempt is not None and self.next_attempt > now:
                 return self.next_attempt - now
             remaining = self.wake_deadline - now

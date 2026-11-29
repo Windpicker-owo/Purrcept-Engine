@@ -1,9 +1,6 @@
-"""把已取得模型、账本和插件状态装配为实际主体入口，不拥有 Core 循环。
+"""将已初始化的模型客户端、存储与插件装配为前台主体服务与历史摘要维护器。"""
 
-固定指令与能力目录只在此构造一次。每个请求异步读取提交后的计划、活动、
-插件状态及技能，再交给同步 user 尾部。前台与反思各自维护历史与预算；
-客户端和插件资源的最终关闭仍归 EngineHost。
-"""
+from __future__ import annotations
 
 import asyncio
 import hashlib
@@ -22,39 +19,37 @@ from purrcept_core.models import (
     ModelSettings,
 )
 
-from purrcept_engine.app.config import DecisionModelSettings, EngineConfig, GenerationModelSettings
+from purrcept_engine.app.config import (
+    DecisionModelSettings,
+    EngineConfig,
+    GenerationModelSettings,
+    StorageSettings,
+)
 from purrcept_engine.domain.context.capacity import (
     CapacityAssessment,
     CapacityError,
     DecisionCapacity,
     GenerationCapacity,
+    UsageMeter,
     assess_capacity,
     check_capacity,
 )
 from purrcept_engine.domain.context.delivery import ToolDeliveryGate
-from purrcept_engine.domain.context.history import HistoryMaintenance
-from purrcept_engine.domain.context.history_preparation import HistoryPreparation
+from purrcept_engine.domain.context.history import HistoryMaintenance, HistoryPreparation
 from purrcept_engine.domain.context.maintenance import SummaryError
 from purrcept_engine.domain.context.materials import media_blocks
-from purrcept_engine.domain.context.usage import UsageMeter
-from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.catalog import Catalog
+from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.inputs.models import MediaReference
 from purrcept_engine.domain.model_requests.service import RequestBudget, prepare_off_loop
 from purrcept_engine.domain.subject.attention import AttentionModel
-from purrcept_engine.domain.subject.background import BackgroundService
-from purrcept_engine.domain.subject.background_ports import BackgroundSettings
-from purrcept_engine.domain.subject.foreground_service import ForegroundBinding
 from purrcept_engine.domain.subject.foreground_tools import (
     ForegroundTools,
     foreground_instructions,
     format_character_card,
 )
 from purrcept_engine.domain.subject.ports import ActionCallback
-from purrcept_engine.domain.subject.prompts import (
-    SLEEP_HISTORY_PREVIEW_PROMPT,
-)
-from purrcept_engine.domain.subject.reflection_tools import reflection_instructions
+from purrcept_engine.domain.subject.prompts import SLEEP_HISTORY_PREVIEW_PROMPT
 from purrcept_engine.domain.subject.service import SubjectService
 from purrcept_engine.domain.subject.session import DynamicState
 from purrcept_engine.domain.subject.settings import CoordinatorSettings, SubjectModel
@@ -67,22 +62,19 @@ from purrcept_engine.values import JsonObject
 _logger = logging.getLogger(__name__)
 
 
+def diagnostic_trace_bytes(storage: StorageSettings) -> int:
+    """按存储调试策略换算单次模型请求的流式诊断缓冲字节上限。"""
+    if storage.debug_trace_max_count == 0 or storage.debug_trace_max_mb == 0:
+        return 0
+    return min(262_144, storage.debug_trace_max_mb * 1024 * 1024)
+
+
 @dataclass(frozen=True, slots=True)
 class SubjectAssembly:
-    """宿主持有的主体及摘要资源，客户端仅借用，不在此重复构造或关闭。
-
-    Attributes:
-        service: 已装配的业务服务，能力入口借用其已有状态。
-        foreground_history: 前台已提交历史的独立维护所有者。
-        evidence: 共享原文的版本化阅读服务；Notebook 独立提供长期记忆能力。
-        background: 同一主体的独立反馈和反思所有者。
-        sleep_history: 睡眠期间的一次前台压缩所有者，不与正常首发预检共享在途状态。
-    """
+    """宿主持有的主体服务与前台/睡眠历史维护所有者。"""
 
     service: SubjectService
     foreground_history: HistoryPreparation
-    evidence: EvidenceService
-    background: BackgroundService
     sleep_history: HistoryPreparation
 
 
@@ -97,51 +89,18 @@ async def build_subject(
     plugins: Mapping[str, PluginRuntime],
     can_start: Callable[[], None],
     wakeup_committed: Callable[[], None],
-    evidence: EvidenceService,
 ) -> SubjectAssembly:
-    """按配置选择命名资源，恢复各用途用量锚点并连接领域所有者。
-
-    Args:
-        config: 已校验的宿主配置声明，不在构造时连接外部服务。
-        store: 应用借出的领域存储端口，实际连接和关闭归资源所有者。
-        catalog: 全部已启用插件共同生成的冻结目录。
-        generation: 按配置名注入的生成后端集合。
-        decisions: 按配置名注入的专用判断后端集合。
-        execute: 当前主体执行受限行动的有限入口。
-        plugins: 本实例已装配的插件运行资源，不执行隐式发现。
-        can_start: 实际派发前重新检查的资格回调，等待后仍须复核。
-        wakeup_committed: 计划提交后唤醒调度器的回调，不直接执行计划。
-        evidence: 共享原文的版本化阅读服务；Notebook 独立提供长期记忆能力。
-
-    Returns:
-        已连接前台、行为评审、共享证据及各自历史维护所有者的主体装配结果。
-
-    Raises:
-        TypeError: 已校验主体用途没有生成模型声明。
-
-    Note:
-        所有模型共用完整请求的多模态 token 估算，不根据模型名猜窗口或选择公式。
-        外部模型不可用沿原预算失败，不从其余配置寻找替代模型。
-    """
+    """装配前台主脑、可选专用注意判断模型、历史摘要压缩与直达前台的可靠反馈桥接。"""
     foreground_name = config.subject.foreground
     foreground_settings = config.models[foreground_name]
-    reflection_name = config.subject.reflection
-    reflection_settings = config.models[reflection_name]
-    if not isinstance(foreground_settings, GenerationModelSettings) or not isinstance(
-        reflection_settings, GenerationModelSettings
-    ):
-        raise TypeError("已校验主体用途没有生成模型声明。")
+    if not isinstance(foreground_settings, GenerationModelSettings):
+        raise TypeError("subject.foreground 必须绑定生成模型声明。")
 
-    # 预检和请求证据按配置名绑定参数。同一服务端模型 ID 可以对应不同强度。
     foreground_compiler = partial(
         compile_materials, reasoning_effort=foreground_settings.reasoning_effort
     )
-    reflection_compiler = partial(
-        compile_materials, reasoning_effort=reflection_settings.reasoning_effort
-    )
 
     async def usage_for(name: str, owner: str) -> UsageMeter:
-        """用明确用途、配置名、端点及模型隔离实际用量，不把凭据写入绑定。"""
         settings = config.models[name]
         binding = hashlib.sha256(
             encode(
@@ -159,7 +118,6 @@ async def build_subject(
         return UsageMeter(store, binding, identity, await store.get_usage_anchor(binding))
 
     foreground_usage = await usage_for(foreground_name, "foreground")
-    behavior_usage = await usage_for(reflection_name, "behavior_review")
 
     def capacity_for(
         settings: GenerationModelSettings | DecisionModelSettings,
@@ -167,7 +125,6 @@ async def build_subject(
         enforce: bool,
         usage: UsageMeter,
     ) -> Callable[[JsonObject], CapacityAssessment]:
-        """为一个模型声明绑定完整请求容量评估或强制核验。"""
         declaration = (
             GenerationCapacity(
                 settings.context_window,
@@ -179,7 +136,6 @@ async def build_subject(
         )
 
         def measure(payload: JsonObject) -> CapacityAssessment:
-            """按绑定的模型容量声明评估这份完整请求。"""
             operation = check_capacity if enforce else assess_capacity
             return operation(
                 payload,
@@ -192,72 +148,48 @@ async def build_subject(
 
         return measure
 
-    capacity_policy = {
-        "compiler": compiler_identity("generation"),
-        "model": reflection_settings.model,
-        "window": reflection_settings.context_window,
-        "output": reflection_settings.max_output_tokens,
-        "input_limit": reflection_settings.input_limit,
-        "contents": reflection_settings.supports_contents,
-        "context": config.context.model_dump(mode="json"),
-    }
-    # 字段进入请求容量估算。保留省略时的原策略身份，避免升级误解锁积压评审。
-    if reflection_settings.reasoning_effort is not None:
-        capacity_policy["reasoning_effort"] = reflection_settings.reasoning_effort
-    capacity_key = hashlib.sha256(encode(capacity_policy).encode()).hexdigest()
-    await store.feedback.configure_capacity(capacity_key)
-
     ledger = store.evidence
-    diagnostic_bytes = config.diagnostics.max_bytes
+    diagnostic_bytes = diagnostic_trace_bytes(config.storage)
 
-    async def history_for(
-        name: str, settings: GenerationModelSettings, owner: str, usage: UsageMeter
-    ) -> HistoryPreparation:
-        """各维护用途独占在途状态，底层直接复用目标会话自身的模型配置与权威 CAS。"""
-        summary_usage = await usage_for(name, "summary:" + owner)
-        compiler = partial(compile_materials, reasoning_effort=settings.reasoning_effort)
+    async def history_for(owner: str) -> HistoryPreparation:
+        summary_usage = await usage_for(foreground_name, "summary:" + owner)
         return HistoryPreparation(
             store,
             HistoryMaintenance(
                 store,
                 store,
-                generation[name],
-                model=settings.model,
-                summary_capacity=capacity_for(settings, enforce=True, usage=summary_usage),
+                generation[foreground_name],
+                model=foreground_settings.model,
+                summary_capacity=capacity_for(
+                    foreground_settings, enforce=True, usage=summary_usage
+                ),
                 retry=config.subject.summary_retry,
-                output_tokens=settings.max_output_tokens,
+                output_tokens=foreground_settings.max_output_tokens,
                 observe_usage=summary_usage.observe,
                 media_cleanup_threshold_bytes=config.context.media_cleanup_threshold_bytes,
                 diagnostic_bytes=diagnostic_bytes,
                 can_start=can_start,
-                compiler=compiler,
+                compiler=foreground_compiler,
             ),
-            backend=generation[name],
-            model=settings.model,
-            assess=capacity_for(settings, enforce=False, usage=usage),
+            backend=generation[foreground_name],
+            model=foreground_settings.model,
+            assess=capacity_for(foreground_settings, enforce=False, usage=foreground_usage),
             context=config.context,
-            usage=usage,
-            compiler=compiler,
+            usage=foreground_usage,
+            compiler=foreground_compiler,
         )
 
-    history = await history_for(
-        foreground_name, foreground_settings, "foreground", foreground_usage
-    )
-    sleep_history = await history_for(
-        foreground_name, foreground_settings, "sleep", foreground_usage
-    )
+    history = await history_for("foreground")
+    sleep_history = await history_for("sleep")
 
     async def native(media: tuple[MediaReference, ...]) -> tuple[ContentBlock, ...]:
-        """从权威媒体存储展开已接管的原生内容。"""
         return await media_blocks(store, media)
 
     async def attention_work() -> JsonObject:
-        """注意只取得有限相关背景，完整未决状态保留给前台真实请求。"""
         session = await store.get_session_state("foreground")
         turn = None if session.active_turn is None else await store.get_turn(session.active_turn)
         plans = await ledger.pending_plans(limit=32)
         activities = await store.activity_records()
-        # 相关工作背景有明确范围，不能把当前原文不存在的关系补成已知内容。
         return {
             "coverage": "当前前台输入、至多32项待办计划与活动；不含完整前台历史。",
             "current_turn": None
@@ -281,20 +213,13 @@ async def build_subject(
         }
 
     async def refresh(budget: RequestBudget) -> DynamicState:
-        """在原轮次预算内读取最新已提交工作，构建动态尾部。"""
         budget.check()
-        # Ordering: 当前未决材料全部重新核验，不能用注意的有限背景或已投递
-        # 邮箱代替仍有效监管、未完成计划和真实调用事实。超额由完整请求拒绝。
         work = await store.subject_work()
         materials: JsonObject = {}
         for name, runtime in plugins.items():
             if runtime.prepare_request is not None:
-                # 轮次预检和逻辑请求派发前刷新；同步 Reminder.resolve 只借用
-                # 已完成材料，同一次传输重试不会再次扫文件或改变请求。
                 materials[name] = await runtime.prepare_request()
         budget.check()
-        # Ordering: 插件准备可能等待 I/O；时钟取在等待结束后。每次逻辑请求刷新，
-        # 同一请求的传输重试仍使用已冻结材料，不把旧状态冒充实时采样。
         now = datetime.now().astimezone()
         return DynamicState.from_payload(
             {
@@ -318,26 +243,23 @@ async def build_subject(
             }
         )
 
+    async def _sleep_action_blocked(source: str) -> ActionRecord:
+        del source
+        raise RuntimeError("睡眠历史预览仅用于容量计量，不允许执行行动。")
+
     sleep_tools = ForegroundTools(
-        evidence,
         ledger,
-        ForegroundBinding(
-            execute,
-            native,
-            wakeup_committed,
-            "",
-            lambda: False,
-            ToolDeliveryGate(compiler=foreground_compiler),
-        ),
+        play_action=_sleep_action_blocked,
+        media_blocks=native,
+        wakeup_committed=wakeup_committed,
         check=can_start,
+        delivery=ToolDeliveryGate(compiler=foreground_compiler),
+        page_chars=config.context.page_chars,
     ).tools
 
-    async def compact_sleep_history() -> None:
-        """在主脑空闲时尝试一次旧历史摘要，实际安装仍遵守原保护与版本门槛。
+    instructions = foreground_instructions(config.subject.character.record(), catalog)
 
-        此布局携带与前台一致的固定指令与工具声明以复用前缀缓存，但不赋予任何行动资格，
-        也不提交新的主脑输入。下一次真实唤醒仍以完整工具目录和实际新输入再次预检。
-        """
+    async def compact_sleep_history() -> None:
         budget = RequestBudget(
             max_requests=1,
             deadline=asyncio.get_running_loop().time() + config.subject.summary_retry.total_seconds,
@@ -348,7 +270,7 @@ async def build_subject(
             await sleep_history(
                 session,
                 SLEEP_HISTORY_PREVIEW_PROMPT.message(MessageRole.USER),
-                instructions=foreground_instructions(config.subject.character.record(), catalog),
+                instructions=instructions,
                 tools=sleep_tools,
                 settings=ModelSettings(max_output_tokens=foreground_settings.max_output_tokens),
                 dynamic=dynamic,
@@ -356,9 +278,13 @@ async def build_subject(
                 force=True,
             )
         except (CapacityError, ModelError, SummaryError, TimeoutError) as error:
-            # 睡眠维护拥有独立预算，耗尽时结束本次维护并记录失败。
-            sleep_history.last_failure = type(error).__name__
-            _logger.warning("睡眠历史维护保留原版本。", extra={"error_type": type(error).__name__})
+            sleep_history.last_failure = f"{type(error).__name__}: {error}"
+            _logger.warning(
+                "睡眠历史维护保留原版本：%s",
+                sleep_history.last_failure,
+                extra={"error_type": type(error).__name__},
+                exc_info=True,
+            )
 
     expression_sinks = [
         plugin.expression_sink for plugin in plugins.values() if plugin.expression_sink is not None
@@ -366,43 +292,28 @@ async def build_subject(
     if len(expression_sinks) > 1:
         raise ValueError("同一主体只能装配一个身体注意判断接收方。")
     expression_sink = expression_sinks[0] if expression_sinks else None
+
     attention: AttentionModel | None = None
     attention_name = config.subject.attention
     if attention_name is not None:
-        settings = config.models[attention_name]
+        att_settings = config.models[attention_name]
+        if not isinstance(att_settings, DecisionModelSettings):
+            raise TypeError("subject.attention 仅支持专用决策模型（kind = 'decision'）。")
         attention_usage = await usage_for(attention_name, "attention")
-        # 与前台使用同一角色配置和 Core 角色卡模板；不从聊天正文或平台昵称猜身份。
-        attention_profile = format_character_card(config.subject.character.record())
-        if isinstance(settings, DecisionModelSettings):
-            attention = AttentionModel(
-                decisions[attention_name],
-                settings.model,
-                capacity_for(settings, enforce=True, usage=attention_usage),
-                config.subject.attention_retry,
-                kind="decision",
-                expression=expression_sink is not None,
-                compiler=compile_materials,
-                profile=attention_profile,
-                observe_usage=attention_usage.observe,
-                supports_contents=settings.supports_contents,
-            )
-        else:
-            attention = AttentionModel(
-                generation[attention_name],
-                settings.model,
-                capacity_for(settings, enforce=True, usage=attention_usage),
-                config.subject.attention_retry,
-                kind="generation",
-                expression=expression_sink is not None,
-                output_tokens=settings.max_output_tokens,
-                compiler=partial(compile_materials, reasoning_effort=settings.reasoning_effort),
-                profile=attention_profile,
-                observe_usage=attention_usage.observe,
-                supports_contents=settings.supports_contents,
-            )
-    subject = SubjectService(
+        attention = AttentionModel(
+            decisions[attention_name],
+            att_settings.model,
+            capacity_for(att_settings, enforce=True, usage=attention_usage),
+            config.subject.attention_retry,
+            expression=expression_sink is not None,
+            compiler=compile_materials,
+            profile=format_character_card(config.subject.character.record()),
+            observe_usage=attention_usage.observe,
+            supports_contents=att_settings.supports_contents,
+        )
+
+    service = SubjectService(
         store,
-        evidence,
         ledger,
         catalog,
         subject=SubjectModel(
@@ -426,48 +337,17 @@ async def build_subject(
             config.subject.proactive_thinking,
             config.subject.proactive_idle_seconds,
         ),
-        instructions=foreground_instructions(config.subject.character.record(), catalog),
+        instructions=instructions,
         execute=execute,
         media=native,
         refresh=refresh,
         attention_context=attention_work,
+        feedback=store.feedback,
         wakeup_committed=wakeup_committed,
         can_start=can_start,
         prepare_history=history,
         compact_sleep_history=compact_sleep_history,
         media_cleanup_threshold_bytes=config.context.media_cleanup_threshold_bytes,
+        evidence_page_chars=config.context.page_chars,
     )
-    background = BackgroundService(
-        store,
-        store.feedback,
-        evidence,
-        ledger,
-        reflection=SubjectModel(
-            generation[reflection_name],
-            reflection_settings.model,
-            reflection_settings.max_output_tokens,
-            capacity_for(reflection_settings, enforce=True, usage=behavior_usage),
-            config.subject.reflection_retry,
-            compiler=reflection_compiler,
-            supports_contents=reflection_settings.supports_contents,
-            observe_usage=behavior_usage.observe,
-        ),
-        instructions=reflection_instructions(),
-        settings=BackgroundSettings(
-            diagnostic_bytes,
-            page_chars=config.context.page_chars,
-            batch_seconds=config.subject.reflection_batch_seconds,
-            successful_turns=config.subject.reflection_batch_turns,
-            max_requests=config.subject.reflection_turn.max_requests,
-            turn_seconds=config.subject.reflection_turn.total_seconds,
-            behavior_enabled=config.subject.behavior_review_enabled,
-        ),
-        media=native,
-        refresh=refresh,
-        prepare_history=None,
-        foreground_generation=lambda: subject.generation,
-        interrupt_foreground=subject.session.interrupt,
-        can_start=can_start,
-    )
-    subject.bind_background(background)
-    return SubjectAssembly(subject, history, evidence, background, sleep_history)
+    return SubjectAssembly(service, history, sleep_history)

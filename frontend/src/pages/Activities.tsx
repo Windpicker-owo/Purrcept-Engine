@@ -24,7 +24,17 @@ export function Activities({ client, state, selected, go }: { client: PanelClien
   const activities = state.snapshot?.activities ?? [];
   const liveId = activities.find((activity) => isLive(mark(activity.state).state))?.activity_id;
   return <>
-    <PageHeading title="活动">她在持续推进的目标。暂停和结束会等她把手头的步骤收好；恢复不会追加运行额度。</PageHeading>
+    <PageHeading
+      eyebrow="RECORDS // 持续推进的目标"
+      title="持续活动"
+      aside={
+        <Button variant="secondary" onClick={() => go({ page: "timeline", id: null })}>
+          返回行动记录
+        </Button>
+      }
+    >
+      她在持续推进的目标。暂停和结束会等她把手头的步骤收好；恢复不会追加运行额度。
+    </PageHeading>
     {activities.length === 0 ? <EmptyState icon="activity" title="没有活动">她开始一项持续的目标时会出现在这里。</EmptyState>
       : <div className="object-grid">{activities.map((activity) => <article className="activity-object" key={activity.activity_id} aria-current={selected === activity.activity_id ? "true" : undefined}>
         <div className="object-header"><h2>{activity.goal}</h2><StateMark {...mark(activity.state)} live={activity.activity_id === liveId} /></div>

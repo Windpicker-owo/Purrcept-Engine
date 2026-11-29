@@ -1,12 +1,4 @@
-"""真后台模式（True Admin Mode）本机管理 HTTP 路由装配。
-
-所有路由挂在主 WebServer 的 LocalHttpBoundary 之内（仅限 127.0.0.1 / localhost，
-非 GET 请求强制校验 X-Purrcept-Token），将请求分发至：
-1. /api/chat：网页对话与刺激测试台
-2. /api/config：purrcept.toml 可视化与源码双模编辑（admin_config.py）
-3. /api/notebooks*：Notebook 记忆与技能 Markdown 管理（admin_notebooks.py）
-4. /api/studio/* & /api/live2d/preferences：内嵌声线调音室与 Live2D 热更新
-"""
+"""真后台模式本机管理 HTTP 路由：对话调试、双模配置编辑、手账管理、存储统计清理与调音/Live2D。"""
 
 from __future__ import annotations
 
@@ -15,7 +7,7 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import Request
@@ -32,14 +24,18 @@ from purrcept_engine.app.admin_config import (
     save_config_file,
 )
 from purrcept_engine.app.admin_notebooks import (
+    NoteRename,
     NoteSave,
+    delete_note_sync,
     list_notebooks_sync,
     read_note_sync,
+    rename_note_sync,
     save_note_sync,
 )
 from purrcept_engine.app.config import EngineConfig
 from purrcept_engine.app.studio.server import Studio
 from purrcept_engine.errors import ConfigError, StorageError
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.plugins.live2d.preferences import (
     PreferenceConflict,
     Preferences,
@@ -48,16 +44,10 @@ from purrcept_engine.plugins.live2d.preferences import (
 )
 from purrcept_engine.values import ActionProtocolError, JsonObject, decode_object
 
+if TYPE_CHECKING:
+    from purrcept_engine.app.host import EngineHost
+
 _MAX_JSON_BODY = 256 * 1024
-
-
-@runtime_checkable
-class ChatAdminHost(Protocol):
-    """支持网页对话收发的宿主扩展协议。"""
-
-    async def query_chat(self, *, limit: int = 40) -> JsonObject: ...
-
-    async def submit_chat(self, text: str, *, sender_name: str = "Web 管理员") -> JsonObject: ...
 
 
 class _ChatPost(BaseModel):
@@ -85,8 +75,18 @@ async def _read_json(request: Request, *, max_bytes: int = _MAX_JSON_BODY) -> Js
     return decode_object(bytes(payload))
 
 
+def _format_validation_error(err: ActionProtocolError | ValidationError | ValueError) -> str:
+    if isinstance(err, ValidationError):
+        parts = [
+            f"{'.'.join(str(p) for p in item['loc'])}: {item['msg']}"
+            for item in err.errors(include_input=False, include_url=False)
+        ]
+        return redact_secrets("; ".join(parts))
+    return redact_secrets(str(err))
+
+
 def admin_routes(
-    host: object,
+    host: EngineHost,
     *,
     token: str,
     config_path: Path | None,
@@ -104,30 +104,32 @@ def admin_routes(
     studio = Studio(voice_path, sample_rate, ffmpeg_exe, token)
 
     async def chat_endpoint(request: Request) -> Response:
-        if not isinstance(host, ChatAdminHost):
-            return _json(
-                {"error": "chat_unavailable", "message": "当前宿主实例未开放对话调试入口。"},
-                503,
-            )
         if request.method == "GET":
             limit_param = request.query_params.get("limit", "40")
             limit = int(limit_param) if limit_param.isdigit() else 40
             return _json(await host.query_chat(limit=limit))
         try:
             body = _ChatPost.model_validate(await _read_json(request, max_bytes=32 * 1024))
-        except (ActionProtocolError, ValidationError):
-            return _json({"error": "chat_invalid", "message": "请填写非空的聊天消息。"}, 400)
+        except (ActionProtocolError, ValidationError) as err:
+            return _json(
+                {
+                    "error": "chat_invalid",
+                    "message": f"请填写非空的聊天消息（{_format_validation_error(err)}）。",
+                },
+                400,
+            )
         except ValueError as err:
             status = 413 if str(err) == "payload_too_large" else 400
             return _json(
-                {"error": "chat_invalid", "message": "消息内容无效或超过长度上限。"}, status
+                {"error": "chat_invalid", "message": f"消息内容无效或超过长度上限：{err}"},
+                status,
             )
         if not body.text.strip():
             return _json({"error": "chat_empty", "message": "消息内容不能为空白。"}, 400)
         try:
             receipt = await host.submit_chat(body.text, sender_name=body.sender_name.strip())
         except StorageError as err:
-            return _json({"error": err.code, "message": str(err)}, 409)
+            return _json({"error": err.code, "message": redact_secrets(str(err))}, 409)
         return _json(receipt, 202)
 
     async def config_endpoint(request: Request) -> Response:
@@ -143,7 +145,9 @@ def admin_routes(
                 view = await asyncio.to_thread(read_config_view, config_path)
                 return _json(view)
             except (OSError, UnicodeError, tomllib.TOMLDecodeError, ParseError) as err:
-                return _json({"error": "config_read_failed", "message": str(err)}, 409)
+                return _json(
+                    {"error": "config_read_failed", "message": redact_secrets(str(err))}, 409
+                )
 
         try:
             raw_payload = await _read_json(request, max_bytes=_MAX_JSON_BODY)
@@ -154,22 +158,18 @@ def admin_routes(
                 else VisualSave.model_validate(raw_payload)
             )
         except (ActionProtocolError, ValidationError) as err:
-            issues = (
-                "; ".join(
-                    ".".join(str(p) for p in item["loc"])
-                    for item in err.errors(include_input=False, include_url=False)
-                )
-                if isinstance(err, ValidationError)
-                else "json"
-            )
             return _json(
-                {"error": "config_invalid", "message": f"配置字段格式有误：{issues}"},
+                {
+                    "error": "config_invalid",
+                    "message": f"配置字段格式有误：{_format_validation_error(err)}",
+                },
                 400,
             )
         except ValueError as err:
             status = 413 if str(err) == "payload_too_large" else 400
             return _json(
-                {"error": "config_invalid", "message": "配置提交内容过大或格式无效。"}, status
+                {"error": "config_invalid", "message": f"配置提交内容过大或格式无效：{err}"},
+                status,
             )
 
         def save() -> JsonObject:
@@ -188,9 +188,17 @@ def admin_routes(
             )
             return _json(saved)
         except (ConfigError, ParseError, tomllib.TOMLDecodeError) as err:
-            return _json({"error": "config_rejected", "message": str(err)}, 409)
+            return _json({"error": "config_rejected", "message": redact_secrets(str(err))}, 409)
         except OSError as err:
             return _json({"error": "config_io", "message": f"配置写入失败：{err}"}, 500)
+
+    async def storage_stats_endpoint(request: Request) -> Response:
+        del request
+        return _json(await host.storage_stats())
+
+    async def storage_clean_endpoint(request: Request) -> Response:
+        del request
+        return _json(await host.run_storage_maintenance(optimize=True))
 
     async def notebooks_list(request: Request) -> Response:
         del request
@@ -214,16 +222,61 @@ def admin_routes(
             except (ValueError, UnicodeError, OSError) as err:
                 return _json({"error": "note_invalid", "message": str(err)}, 400)
 
+        if request.method == "DELETE":
+            instance = request.query_params.get("instance", "").strip()
+            rel_path = request.query_params.get("path", "").strip()
+            if not instance or not rel_path:
+                return _json({"error": "note_invalid", "message": "缺少笔记实例或路径参数。"}, 400)
+            async with note_lock:
+                try:
+                    deleted = await asyncio.to_thread(
+                        delete_note_sync, config_path, instance, rel_path, bound_roots=bound_roots
+                    )
+                    return _json(deleted)
+                except FileNotFoundError as err:
+                    return _json({"error": "note_missing", "message": str(err)}, 404)
+                except (ValueError, OSError) as err:
+                    return _json({"error": "note_invalid", "message": str(err)}, 400)
+
         try:
             body = NoteSave.model_validate(await _read_json(request, max_bytes=_MAX_JSON_BODY))
-        except ValueError:
-            return _json({"error": "note_invalid", "message": "笔记保存参数无效或超过上限。"}, 400)
+        except (ActionProtocolError, ValidationError, ValueError) as err:
+            status = 413 if str(err) == "payload_too_large" else 400
+            return _json(
+                {
+                    "error": "note_invalid",
+                    "message": f"笔记保存参数无效：{_format_validation_error(err)}",
+                },
+                status,
+            )
         async with note_lock:
             try:
                 saved = await asyncio.to_thread(
                     save_note_sync, config_path, body, bound_roots=bound_roots
                 )
                 return _json(saved)
+            except FileNotFoundError as err:
+                return _json({"error": "note_missing", "message": str(err)}, 404)
+            except (ValueError, OSError) as err:
+                return _json({"error": "note_conflict", "message": str(err)}, 409)
+
+    async def notebooks_rename(request: Request) -> Response:
+        try:
+            body = NoteRename.model_validate(await _read_json(request, max_bytes=16 * 1024))
+        except (ActionProtocolError, ValidationError, ValueError) as err:
+            return _json(
+                {
+                    "error": "note_invalid",
+                    "message": f"笔记重命名参数无效：{_format_validation_error(err)}",
+                },
+                400,
+            )
+        async with note_lock:
+            try:
+                renamed = await asyncio.to_thread(
+                    rename_note_sync, config_path, body, bound_roots=bound_roots
+                )
+                return _json(renamed)
             except FileNotFoundError as err:
                 return _json({"error": "note_missing", "message": str(err)}, 404)
             except (ValueError, OSError) as err:
@@ -270,8 +323,14 @@ def admin_routes(
 
         try:
             body = _Live2DSave.model_validate(await _read_json(request, max_bytes=32 * 1024))
-        except ValueError:
-            return _json({"error": "live2d_invalid", "message": "Live2D 表演参数格式无效。"}, 400)
+        except (ActionProtocolError, ValidationError, ValueError) as err:
+            return _json(
+                {
+                    "error": "live2d_invalid",
+                    "message": f"Live2D 表演参数格式无效：{_format_validation_error(err)}",
+                },
+                400,
+            )
         if body.preferences.model_id != model_id:
             return _json({"error": "live2d_model", "message": "模型身份与当前校准不一致。"}, 409)
         async with live2d_lock:
@@ -297,9 +356,12 @@ def admin_routes(
 
     return [
         Route("/api/chat", chat_endpoint, methods=["GET", "POST"]),
-        Route("/api/config", config_endpoint, methods=["GET", "POST"]),
+        Route("/api/config", config_endpoint, methods=["GET", "POST", "PUT"]),
+        Route("/api/storage/stats", storage_stats_endpoint, methods=["GET"]),
+        Route("/api/storage/clean", storage_clean_endpoint, methods=["POST"]),
         Route("/api/notebooks", notebooks_list, methods=["GET"]),
-        Route("/api/notebooks/file", notebooks_file, methods=["GET", "POST"]),
+        Route("/api/notebooks/file", notebooks_file, methods=["GET", "POST", "DELETE"]),
+        Route("/api/notebooks/rename", notebooks_rename, methods=["POST"]),
         Route("/api/studio/status", studio_status, methods=["GET"]),
         Route("/api/studio/profile", studio.profile, methods=["GET", "POST"]),
         Route("/api/studio/source", studio.upload, methods=["POST"]),

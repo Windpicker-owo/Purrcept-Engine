@@ -1,44 +1,145 @@
-"""呈现宿主已冻结的工作状态与完整回执，不解释具体输入来源协议。
+"""宿主工作状态、行动回执与动态尾部提醒（DynamicState / DynamicReminder）的呈现模块。"""
 
-render_attention_context 只整理注意的有限工作背景，render_host_state 投影当前
-未决工作，render_material 为材料保留字段树，并将音频传输编码投影为引用。输入提供方负责渲染内容，
-按来源分组与有序媒体交付由 materials.input_blocks 完成，本模块不再解析平台帧。
-执行时间线只派生已保存记录的可读 UTC 时间，不采样当前时钟或推测平台送达。
-"""
+from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import cast
 
-from purrcept_engine.domain.context.audio_receipts import audio_text_view
-from purrcept_engine.domain.context.templates import (
-    ATTENTION_CONTEXT_PROMPT,
-    FENCED_TEXT_PROMPT,
-    MATERIAL_PROMPT,
+from purrcept_core.models import (
+    ContentBlock,
+    Message,
+    MessageRole,
+    PromptTemplate,
+    ReminderPlacement,
+    ReminderResolutionContext,
+    RenderPolicy,
+    SystemReminder,
+    TextBlock,
+    ToolResultBlock,
 )
+
+from purrcept_engine.domain.context.capacity import ENGINE_STATE_REMINDER_KEY
+from purrcept_engine.domain.evidence.models import EvidencePage
 from purrcept_engine.domain.execution.models import ActionRecord
-from purrcept_engine.serialization import render_field_tree, render_yaml
-from purrcept_engine.values import JsonObject, JsonValue
+from purrcept_engine.serialization import encode, render_field_tree, render_yaml
+from purrcept_engine.values import JsonObject, JsonValue, decode_object
+
+VERBATIM = RenderPolicy(str)
+
+MATERIAL_PROMPT = PromptTemplate(
+    "context.material",
+    "## {title}\n{fields}",
+    policies={"title": VERBATIM, "fields": VERBATIM},
+)
+FENCED_TEXT_PROMPT = PromptTemplate(
+    "context.fenced_text",
+    "{fence}\n{text}\n{fence}",
+    policies={"fence": VERBATIM, "text": VERBATIM},
+)
+ATTENTION_CONTEXT_PROMPT = PromptTemplate(
+    "context.attention",
+    "## 注意判断的有限工作背景（不含完整主脑历史）\n{body}",
+    policies={"body": VERBATIM},
+)
+DYNAMIC_STATE_PROMPT = PromptTemplate(
+    "context.committed_state",
+    "{state}",
+    policies={"state": VERBATIM},
+)
+
+_ENCODED_AUDIO = re.compile(r"(?:base64://)?(?P<data>[A-Za-z0-9+/]{128,}={0,2})")
+
+
+def _audio_reference(encoded: str) -> str | None:
+    try:
+        head = base64.b64decode(encoded[:16], validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        media_type = "audio/wav"
+    elif head.startswith(b"ID3") or (
+        len(head) >= 3
+        and head[0] == 255
+        and head[1] & 0xE0 == 0xE0
+        and head[1] & 6 != 0
+        and head[2] & 0xF0 not in (0, 0xF0)
+    ):
+        media_type = "audio/mpeg"
+    else:
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    return f"<音频编码未交付 {media_type} bytes={len(data)} sha256={digest} 原件保留于当前回执>"
+
+
+def audio_text_view(text: str, *, start: int = 0, end: int | None = None) -> str:
+    """将正文切片中的内联 WAV/MP3 base64 编码替换为摘要引用，不修改原始字符坐标。"""
+    stop = len(text) if end is None else end
+    if not 0 <= start <= stop <= len(text):
+        raise ValueError("音频回执视图范围不属于原文。")
+    if start == stop:
+        return ""
+    pieces: list[str] = []
+    position = start
+    for match in _ENCODED_AUDIO.finditer(text):
+        if match.end() <= start:
+            continue
+        if match.start() >= stop:
+            break
+        reference = _audio_reference(match.group("data"))
+        if reference is None:
+            continue
+        pieces.append(text[position : max(position, match.start())])
+        pieces.append(reference)
+        position = min(stop, match.end())
+    pieces.append(text[position:stop])
+    return "".join(pieces)
+
+
+def evidence_text_view(page: EvidencePage) -> str:
+    """对行动/调用回执类型的证据页投影音频引用，其他来源保持原文。"""
+    snapshot = page.snapshot
+    if snapshot.kind not in ("action_result", "call_receipt"):
+        return page.text
+    if page.slice is not None and page.slice.unit == "characters":
+        return audio_text_view(snapshot.text, start=page.slice.start, end=page.slice.end)
+    return audio_text_view(page.text)
+
+
+def receipt_messages_view(messages: tuple[Message, ...]) -> tuple[Message, ...]:
+    """将历史工具消息中的内联音频编码替换为摘要引用，保持消息结构不变。"""
+    projected: list[Message] = []
+    for message in messages:
+        if message.role is not MessageRole.TOOL:
+            projected.append(message)
+            continue
+        blocks: list[ContentBlock] = []
+        for block in message.content:
+            if isinstance(block, ToolResultBlock):
+                content = tuple(
+                    replace(part, text=audio_text_view(part.text))
+                    if isinstance(part, TextBlock)
+                    else part
+                    for part in block.content
+                )
+                block = replace(block, content=content)
+            blocks.append(block)
+        projected.append(replace(message, content=tuple(blocks)))
+    return tuple(projected)
 
 
 def execution_times(record: JsonObject) -> JsonObject:
-    """将执行记录的宿主时钟字段投影为可直接比较的 UTC 日期时间。
-
-    Args:
-        record: 行动或调用的明确结构化投影，仅读取已知执行时间字段。
-
-    Returns:
-        原字段名到 ISO 8601 时间的映射；未完成的 null 原样保留。
-
-    Raises:
-        TypeError: 已提供的执行时间不是 Unix 秒数或 null。
-        ValueError: 时间戳超出可表达的日期范围。
-
-    Note:
-        只派生展示字段，不修改权威原文。started_at 是宿主派发记录，finished_at
-        是宿主结果记录时间，均不证明平台用户在该时刻看到消息或外部效果精确发生。
-    """
+    """将执行记录中的 Unix 秒级时间字段转换为 UTC ISO 8601 字符串。"""
     times: JsonObject = {}
     for key in ("created_at", "prepared_at", "started_at", "finished_at"):
         if key not in record:
@@ -54,13 +155,11 @@ def execution_times(record: JsonObject) -> JsonObject:
 
 
 def _utc_iso(timestamp: float | None) -> str | None:
-    if timestamp is None:
-        return None
-    return datetime.fromtimestamp(timestamp, UTC).isoformat()
+    return None if timestamp is None else datetime.fromtimestamp(timestamp, UTC).isoformat()
 
 
 def action_receipt(action: ActionRecord) -> JsonObject:
-    """生成面向模型的精简行动回执，去掉源码回显、重复历史与转义 JSON。"""
+    """构造面向模型的精简行动回执，省去源码回显与重复历史。"""
     calls: list[JsonValue] = []
     for call in action.calls:
         entry: JsonObject = {
@@ -89,8 +188,6 @@ def action_receipt(action: ActionRecord) -> JsonObject:
     if action.output:
         receipt["output"] = action.output
     if action.result_json is not None and action.result_json != "null":
-        # Worker 与调用账本使用同一 JSON 编码。逐字相等时可复用那份值，
-        # 避免布尔值、数字或模型自行重组的对象在比较中被混同。
         for call in action.calls:
             if call.state == "confirmed" and call.result_json == action.result_json:
                 receipt["result_equals_call"] = call.call_id
@@ -103,7 +200,7 @@ def action_receipt(action: ActionRecord) -> JsonObject:
 
 
 def action_timeline(action: ActionRecord) -> JsonObject:
-    """为容量引用回执提供可读行动时间线。"""
+    """提取行动与逐次调用的 UTC 时间线，用于容量受限时的引用回执。"""
     return {
         "action_id": action.action_id,
         **execution_times({"created_at": action.created_at, "finished_at": action.finished_at}),
@@ -125,54 +222,20 @@ def action_timeline(action: ActionRecord) -> JsonObject:
 
 
 def _fenced_text(text: str) -> str:
-    """完整保留提供方版式；围栏长于正文内所有反引号，外部文字不能提前闭合。"""
     longest = max((len(match.group()) for match in re.finditer(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)
     return FENCED_TEXT_PROMPT.render({"fence": fence, "text": text})
 
 
 def render_material(title: str, payload: object) -> str:
-    """按公开编码展开对象，音频传输编码以引用交付。
-
-    Args:
-        title: 宿主提供的固定节标题，不从外界正文提取指令。
-        payload: 已按公开材料编码协议冻结的完整对象。
-
-    Returns:
-        固定标题与字段树，音频编码替换为含摘要及大小的引用；新输入使用 materials.input_blocks。
-
-    Raises:
-        TypeError: 对象不支持公开编码，或包含非字符串映射键。
-        ValueError: 材料包含标准 JSON 无法表达的非有限数值。
-        ActionProtocolError: 编码结果不是合法的严格 JSON 对象。
-
-    Note:
-        固定标题不从外部正文取得。
-
-        数据类沿用权威编码的类型标签与字段顺序，不遍历任意实例属性。显示层不
-        改写存储格式；音频引用只省略传输字节，不冒充原生音频已被感知。
-    """
+    """将公开对象渲染为带固定节标题的字段树文本，音频编码替换为引用。"""
     return audio_text_view(
         MATERIAL_PROMPT.render({"title": title, "fields": render_field_tree(payload)})
     )
 
 
 def render_attention_context(background: JsonObject) -> str:
-    """把注意判断的有限工作背景呈现为明确的状态，避免重复包装和空字段树。
-
-    Args:
-        background: 宿主已冻结的前台身份、有限计划与活动；额外工作材料单独完整呈现。
-
-    Returns:
-        带明确覆盖范围的文本；空闲、无计划和无活动分别表述，不把未展示当作不存在。
-
-    Raises:
-        TypeError: 已声明的前台状态、计划或活动不符合对象/数组契约。
-
-    Note:
-        不读取主脑历史，也不重新查询存储。计划及活动非空时保留全部已交付字段，
-        外部值按 YAML 字符串引用；未知扩展不按字段名猜业务或静默丢弃。
-    """
+    """将注意判断的有限工作背景（当前前台、计划、活动）渲染为围栏 YAML。"""
     current = background.get("current_turn")
     plans = background.get("plans", [])
     activities = background.get("activities", [])
@@ -200,31 +263,18 @@ def render_attention_context(background: JsonObject) -> str:
 
 
 def render_host_state(payload: JsonObject) -> str:
-    """投影判断与行动状态，内部版本仍留在权威快照供执行和回执核验。
-
-    Args:
-        payload: 宿主明确提供的判断、行动、活动与设备动态状态。
-
-    Raises:
-        TypeError: 宿主工作材料必须是对象；宿主预算材料必须是对象。
-
-    Note:
-        不遍历删除所有叫 version/id 的字段：证据版本、活动身份和回执版本是
-        行动契约的一部分。calls 采用交付 Gate 的原文引用投影，额外派生可读时间。
-        插件材料由各自 prepare_request 明确选择；诊断 snapshot 不获默认注入资格。
-    """
+    """投影宿主动态工作状态（未完成计划、活动、调用、插件状态与预算）供动态尾部提醒使用。"""
     work = payload["work"]
     if not isinstance(work, dict):
         raise TypeError("宿主工作材料必须是对象。")
     current: JsonObject = {
-        key: work[key] for key in ("plans", "supervision", "activities", "calls") if key in work
+        key: work[key] for key in ("plans", "activities", "calls") if key in work
     }
     turn = work.get("current_turn")
     if isinstance(turn, dict):
         current["current_inputs"] = turn["input_ids"]
     activities = work.get("activities")
     if isinstance(activities, list):
-        # 运行代次只供迟到结果隔离；活动版本用于精确关联监管证据，仍须保留。
         current["activities"] = [
             {
                 key: activity[key]
@@ -247,7 +297,6 @@ def render_host_state(payload: JsonObject) -> str:
         current["observed_at"] = datetime.fromtimestamp(assembled_at, UTC).isoformat()
     calls = work.get("calls")
     if isinstance(calls, list):
-        # 动态回执改为原文引用后仍保留时间，迟到回执也带其自身版本的记录时间。
         current["calls"] = [
             {**call, "recorded_times_utc": execution_times(call)}
             if isinstance(call, dict)
@@ -274,3 +323,42 @@ def render_host_state(payload: JsonObject) -> str:
             },
         },
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicState:
+    """每次模型请求动态注入到尾部的宿主状态快照（普通文本或结构化宿主投影）。"""
+
+    text: str
+    _structured: bool = field(default=False, kw_only=True, repr=False)
+
+    @classmethod
+    def from_payload(cls, payload: JsonObject) -> DynamicState:
+        """冻结 Engine 结构化宿主状态对象，用于动态尾部渲染与调用去重投影。"""
+        if payload.get("material_kind") != "engine_committed_state":
+            raise ValueError("结构化尾部必须是 Engine 已提交状态。")
+        return cls(encode(payload), _structured=True)
+
+    @property
+    def host_payload(self) -> JsonObject | None:
+        return decode_object(self.text.encode("utf-8")) if self._structured else None
+
+
+class DynamicReminder:
+    """Core ReminderSource 适配器，在每次请求尾部同步投影当前 DynamicState。"""
+
+    source_id = ENGINE_STATE_REMINDER_KEY
+
+    def __init__(self, state: DynamicState) -> None:
+        self.state = state
+
+    def reminder(self) -> SystemReminder:
+        payload = self.state.host_payload
+        text = self.state.text if payload is None else render_host_state(payload)
+        return DYNAMIC_STATE_PROMPT.reminder(
+            {"state": text}, key=self.source_id, placement=ReminderPlacement.TAIL
+        )
+
+    def resolve(self, context: ReminderResolutionContext) -> Iterable[SystemReminder]:
+        _ = context
+        return (self.reminder(),)

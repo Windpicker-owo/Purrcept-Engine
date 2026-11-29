@@ -1,20 +1,13 @@
-"""在宿主唯一 SQLite 连接中保存活动控制、运行累计和可靠反馈。
-
-ActivityService 是状态提交者；Store 的数据库线程调用本模块的短事务函数。
-这里不创建连接、不等待驱动、不启动活动。控制接管、驱动受理和真实确认分别
-保存，迟到确认可以补齐控制事实，但不能自行改写当前生命周期。累计值通过
-版本比较整值提交，避免迟到检查点重复加时。业务反馈另存原文与双消费者待办。
-"""
+"""长时后台活动的 6 态生命周期、控制命令与前台可靠反馈持久化。"""
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Literal
 
 from purrcept_engine.domain.activities.models import (
+    TERMINAL_STATES,
     ActivityCommand,
     ActivityFeedback,
     ActivityRecord,
@@ -28,24 +21,20 @@ from purrcept_engine.domain.execution.record_validation import validate_json
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite.rows import (
     as_bool,
+    as_float,
     as_int,
+    as_opt_float,
     as_opt_text,
     as_text,
 )
 
 _STATES: tuple[ActivityState, ...] = (
-    "starting",
     "running",
-    "pause_requested",
     "paused",
-    "resume_requested",
-    "end_requested",
-    "ended",
     "completed",
-    "adjust_requested",
-    "budget_exhausted",
+    "ended",
+    "failed",
     "interrupted",
-    "awaiting_decision",
 )
 _COMMANDS: tuple[CommandKind, ...] = ("start", "pause", "resume", "end", "adjust", "extend")
 _STATUSES: tuple[CommandStatus, ...] = ("admitted", "accepted", "confirmed", "rejected", "unknown")
@@ -59,34 +48,61 @@ _FEEDBACKS: tuple[FeedbackKind, ...] = (
 )
 
 SCHEMA = (
-    "CREATE TABLE activities (activity_id TEXT PRIMARY KEY, definition TEXT NOT NULL, "
-    "goal TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0), "
+    "CREATE TABLE activities ("
+    "activity_id TEXT PRIMARY KEY, "
+    "definition TEXT NOT NULL, "
+    "goal TEXT NOT NULL, "
+    "state TEXT NOT NULL CHECK(state IN "
+    "('running','paused','completed','ended','failed','interrupted')), "
+    "version INTEGER NOT NULL CHECK(version > 0), "
     "run_generation INTEGER NOT NULL CHECK(run_generation >= 0), "
     "granted_seconds REAL NOT NULL CHECK(granted_seconds > 0), "
-    "used_seconds REAL NOT NULL CHECK(used_seconds >= 0), checkpoint_at REAL, "
+    "used_seconds REAL NOT NULL CHECK(used_seconds >= 0), "
+    "checkpoint_at REAL, "
     "clock_running INTEGER NOT NULL CHECK(clock_running IN (0,1)), "
     "timing_incomplete INTEGER NOT NULL CHECK(timing_incomplete IN (0,1)), "
     "needs_reconciliation INTEGER NOT NULL CHECK(needs_reconciliation IN (0,1)), "
-    "last_command_id TEXT NOT NULL, work_json TEXT NOT NULL, progress_json TEXT, "
-    "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+    "last_command_id TEXT NOT NULL, "
+    "work_json TEXT NOT NULL, "
+    "progress_json TEXT, "
+    "created_at REAL NOT NULL, "
+    "updated_at REAL NOT NULL, "
     "control_version INTEGER NOT NULL CHECK(control_version > 0), "
     "options_json TEXT NOT NULL DEFAULT '{}')",
-    "CREATE TABLE activity_commands (command_id TEXT PRIMARY KEY, "
-    "activity_id TEXT NOT NULL REFERENCES activities(activity_id), command TEXT NOT NULL, "
-    "definition TEXT, goal TEXT, additional_seconds REAL, reason TEXT, cause TEXT NOT NULL, "
-    "prior_state TEXT NOT NULL, run_generation INTEGER NOT NULL, version INTEGER NOT NULL, "
-    "status TEXT NOT NULL, admitted_at REAL NOT NULL, accepted_at REAL, confirmed_at REAL, "
-    "actual_state TEXT, applied INTEGER CHECK(applied IN (0,1)), error_type TEXT, error TEXT, "
+    "CREATE TABLE activity_commands ("
+    "command_id TEXT PRIMARY KEY, "
+    "activity_id TEXT NOT NULL REFERENCES activities(activity_id) ON DELETE CASCADE, "
+    "command TEXT NOT NULL, "
+    "definition TEXT, "
+    "goal TEXT, "
+    "additional_seconds REAL, "
+    "reason TEXT, "
+    "cause TEXT NOT NULL, "
+    "prior_state TEXT NOT NULL, "
+    "run_generation INTEGER NOT NULL, "
+    "version INTEGER NOT NULL, "
+    "status TEXT NOT NULL, "
+    "admitted_at REAL NOT NULL, "
+    "accepted_at REAL, "
+    "confirmed_at REAL, "
+    "actual_state TEXT, "
+    "applied INTEGER CHECK(applied IN (0,1)), "
+    "error_type TEXT, "
+    "error TEXT, "
     "options_json TEXT NOT NULL DEFAULT '{}')",
-    "CREATE TABLE activity_feedback (feedback_id TEXT PRIMARY KEY, "
-    "activity_id TEXT NOT NULL REFERENCES activities(activity_id), command_id TEXT, "
-    "run_generation INTEGER NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL, "
-    "payload_json TEXT NOT NULL, occurred_at REAL NOT NULL, applied INTEGER NOT NULL "
-    "CHECK(applied IN (0,1)))",
-    "CREATE TABLE pending_activity_feedback (sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
-    "feedback_id TEXT UNIQUE NOT NULL REFERENCES activity_feedback(feedback_id), "
-    "foreground INTEGER NOT NULL CHECK(foreground IN (0,1)), "
-    "reflection INTEGER NOT NULL CHECK(reflection IN (0,1)))",
+    "CREATE TABLE activity_feedback ("
+    "feedback_id TEXT PRIMARY KEY, "
+    "activity_id TEXT NOT NULL REFERENCES activities(activity_id) ON DELETE CASCADE, "
+    "command_id TEXT, "
+    "run_generation INTEGER NOT NULL, "
+    "version INTEGER NOT NULL, "
+    "kind TEXT NOT NULL, "
+    "payload_json TEXT NOT NULL, "
+    "occurred_at REAL NOT NULL, "
+    "applied INTEGER NOT NULL CHECK(applied IN (0,1)))",
+    "CREATE TABLE pending_activity_feedback ("
+    "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "feedback_id TEXT UNIQUE NOT NULL REFERENCES activity_feedback(feedback_id) ON DELETE CASCADE)",
 )
 
 _ACTIVITY_COLUMNS = (
@@ -106,65 +122,42 @@ _FEEDBACK_COLUMNS = (
 )
 
 
-_text = as_text
-
-
-_optional_text = as_opt_text
-
-
-def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise StorageError("活动记录数值字段无效。", code="invalid_record")
-    return float(value)
-
-
-def _optional_number(value: object) -> float | None:
-    return None if value is None else _number(value)
-
-
-_integer = as_int
-
-
-_boolean = as_bool
-
-
 def _state(value: object) -> ActivityState:
     for state in _STATES:
         if value == state:
             return state
-    raise StorageError("活动记录生命周期无效。", code="invalid_record")
+    raise StorageError(f"活动记录生命周期状态无效：{value!r}", code="invalid_record")
 
 
 def _json(value: object) -> str:
-    text = _text(value)
+    text = as_text(value)
     try:
         validate_json(text)
     except ValueError as error:
-        raise StorageError("活动记录 JSON 无效。", code="invalid_record") from error
+        raise StorageError(f"活动记录 JSON 无效：{error}", code="invalid_record") from error
     return text
 
 
 def _activity(row: Sequence[object]) -> ActivityRecord:
-    """读取是权威边界；拒绝坏累计，不用零或当前时间补齐。"""
     record = ActivityRecord(
-        _text(row[0]),
-        _text(row[1]),
-        _text(row[2]),
+        as_text(row[0]),
+        as_text(row[1]),
+        as_text(row[2]),
         _state(row[3]),
-        _integer(row[4]),
-        _integer(row[5]),
-        _number(row[6]),
-        _number(row[7]),
-        _optional_number(row[8]),
-        _boolean(row[9]),
-        _boolean(row[10]),
-        _boolean(row[11]),
-        _text(row[12]),
+        as_int(row[4]),
+        as_int(row[5]),
+        as_float(row[6]),
+        as_float(row[7]),
+        as_opt_float(row[8]),
+        as_bool(row[9]),
+        as_bool(row[10]),
+        as_bool(row[11]),
+        as_text(row[12]),
         _json(row[13]),
         None if row[14] is None else _json(row[14]),
-        _number(row[15]),
-        _number(row[16]),
-        _integer(row[17]),
+        as_float(row[15]),
+        as_float(row[16]),
+        as_int(row[17]),
         _json(row[18]),
     )
     if (
@@ -178,63 +171,54 @@ def _activity(row: Sequence[object]) -> ActivityRecord:
 
 
 def _command(row: Sequence[object]) -> ActivityCommand:
-    """从同一权威行恢复命令字段，损坏记录必须明确失败。"""
-    kind: CommandKind | None = next((kind for kind in _COMMANDS if row[2] == kind), None)
-    cause: CommandCause | None = next((cause for cause in _CAUSES if row[7] == cause), None)
-    status: CommandStatus | None = next((status for status in _STATUSES if row[11] == status), None)
+    kind: CommandKind | None = next((k for k in _COMMANDS if row[2] == k), None)
+    cause: CommandCause | None = next((c for c in _CAUSES if row[7] == c), None)
+    status: CommandStatus | None = next((s for s in _STATUSES if row[11] == s), None)
     if kind is None or cause is None or status is None:
         raise StorageError("活动命令类别或状态无效。", code="invalid_record")
     return ActivityCommand(
-        _text(row[0]),
-        _text(row[1]),
+        as_text(row[0]),
+        as_text(row[1]),
         kind,
-        _optional_text(row[3]),
-        _optional_text(row[4]),
-        _optional_number(row[5]),
-        _optional_text(row[6]),
+        as_opt_text(row[3]),
+        as_opt_text(row[4]),
+        as_opt_float(row[5]),
+        as_opt_text(row[6]),
         cause,
         _state(row[8]),
-        _integer(row[9]),
-        _integer(row[10]),
+        as_int(row[9]),
+        as_int(row[10]),
         status,
-        _number(row[12]),
-        _optional_number(row[13]),
-        _optional_number(row[14]),
+        as_float(row[12]),
+        as_opt_float(row[13]),
+        as_opt_float(row[14]),
         None if row[15] is None else _state(row[15]),
-        None if row[16] is None else _boolean(row[16]),
-        _optional_text(row[17]),
-        _optional_text(row[18]),
+        None if row[16] is None else as_bool(row[16]),
+        as_opt_text(row[17]),
+        as_opt_text(row[18]),
         _json(row[19]),
     )
 
 
 def _feedback(row: Sequence[object]) -> ActivityFeedback:
-    kind: FeedbackKind | None = next((kind for kind in _FEEDBACKS if row[5] == kind), None)
+    kind: FeedbackKind | None = next((k for k in _FEEDBACKS if row[5] == k), None)
     if kind is None:
         raise StorageError("活动反馈类别无效。", code="invalid_record")
     return ActivityFeedback(
-        _text(row[0]),
-        _text(row[1]),
-        _optional_text(row[2]),
-        _integer(row[3]),
-        _integer(row[4]),
+        as_text(row[0]),
+        as_text(row[1]),
+        as_opt_text(row[2]),
+        as_int(row[3]),
+        as_int(row[4]),
         kind,
         _json(row[6]),
-        _number(row[7]),
-        _boolean(row[8]),
+        as_float(row[7]),
+        as_bool(row[8]),
     )
 
 
 def get_activity(connection: sqlite3.Connection, activity_id: str) -> ActivityRecord | None:
-    """查询当前生命周期与累计快照，不创建或恢复驱动。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        activity_id: 已创建活动的稳定身份。
-
-    Returns:
-        活动的控制、预算、运行代次与工作快照。
-    """
+    """按身份读取单个活动的当前状态快照。"""
     row: tuple[object, ...] | None = connection.execute(
         f"SELECT {_ACTIVITY_COLUMNS} FROM activities WHERE activity_id = ?",
         (activity_id,),
@@ -243,37 +227,17 @@ def get_activity(connection: sqlite3.Connection, activity_id: str) -> ActivityRe
 
 
 def activity_records(connection: sqlite3.Connection) -> tuple[ActivityRecord, ...]:
-    """只读取尚未结束的委托。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-
-    Returns:
-        条目集合：活动的控制、预算、运行代次与工作快照。
-
-    Note:
-        活跃上限同时约束服务启动时的内存集合。
-    """
+    """读取全部尚未终结（非 completed/ended/failed）的活动记录。"""
     rows: list[tuple[object, ...]] = connection.execute(
-        f"SELECT {_ACTIVITY_COLUMNS} FROM activities WHERE state NOT IN ('ended','completed') "
-        "ORDER BY created_at, activity_id",
+        f"SELECT {_ACTIVITY_COLUMNS} FROM activities "
+        "WHERE state NOT IN ('completed','ended','failed') "
+        "ORDER BY created_at, activity_id"
     ).fetchall()
     return tuple(_activity(row) for row in rows)
 
 
-def get_activity_command(
-    connection: sqlite3.Connection,
-    command_id: str,
-) -> ActivityCommand | None:
-    """读取同一命令的接管、受理与真实确认，不把查询转换为重投。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        command_id: 控制命令的稳定身份；重复提交须沿用原身份和内容。
-
-    Returns:
-        命令接管与实际确认记录；受理成功不等于驱动已完成。
-    """
+def get_activity_command(connection: sqlite3.Connection, command_id: str) -> ActivityCommand | None:
+    """按身份读取活动控制命令及其确认状态。"""
     row: tuple[object, ...] | None = connection.execute(
         f"SELECT {_COMMAND_COLUMNS} FROM activity_commands WHERE command_id = ?",
         (command_id,),
@@ -284,15 +248,7 @@ def get_activity_command(
 def get_activity_feedback(
     connection: sqlite3.Connection, feedback_id: str
 ) -> ActivityFeedback | None:
-    """查询已保存反馈的原身份，重投不会生成新时间或新应用结论。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        feedback_id: 驱动反馈的稳定身份，用于去重和查询实际确认。
-
-    Returns:
-        已经按身份去重并保存的真实驱动反馈。
-    """
+    """按身份读取驱动上报的活动反馈记录。"""
     row: tuple[object, ...] | None = connection.execute(
         f"SELECT {_FEEDBACK_COLUMNS} FROM activity_feedback WHERE feedback_id = ?",
         (feedback_id,),
@@ -326,25 +282,7 @@ def commit_activity(
     command: ActivityCommand | None = None,
     feedback: ActivityFeedback | None = None,
 ) -> None:
-    """原子比较并提交活动、控制结论与原始反馈，不在事务中等待驱动。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        record: 待查询、核对或提交的当前活动快照。
-        expected_version: 提交前观察到的版本，用于拒绝并发覆盖。
-        command: 与状态变化同事务保存的控制命令；None 表示本次没有命令。 None
-            表示本次没有伴随命令。
-        feedback: 与活动状态同事务保存的驱动反馈；None 表示没有新反馈。
-
-    Raises:
-        StorageError: 权威记录缺失、版本不一致、载荷无效或提交条件不成立。
-        ValueError: 活动命令与提交活动身份不符；活动反馈与提交活动身份不符。
-
-    Note:
-        首次创建 expected_version 为 None，后续提交必须精确递增一个版本。累计
-        只增不减；命令的接管身份不可改写。关键反馈的前台/反思待办与原文同事务。
-        Store 应将此函数放入控制提交队列，使暂停不受普通 Provider 等待者阻塞。
-    """
+    """CAS 提交活动状态快照、可选控制命令以及驱动反馈。"""
     validate_json(record.work_json)
     validate_json(record.options_json, arguments=True)
     if command is not None:
@@ -369,16 +307,16 @@ def commit_activity(
             record.used_seconds < current.used_seconds
             or record.granted_seconds < current.granted_seconds
             or record.run_generation < current.run_generation
-            or (current.state in ("ended", "completed") and record.state != current.state)
+            or (current.state in TERMINAL_STATES and record.state != current.state)
         ):
             raise StorageError("活动累计、代次或终态不能回退。", code="activity_conflict")
-        # Upsert 保持父行身份，不能用会先删除父行的 REPLACE 影响反馈和命令外键。
+
         assignments = ", ".join(
             name.strip() + "=excluded." + name.strip() for name in _ACTIVITY_COLUMNS.split(",")[1:]
         )
         connection.execute(
             f"INSERT INTO activities ({_ACTIVITY_COLUMNS}) "
-            f"VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             f"ON CONFLICT(activity_id) DO UPDATE SET {assignments}",
             (
                 record.activity_id,
@@ -463,35 +401,16 @@ def commit_activity(
                 )
                 if feedback.kind in ("completed", "failed", "needs_decision"):
                     connection.execute(
-                        "INSERT INTO pending_activity_feedback "
-                        "(feedback_id, foreground, reflection) VALUES (?,1,1)",
+                        "INSERT INTO pending_activity_feedback(feedback_id) VALUES (?)",
                         (feedback.feedback_id,),
                     )
 
 
 def recover_activities(connection: sqlite3.Connection, *, now: float) -> tuple[ActivityRecord, ...]:
-    """保留最后累计与未确认命令，将离线活动标为待核对，不扣离线时长。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        now: 本次规则计算采用的时刻，便于同一操作保持一致。
-
-    Returns:
-        条目集合：活动的控制、预算、运行代次与工作快照。
-
-    Note:
-        运行或控制中断变为 interrupted；已暂停/耗尽状态保留但同样要求核对。
-        未落盘末段仅标缺口，不按离线时间或检查点间隔推算。这里从不重发命令。
-    """
+    """启动恢复时将仍在运行中的活动记为 interrupted，所有未终结活动标记待核对。"""
     with connection:
         for current in activity_records(connection):
-            interrupted = current.clock_running or current.state in (
-                "starting",
-                "resume_requested",
-                "pause_requested",
-                "end_requested",
-                "adjust_requested",
-            )
+            interrupted = current.clock_running or current.state == "running"
             record = replace(
                 current,
                 state="interrupted" if interrupted else current.state,
@@ -519,67 +438,24 @@ def recover_activities(connection: sqlite3.Connection, *, now: float) -> tuple[A
 
 
 def pending_activity_feedback(
-    connection: sqlite3.Connection,
-    consumer: Literal["foreground", "reflection"],
-    *,
-    limit: int = 8,
+    connection: sqlite3.Connection, *, limit: int = 8
 ) -> tuple[ActivityFeedback, ...]:
-    """分别读取消费者的可靠待办，查询不确认已处理。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        consumer: 本次可靠反馈交接的消费者，前台与反思分别维护游标。
-        limit: 本次读取或更新的最大条目数。 默认 8。
-
-    Returns:
-        条目集合：已经按身份去重并保存的真实驱动反馈。
-
-    Raises:
-        ValueError: 活动反馈消费者或读取额度无效。
-    """
-    if (
-        consumer not in ("foreground", "reflection")
-        or isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or limit <= 0
-    ):
-        raise ValueError("活动反馈消费者或读取额度无效。")
+    """读取待交付给前台的未确认活动反馈列表。"""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("读取额度必须是正整数。")
     columns = ", ".join("f." + column.strip() for column in _FEEDBACK_COLUMNS.split(","))
     rows: list[tuple[object, ...]] = connection.execute(
-        f"SELECT {columns} FROM pending_activity_feedback p JOIN activity_feedback f "
-        f"ON f.feedback_id = p.feedback_id WHERE p.{consumer}=1 ORDER BY p.sequence LIMIT ?",
+        f"SELECT {columns} FROM pending_activity_feedback p "
+        "JOIN activity_feedback f ON f.feedback_id = p.feedback_id "
+        "ORDER BY p.sequence LIMIT ?",
         (limit,),
     ).fetchall()
     return tuple(_feedback(row) for row in rows)
 
 
-def acknowledge_activity_feedback(
-    connection: sqlite3.Connection,
-    feedback_id: str,
-    consumer: Literal["foreground", "reflection"],
-) -> None:
-    """仅确认指定消费者交接。
-
-    Args:
-        connection: 仅在 Store 专属线程当前短事务中借用的连接，不在回调中等待设备或模型。
-        feedback_id: 驱动反馈的稳定身份，用于去重和查询实际确认。
-        consumer: 本次可靠反馈交接的消费者，前台与反思分别维护游标。
-
-    Raises:
-        ValueError: 活动反馈消费者无效。
-
-    Note:
-        另一消费者和原始反馈保留。
-    """
-    if consumer not in ("foreground", "reflection"):
-        raise ValueError("活动反馈消费者无效。")
+def acknowledge_activity_feedback(connection: sqlite3.Connection, feedback_id: str) -> None:
+    """确认指定活动反馈已完成前台交接。"""
     with connection:
         connection.execute(
-            f"UPDATE pending_activity_feedback SET {consumer}=0 WHERE feedback_id=?",
-            (feedback_id,),
-        )
-        connection.execute(
-            "DELETE FROM pending_activity_feedback WHERE feedback_id=? "
-            "AND foreground=0 AND reflection=0",
-            (feedback_id,),
+            "DELETE FROM pending_activity_feedback WHERE feedback_id = ?", (feedback_id,)
         )

@@ -8,6 +8,7 @@ import signal
 import time
 import tomllib
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ from purrcept_engine.app.admin_config import (
 )
 from purrcept_engine.app.admin_notebooks import list_notebooks_sync
 from purrcept_engine.app.config import DecisionModelSettings, GenerationModelSettings, load_config
+from purrcept_engine.app.host import EngineHost
 from purrcept_engine.app.panel import ControlRequest
 from purrcept_engine.app.web import WebServer, create_app
 from purrcept_engine.domain.controls.models import ControlRecord
@@ -123,6 +125,30 @@ class Host:
     def query_preview(self, target: str) -> PreviewFrame | None:
         return PreviewFrame(b"cached-image", "image/jpeg", 1.0) if target == "computer" else None
 
+    async def storage_stats(self) -> JsonObject:
+        return {
+            "db_bytes": 4096,
+            "wal_bytes": 0,
+            "logical_db_bytes": 4096,
+            "freelist_pages": 0,
+            "freelist_bytes": 0,
+            "media_disk_bytes": 0,
+            "media_count": 0,
+            "pinned_media_count": 0,
+            "debug_trace_bytes": 0,
+            "journal_mode": "wal",
+            "auto_vacuum": 2,
+            "table_counts": {},
+            "top_tables": [],
+        }
+
+    async def run_storage_maintenance(self, *, optimize: bool = False) -> JsonObject:
+        del optimize
+        return {
+            "report": {"deleted_debug_traces": 0, "deleted_media_files": 0},
+            "stats": await self.storage_stats(),
+        }
+
 
 @pytest.fixture(autouse=True)
 def local_asgi_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -157,7 +183,7 @@ def command() -> dict[str, object]:
 async def test_read_query_and_preview_have_finite_current_facts() -> None:
     host = Host()
     transport = httpx.ASGITransport(
-        create_app(host, port=8765, token="token"), client=("127.0.0.1", 123)
+        create_app(cast(EngineHost, host), port=8765, token="token"), client=("127.0.0.1", 123)
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
         session = await client.get("/api/session")
@@ -205,7 +231,7 @@ async def test_read_and_write_reject_wrong_host_origin_or_real_client(
 ) -> None:
     host = Host()
     transport = httpx.ASGITransport(
-        create_app(host, port=8765, token="token"), client=(remote, 123)
+        create_app(cast(EngineHost, host), port=8765, token="token"), client=(remote, 123)
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
         assert (await client.get("/api/session", headers=headers)).status_code == 403
@@ -221,7 +247,7 @@ async def test_read_and_write_reject_wrong_host_origin_or_real_client(
 async def test_write_needs_token_and_closed_shape_and_blocks_raw_python_exec() -> None:
     host = Host()
     transport = httpx.ASGITransport(
-        create_app(host, port=8765, token="token"), client=("127.0.0.1", 123)
+        create_app(cast(EngineHost, host), port=8765, token="token"), client=("127.0.0.1", 123)
     )
     headers = {"X-Purrcept-Token": "token", "Origin": "http://127.0.0.1:8765"}
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
@@ -320,7 +346,7 @@ def test_visual_save_preserves_reasoning_effort_for_generation(tmp_path: Path, k
     config.write_text(
         '[models.main]\nmodel="openai/main"\napi_key="synthetic"\n'
         '[models.gate]\nmodel="openai/gate"\napi_key="synthetic"\nreasoning_effort="high"\n'
-        '[subject]\nforeground="main"\nattention="gate"\n',
+        '[subject]\nforeground="main"\n',
         encoding="utf-8",
     )
     payload = VisualSave.model_validate(
@@ -328,7 +354,7 @@ def test_visual_save_preserves_reasoning_effort_for_generation(tmp_path: Path, k
             "mode": "visual",
             "revision": hashlib.sha256(config.read_bytes()).hexdigest(),
             "general": {"data_dir": "data", "web_port": 8765},
-            "subject": {"foreground": "main", "attention": "gate"},
+            "subject": {"foreground": "main", "attention": "gate" if kind == "decision" else ""},
             "models": [
                 {"name": "main", "model": "openai/main"},
                 {
@@ -493,7 +519,7 @@ async def test_true_admin_config_notebooks_and_studio_endpoints(
     host = Host()
     transport = httpx.ASGITransport(
         create_app(
-            host,
+            cast(EngineHost, host),
             port=8765,
             token="token",
             config_path=config_path,
@@ -642,7 +668,7 @@ async def test_true_admin_config_notebooks_and_studio_endpoints(
 
 async def test_real_loopback_listener_keeps_signal_owner_and_closes_port() -> None:
     before = signal.getsignal(signal.SIGINT)
-    server = WebServer(Host(), port=0)
+    server = WebServer(cast(EngineHost, Host()), port=0)
     await server.start()
     try:
         assert signal.getsignal(signal.SIGINT) == before
@@ -666,3 +692,161 @@ async def test_real_loopback_listener_keeps_signal_owner_and_closes_port() -> No
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", server.port)
     assert signal.getsignal(signal.SIGINT) == before
+
+
+async def test_v2_config_storage_maintenance_and_notebook_rename_delete_endpoints(
+    tmp_path: Path,
+) -> None:
+    """验证 v2 配置视图、存储维护接口与笔记删除/重命名及路径越界防护。"""
+    template = Path(cli.__file__).with_name("default.toml")
+    config_path = tmp_path / "purrcept.toml"
+    raw_text = (
+        template.read_text(encoding="utf-8")
+        + '\n[[plugins]]\ninstance_id = "notebook"\nentry = "notebook"\n'
+        'config = {notebook_dir = "notes"}\n'
+    )
+    config_path.write_text(raw_text, encoding="utf-8")
+    data_dir = (tmp_path / ".purrcept-engine").resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    host = Host()
+    transport = httpx.ASGITransport(
+        create_app(
+            cast(EngineHost, host),
+            port=8765,
+            token="token",
+            config_path=config_path,
+            owner_data_dir=data_dir,
+        ),
+        client=("127.0.0.1", 123),
+    )
+    headers = {"X-Purrcept-Token": "token", "Origin": "http://127.0.0.1:8765"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
+        # 1. GET /api/config 返回 v2 结构、10 项 storage、占位提示与全部 13 个内置插件
+        cfg_resp = await client.get("/api/config")
+        assert cfg_resp.status_code == 200
+        cfg = cfg_resp.json()
+        assert cfg["schema_version"] == 2
+        assert "reflection" not in cfg["subject"]
+        assert "behavior_review_enabled" not in cfg["subject"]
+        assert set(cfg["storage"].keys()) == {
+            "history_retention_days",
+            "evidence_ttl_hours",
+            "evidence_max_mb",
+            "media_retention_days",
+            "audio_retention_days",
+            "media_max_mb",
+            "debug_trace_max_count",
+            "debug_trace_max_mb",
+            "debug_trace_ttl_hours",
+            "maintenance_interval_minutes",
+        }
+        assert isinstance(cfg["placeholder_warnings"], list)
+        assert len(cfg["plugin_catalog"]) == 13
+        assert "proxy" in cfg["models"][0] and "supports_contents" in cfg["models"][0]
+        assert "reasoning_effort" in cfg["models"][0]
+
+        # PUT /api/config 支持同步保存 storage 配置并保留注释
+        put_resp = await client.put(
+            "/api/config",
+            headers=headers,
+            json={
+                "mode": "visual",
+                "revision": cfg["revision"],
+                "general": cfg["general"],
+                "subject": cfg["subject"],
+                "storage": {**cfg["storage"], "media_max_mb": 1024},
+                "models": [
+                    {
+                        "name": m["name"],
+                        "kind": m["kind"],
+                        "model": m["model"],
+                        "api_base": m["api_base"],
+                        "proxy": m["proxy"],
+                        "api_key": "",
+                        "keep_existing_key": True,
+                        "supports_contents": m["supports_contents"],
+                        "context_window": m["context_window"],
+                        "max_output_tokens": m["max_output_tokens"],
+                        "input_limit": m["input_limit"],
+                        "reasoning_effort": m["reasoning_effort"],
+                    }
+                    for m in cfg["models"]
+                ],
+                "plugins": cfg["plugins"],
+            },
+        )
+        assert put_resp.status_code == 200 and put_resp.json()["storage"]["media_max_mb"] == 1024
+        assert "media_max_mb = 1024" in config_path.read_text(encoding="utf-8")
+
+        # 2. GET /api/storage/stats 与 POST /api/storage/clean 鉴权与响应
+        stats_resp = await client.get("/api/storage/stats")
+        assert stats_resp.status_code == 200 and stats_resp.json()["journal_mode"] == "wal"
+        clean_unauth = await client.post("/api/storage/clean")
+        assert clean_unauth.status_code == 403
+        clean_resp = await client.post("/api/storage/clean", headers=headers)
+        assert clean_resp.status_code == 200
+        clean_body = clean_resp.json()
+        assert "report" in clean_body and "stats" in clean_body
+
+        # 3. GET /api/snapshot 不包含已删除的后台行为审查键
+        snap = (await client.get("/api/snapshot")).json()
+        for removed in (
+            "behavior_review",
+            "analysis",
+            "supervision_observations",
+            "storage_statistics",
+            "sessions",
+        ):
+            assert removed not in snap
+
+        # 4. Notebook 列表 total_files/truncated、重命名与删除及越界拒绝
+        create = await client.post(
+            "/api/notebooks/file",
+            headers=headers,
+            json={
+                "instance": "notebook",
+                "path": "journal/old-note.md",
+                "content": "# 旧标题\n内容\n",
+                "revision": "missing",
+            },
+        )
+        assert create.status_code == 200
+        nb_list = (await client.get("/api/notebooks")).json()
+        inst = next(item for item in nb_list["instances"] if item["instance_id"] == "notebook")
+        assert inst["total_files"] == 1 and inst["truncated"] is False
+
+        bad_rename = await client.post(
+            "/api/notebooks/rename",
+            headers=headers,
+            json={
+                "instance": "notebook",
+                "path": "journal/old-note.md",
+                "new_path": "../escape.md",
+            },
+        )
+        assert bad_rename.status_code in (400, 409)
+
+        renamed = await client.post(
+            "/api/notebooks/rename",
+            headers=headers,
+            json={
+                "instance": "notebook",
+                "path": "journal/old-note.md",
+                "new_path": "journal/new-note.md",
+            },
+        )
+        assert renamed.status_code == 200 and renamed.json()["path"] == "journal/new-note.md"
+        assert not (tmp_path / "notes" / "journal" / "old-note.md").exists()
+        assert (tmp_path / "notes" / "journal" / "new-note.md").is_file()
+
+        del_unauth = await client.delete(
+            "/api/notebooks/file?instance=notebook&path=journal/new-note.md"
+        )
+        assert del_unauth.status_code == 403
+        deleted = await client.delete(
+            "/api/notebooks/file?instance=notebook&path=journal/new-note.md",
+            headers=headers,
+        )
+        assert deleted.status_code == 200 and deleted.json()["ok"] is True
+        assert not (tmp_path / "notes" / "journal" / "new-note.md").exists()

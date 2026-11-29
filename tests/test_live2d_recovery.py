@@ -15,7 +15,7 @@ import pytest
 from purrcept_engine import EngineConfig, EngineHost, InstanceLocked
 from purrcept_engine.errors import HostStateError
 from purrcept_engine.infrastructure.locking import InstanceLock
-from purrcept_engine.plugin_system.body import BodyIntent
+from purrcept_engine.plugin_system.contracts import BodyIntent
 from purrcept_engine.plugins.live2d import runtime as runtime_module
 from purrcept_engine.plugins.live2d.analyzer import VisemeFrame
 from purrcept_engine.plugins.live2d.models import (
@@ -470,7 +470,7 @@ async def test_actual_host_can_close_during_plugin_native_authorization(tmp_path
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "test", "reflection": "test"},
+            "subject": {"foreground": "test"},
             "plugins": [
                 {
                     "instance_id": "body",

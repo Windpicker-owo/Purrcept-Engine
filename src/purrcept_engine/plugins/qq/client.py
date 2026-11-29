@@ -1,13 +1,4 @@
-"""QQ 连接代次、有限恢复、独立 echo 接收与有界业务消费的唯一所有者。
-
-direct 恢复仅重复建连，不重发 API；reverse 维持监听等待外部接入。业务消费
-可以等待宿主提交或查询转发，但收包泵不等待业务队列空间，echo 不会被输入
-积压堵住。RPC 超时保留有限 echo 关联，迟到实际应答另交真实回执端口。
-
-stop_inputs 停止新业务与恢复/握手，既有收包和迟到回执仍存活；close 在执行器
-收尾后关闭传输并等待后台提交。内部故障保持原型，不伪装成可以自动恢复的离线。
-真实传输和后台任务已归还时另给宿主明确证明，历史业务故障不会撤销该事实。
-"""
+"""QQ OneBot WebSocket 客户端：管理连接代次、自动重连、echo RPC 与入站事件队列。"""
 
 from __future__ import annotations
 
@@ -19,7 +10,8 @@ from typing import Literal
 from uuid import uuid4
 
 from purrcept_engine.plugin_system import CallContext
-from purrcept_engine.plugins.qq.ports import (
+from purrcept_engine.plugins.qq.settings import QQSettings
+from purrcept_engine.plugins.qq.websocket import (
     Connection,
     ConnectionRejected,
     ConnectionUnavailable,
@@ -29,7 +21,6 @@ from purrcept_engine.plugins.qq.ports import (
     Reply,
     encode_request,
 )
-from purrcept_engine.plugins.qq.settings import QQSettings
 from purrcept_engine.values import ActionProtocolError, JsonObject, decode_object
 
 EventHandler = Callable[[JsonObject, int], Awaitable[None]]
@@ -59,12 +50,7 @@ def _observe[Value](future: asyncio.Future[Value]) -> None:
 
 
 class QQClient:
-    """build 创建、Runtime start/stop_inputs/close 调用的有限连接所有者。
-
-    一次恢复仅有一个 Task，短连接仍消耗旧尝试。pending 包含等待应答及已报
-    unknown 的有限 echo；后者仍占用同一配置额度，直到真回包或连接代次结束。
-    不因发送者过滤丢 echo，也不在断线后清空已排队业务事实冒充可靠接收。
-    """
+    """管理 OneBot 11 连接、重连循环、echo RPC 关联与入站事件有界队列。"""
 
     def __init__(
         self,
@@ -76,16 +62,6 @@ class QQClient:
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        """只绑定配置与有限回调，不连接网络或建立后台任务。
-
-        Args:
-            settings: 当前组件已校验的配置或纯声明。
-            connector: 创建实际协议连接的显式工厂。
-            event_handler: 接收原生协议事件的异步入口。
-            gap_handler: 连接恢复后报告接入缺口的异步入口。
-            monotonic: 本实例使用的单调时钟，不与持久化墙钟混用。
-            sleep: 等待退避间隔的异步函数，可注入确定性的测试时钟。
-        """
         self.settings = settings
         self._connector = connector
         self._event_handler = event_handler
@@ -116,25 +92,16 @@ class QQClient:
         self._transport_close_failure: BaseException | None = None
 
     def resources_released(self) -> bool:
-        """返回关闭所有者确认的传输与后台任务归还事实。
-
-        Returns:
-            仅当真实传输关闭成功且全部借用结束时为 True；历史业务故障仍单独报告。
-        """
+        """返回底层传输与全部后台任务是否已完全关闭释放。"""
         return self._resources_released
 
     @property
     def generation(self) -> int:
-        """返回实际接入代次，不用重连请求身份冒充已经建立新连接。"""
+        """返回当前连接代次编号。"""
         return self._generation
 
     def snapshot(self) -> JsonObject:
-        """只读取本所有者事实，不试探账号或远端服务。
-
-        Returns:
-            业务对象，按实际结果提供 mode、state、generation、attempts、recovery_id、
-            bound_port、reason、pending_calls、pending_late_results、queued_events 等 字段。
-        """
+        """返回当前连接状态、队列深度与在途 RPC 计数的只读快照。"""
         return {
             "mode": self.settings.mode,
             "state": self._state,
@@ -152,19 +119,14 @@ class QQClient:
         }
 
     async def wait_state(self, state: State, *, timeout_seconds: float = 10.0) -> None:
-        """本地所有者测试/观察的有界等待，不发起连接或增加恢复预算。
-
-        Args:
-            state: 当前所有者持有的状态或待提交状态值。
-            timeout_seconds: 本次操作的等待上限（秒），不得扩大所属行动或活动期限。 默认 10.0。
-        """
+        """在指定超时内等待客户端进入目标状态。"""
         async with asyncio.timeout(timeout_seconds):
             while self._state != state:
                 self._changed.clear()
                 await self._changed.wait()
 
     def panel_revision(self) -> str:
-        """面板只绑定真实连接状态/代次，诊断计数和时间不令点击资格失效。"""
+        """返回控制面板乐观锁版本（绑定状态与连接代次）。"""
         return self._state + ":" + str(self._generation)
 
     async def _set_state(self, state: State, reason: str | None = None) -> None:
@@ -172,14 +134,7 @@ class QQClient:
         self._changed.set()
 
     async def start(self) -> None:
-        """reverse 取得真实监听。
-
-        Raises:
-            RuntimeError: QQ 连接所有者不能重复启动。
-
-        Note:
-            direct 只启动已配置的有限恢复所有者。
-        """
+        """启动入站消费者，并按 direct/reverse 模式建立连接或开始监听。"""
         if self._state != "new" or self._stopping:
             raise RuntimeError("QQ 连接所有者不能重复启动。")
         self._consumer = asyncio.create_task(self._consume(), name="qq-input-consumer")
@@ -197,17 +152,7 @@ class QQClient:
             await self.reconnect("startup-" + uuid4().hex)
 
     async def reconnect(self, recovery_id: str) -> JsonObject:
-        """受理一次有限恢复。
-
-        Args:
-            recovery_id: 本次连接恢复过程的身份，关闭后不得继续使用。
-
-        Raises:
-            RuntimeError: QQ 正在关闭接入，不能恢复。
-
-        Note:
-            已有恢复/在线时只查询，不并行重开或重发消息。
-        """
+        """触发一次有界重连（已在线或正在恢复时直接返回当前状态快照）。"""
         if self._failure is not None:
             raise self._failure
         if self._stopping:
@@ -378,18 +323,7 @@ class QQClient:
         task.add_done_callback(done)
 
     def own_file_result(self, operation: Callable[[], Awaitable[None]]) -> None:
-        """本地贴纸写入与 echo 共用有限后台名额，调用等待取消不丢真实结果。
-
-        Args:
-            operation: 当前所有者负责推进并回收结果的操作。
-
-        Raises:
-            QQCallError: QQ 在途文件/协议结果名额已满。
-
-        Note:
-            在创建写任务前取得名额；所有者等到文件实际完成和必要回执提交后才释放。
-            stop_inputs 不取消它，close 与 echo 迟到提交一起等待。
-        """
+        """在 pending_calls 额度内托管异步本地贴纸落盘任务，由 close 统一回收。"""
         if self._failure is not None:
             raise self._failure
         if len(self._pending) + len(self._late) >= self.settings.pending_calls:
@@ -450,22 +384,7 @@ class QQClient:
         generation: int | None = None,
         on_late: LateHandler | None = None,
     ) -> Reply:
-        """一次 SDK 请求，不重试。超时后的 echo 仍有限保留供实际迟到回执关联。
-
-        Args:
-            action: 原生 OneBot 操作名，与回包 echo 分别关联。
-            params: 当前原生协议方法使用的显式参数。
-            context: 宿主或 Core 注入的可信调用上下文，不由模型自行填写。
-            generation: 当前会话或设备的代次，用于拒绝迟到结果更新新状态。 None
-                不指定额外的观察代次。
-            on_late: 观察结束后接收真实协议回包的回调。
-
-        Returns:
-            实际原生回包及接受状态，不从请求参数补齐结果。
-
-        Raises:
-            QQCallError: 平台明确拒绝、连接资格已变化，或在原期限内无法取得真实确认。
-        """
+        """发送一次 OneBot RPC 请求并按 echo 等待回包，超时后可选保留 on_late 回调。"""
         if self._failure is not None:
             raise self._failure
         connection = self._connection

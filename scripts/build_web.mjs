@@ -42,7 +42,7 @@ await build({
 await copyFile(path.join(dependencies, "@purrcept/cel/dist/purrcept.css"), path.join(output, "purrcept.css"));
 const indexPath = path.join(output, "index.html");
 const html = await readFile(indexPath, "utf8");
-await writeFile(indexPath, html.replaceAll('"/panel.', '"/assets/panel.'));
+await writeFile(indexPath, html.replace(/\r+\n/g, "\n").replaceAll('"/panel.', '"/assets/panel.'));
 
 // 构建器保留依赖中的CSS模板空白；当前产物的纯空白行只在该模板中，
 // 移除行上的水平空白不改变CSS规则，也让静态产物通过仓库diff检查。

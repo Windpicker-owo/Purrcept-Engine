@@ -146,7 +146,7 @@ async def test_host_assembles_once_then_real_worker_speak_links_independent_body
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "offline", "reflection": "offline"},
+        "subject": {"foreground": "offline"},
         "plugins": plugins,
     }
     host = EngineHost(
@@ -202,8 +202,6 @@ async def test_default_record_file_passes_through_real_worker_to_qq_without_inli
             },
             "subject": {
                 "foreground": "main",
-                "reflection": "main",
-                "behavior_review_enabled": False,
             },
             "plugins": [
                 {

@@ -1,9 +1,4 @@
-"""现场语音的冻结参数和真实阶段，不拥有设备、队列或主体生成代次。
-
-参数只在能力边界校验。播放身份由 CallContext 分配，结果分别说明合成、
-播放器开始和终止，不能由 accepted 推断已经发声。身体语义沿用 Live2D
-共享值类型，省略整个 body 与全零意图保持不同。
-"""
+"""语音合成与现场播放插件的配置模型及结果数据结构。"""
 
 from __future__ import annotations
 
@@ -18,12 +13,7 @@ from purrcept_engine.values import JsonObject
 
 
 class AudioSettings(BaseModel):
-    """纯声明阶段冻结的输出配置，构造不打开网络或播放器。
-
-    api_key 和 proxy 只来自显式配置；省略 proxy 时直连，不读取环境代理。
-    ffplay/ffmpeg 是明确外部程序；streaming 使用
-    同一独立音频播放器，不借用 Live2D 连接或原生进程。队列只数候播项。
-    """
+    """Fish Audio TTS 与本机音频播放配置。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     microphone_id: str = Field(default="microphone", pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
@@ -49,14 +39,7 @@ class AudioSettings(BaseModel):
 
     @model_validator(mode="after")
     def explicit_endpoint(self) -> AudioSettings:
-        """在纯配置阶段核验服务端点与可选代理，不等到付费前才猜地址。
-
-        Returns:
-            本次声线与外部程序路径的已校验设置。
-
-        Raises:
-            ValueError: 服务端点或代理不是允许的显式 HTTP(S) 地址。
-        """
+        """校验 api_base 与可选 proxy 为合法的无凭据 HTTP(S) 地址。"""
         url = urlsplit(self.api_base)
         if (
             url.scheme not in {"http", "https"}
@@ -117,13 +100,7 @@ class RecordParameters(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class SpeechAudio:
-    """一次合成取得的完整字节；未知时长不以配置或字节数猜测。
-
-    Attributes:
-        data: 实际合成或解码处理完成的完整编码音频字节。
-        format: data 实际采用的 mp3 或 wav 编码。
-        duration_seconds: 实际可确定的音频时长（秒）；未取得时保留 None。
-    """
+    """合成或后处理完成的音频字节及其编码格式与可选时长。"""
 
     data: bytes
     format: Literal["mp3", "wav"]
@@ -132,14 +109,7 @@ class SpeechAudio:
 
 @dataclass(frozen=True, slots=True)
 class PlaybackResult:
-    """播放器确认的终态，elapsed 是媒体时钟，不冒充精确 DAC 样本位置。
-
-    Attributes:
-        status: 播放器实际报告的完成、失败、中断、超时或未开始结论。
-        started: 播放器是否确实开始，区别于合成或接管成功。
-        elapsed_seconds: 实际播放器报告的已播放秒数。
-        error: 当前流程已经取得的真实故障或失败说明。
-    """
+    """单次播放任务的终态回执（elapsed_seconds 基于播放器媒体时钟）。"""
 
     status: Literal["completed", "failed", "interrupted", "timed_out", "not_started"]
     started: bool
@@ -147,15 +117,7 @@ class PlaybackResult:
     error: str | None = None
 
     def json(self) -> JsonObject:
-        """保留部分播放边界。
-
-        Returns:
-            业务对象，按实际结果提供 status、started、completed、partial_playback_possible、
-            elapsed_seconds、progress_basis、error 字段。
-
-        Note:
-            正常退出不证明物理扬声器或听者已听到。
-        """
+        """序列化为播放回执字典。"""
         return {
             "status": self.status,
             "started": self.started,

@@ -74,24 +74,53 @@ export interface ConfigGeneral {
 export interface ConfigSubject {
   foreground: string;
   attention: string;
-  reflection: string;
   proactive_thinking: boolean;
   proactive_idle_seconds: number;
-  behavior_review_enabled: boolean;
   character: ConfigCharacter;
 }
+
+export interface ConfigStorage {
+  history_retention_days: number;
+  evidence_ttl_hours: number;
+  evidence_max_mb: number;
+  media_retention_days: number;
+  audio_retention_days: number;
+  media_max_mb: number;
+  debug_trace_max_count: number;
+  debug_trace_max_mb: number;
+  debug_trace_ttl_hours: number;
+  maintenance_interval_minutes: number;
+}
+
+export const DEFAULT_CONFIG_STORAGE: ConfigStorage = {
+  history_retention_days: 60,
+  evidence_ttl_hours: 24,
+  evidence_max_mb: 32,
+  media_retention_days: 14,
+  audio_retention_days: 3,
+  media_max_mb: 512,
+  debug_trace_max_count: 100,
+  debug_trace_max_mb: 32,
+  debug_trace_ttl_hours: 48,
+  maintenance_interval_minutes: 15,
+};
+
+export type ContentSupport = "text" | "image" | "audio";
 
 export interface ConfigModelItem {
   name: string;
   kind: "generation" | "decision";
   model: string;
   api_base: string;
+  proxy: string;
   api_key_hint: string;
   env_expr: string | null;
   has_api_key: boolean;
+  supports_contents: ContentSupport[];
   context_window: number;
   max_output_tokens: number;
-  input_limit: number;
+  input_limit: number | null;
+  reasoning_effort: string;
   new_api_key?: string;
   clear_api_key?: boolean;
 }
@@ -105,7 +134,11 @@ export interface ConfigPluginItem {
 
 export interface PluginCatalogItem {
   readonly name: string;
+  readonly title: string;
+  readonly capability_prefix: string;
+  readonly extra: string | null;
   readonly summary: string;
+  readonly key_fields: readonly (readonly [string, string])[];
   readonly default_config: ObjectValue;
   readonly snippet: string;
 }
@@ -114,11 +147,14 @@ export type ConfigView =
   | { readonly available: false; readonly message: string }
   | {
       readonly available: true;
+      readonly schema_version: number;
       readonly config_name: string;
       readonly revision: string;
       readonly validation_error: string | null;
+      readonly placeholder_warnings: readonly string[];
       readonly general: ConfigGeneral;
       readonly subject: ConfigSubject;
+      readonly storage: ConfigStorage;
       readonly models: ConfigModelItem[];
       readonly plugins: ConfigPluginItem[];
       readonly plugin_catalog: readonly PluginCatalogItem[];
@@ -133,18 +169,66 @@ export interface VisualSavePayload {
   readonly revision: string;
   readonly general: ConfigGeneral;
   readonly subject: ConfigSubject;
+  readonly storage: ConfigStorage;
   readonly models: readonly {
     readonly name: string;
     readonly kind: "generation" | "decision";
     readonly model: string;
     readonly api_base: string;
+    readonly proxy: string;
     readonly api_key: string;
     readonly keep_existing_key: boolean;
+    readonly supports_contents: readonly ContentSupport[];
     readonly context_window: number;
     readonly max_output_tokens: number;
-    readonly input_limit: number;
+    readonly input_limit: number | null;
+    readonly reasoning_effort: string;
   }[];
   readonly plugins: readonly ConfigPluginItem[];
+}
+
+export interface StorageTableRank {
+  readonly name: string;
+  readonly bytes?: number;
+  readonly rows?: number;
+}
+
+export interface StorageStats {
+  readonly db_bytes: number;
+  readonly wal_bytes: number;
+  readonly logical_db_bytes: number;
+  readonly freelist_pages: number;
+  readonly freelist_bytes: number;
+  readonly media_disk_bytes: number;
+  readonly media_count: number;
+  readonly pinned_media_count: number;
+  readonly debug_trace_bytes: number;
+  readonly journal_mode: string;
+  readonly auto_vacuum: number;
+  readonly table_counts: Readonly<Record<string, number>>;
+  readonly top_tables: readonly StorageTableRank[];
+}
+
+export interface MaintenanceReport {
+  readonly ran_at: number;
+  readonly deleted_evidence_items: number;
+  readonly deleted_evidence_slices: number;
+  readonly deleted_debug_traces: number;
+  readonly deleted_debug_trace_bytes: number;
+  readonly deleted_media_files: number;
+  readonly deleted_media_bytes: number;
+  readonly deleted_history_rows: number;
+  readonly incremental_vacuum_pages: number;
+  readonly freelist_pages_before: number;
+  readonly freelist_pages_after: number;
+  readonly db_bytes_after: number;
+  readonly wal_bytes_after: number;
+  readonly media_disk_bytes_after: number;
+}
+
+export interface StorageCleanResult {
+  readonly report: MaintenanceReport;
+  readonly stats: StorageStats;
 }
 
 export interface NotebookFileSummary {
@@ -160,6 +244,8 @@ export interface NotebookInstance {
   readonly instance_id: string;
   readonly root_dir: string;
   readonly exists: boolean;
+  readonly total_files: number;
+  readonly truncated: boolean;
   readonly files: readonly NotebookFileSummary[];
 }
 
@@ -337,6 +423,42 @@ export function parseChatFeed(raw: unknown): ChatFeed {
   };
 }
 
+function parseStorageConfig(raw: unknown): ConfigStorage {
+  if (raw === null || raw === undefined) return { ...DEFAULT_CONFIG_STORAGE };
+  const s = record(raw, "config.storage");
+  const pickInt = (key: keyof ConfigStorage): number => {
+    const val = s[key];
+    return typeof val === "number" && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : DEFAULT_CONFIG_STORAGE[key];
+  };
+  return {
+    history_retention_days: pickInt("history_retention_days"),
+    evidence_ttl_hours: pickInt("evidence_ttl_hours"),
+    evidence_max_mb: pickInt("evidence_max_mb"),
+    media_retention_days: pickInt("media_retention_days"),
+    audio_retention_days: pickInt("audio_retention_days"),
+    media_max_mb: pickInt("media_max_mb"),
+    debug_trace_max_count: pickInt("debug_trace_max_count"),
+    debug_trace_max_mb: pickInt("debug_trace_max_mb"),
+    debug_trace_ttl_hours: pickInt("debug_trace_ttl_hours"),
+    maintenance_interval_minutes: pickInt("maintenance_interval_minutes"),
+  };
+}
+
+function parseSupportsContents(raw: unknown, kind: "generation" | "decision"): ContentSupport[] {
+  const allowed: readonly ContentSupport[] = kind === "decision" ? ["text", "image"] : ["text", "image", "audio"];
+  if (!Array.isArray(raw)) {
+    return kind === "decision" ? ["text", "image"] : ["text"];
+  }
+  const filtered: ContentSupport[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && (allowed as readonly string[]).includes(item) && !filtered.includes(item as ContentSupport)) {
+      filtered.push(item as ContentSupport);
+    }
+  }
+  if (!filtered.includes("text")) filtered.unshift("text");
+  return filtered;
+}
+
 export function parseConfigView(raw: unknown): ConfigView {
   const root = record(raw, "config");
   if (!bool(root.available, "config.available")) {
@@ -350,13 +472,22 @@ export function parseConfigView(raw: unknown): ConfigView {
     levelRaw === "DEBUG" || levelRaw === "WARNING" || levelRaw === "ERROR" ? levelRaw : "INFO";
   const modelsArr = Array.isArray(root.models) ? root.models : [];
   const pluginsArr = Array.isArray(root.plugins) ? root.plugins : [];
-  const catalogArr = Array.isArray(root.plugin_catalog) ? root.plugin_catalog : [];
+  const catalogArr = Array.isArray(root.plugin_catalog)
+    ? root.plugin_catalog
+    : Array.isArray(root.plugin_guides)
+      ? root.plugin_guides
+      : [];
+  const placeholderWarnings = Array.isArray(root.placeholder_warnings)
+    ? root.placeholder_warnings.filter((item): item is string => typeof item === "string")
+    : [];
 
   return {
     available: true,
+    schema_version: typeof root.schema_version === "number" && Number.isFinite(root.schema_version) ? root.schema_version : 2,
     config_name: str(root.config_name, "config_name"),
     revision: str(root.revision, "revision"),
     validation_error: optStr(root.validation_error, "validation_error"),
+    placeholder_warnings: placeholderWarnings,
     general: {
       data_dir: str(gen.data_dir, "data_dir"),
       console: bool(gen.console, "console"),
@@ -366,11 +497,9 @@ export function parseConfigView(raw: unknown): ConfigView {
     },
     subject: {
       foreground: str(subj.foreground, "foreground"),
-      attention: str(subj.attention, "attention"),
-      reflection: str(subj.reflection, "reflection"),
+      attention: typeof subj.attention === "string" ? subj.attention : "",
       proactive_thinking: bool(subj.proactive_thinking, "proactive_thinking"),
       proactive_idle_seconds: num(subj.proactive_idle_seconds, "proactive_idle_seconds"),
-      behavior_review_enabled: bool(subj.behavior_review_enabled, "behavior_review_enabled"),
       character: {
         name: str(char.name, "name"),
         one_line: str(char.one_line, "one_line"),
@@ -380,19 +509,31 @@ export function parseConfigView(raw: unknown): ConfigView {
         notes: str(char.notes, "notes"),
       },
     },
+    storage: parseStorageConfig(root.storage),
     models: modelsArr.map((m, idx) => {
       const mr = record(m, `models[${idx}]`);
+      const kind: "generation" | "decision" = mr.kind === "decision" ? "decision" : "generation";
+      const rawLimit = mr.input_limit;
+      const inputLimit =
+        rawLimit === null || rawLimit === undefined
+          ? kind === "decision"
+            ? 12000
+            : null
+          : num(rawLimit, "model.input_limit");
       return {
         name: str(mr.name, "model.name"),
-        kind: mr.kind === "decision" ? "decision" : "generation",
+        kind,
         model: str(mr.model, "model.model"),
-        api_base: str(mr.api_base, "model.api_base"),
+        api_base: typeof mr.api_base === "string" ? mr.api_base : "",
+        proxy: typeof mr.proxy === "string" ? mr.proxy : "",
         api_key_hint: str(mr.api_key_hint, "model.api_key_hint"),
         env_expr: optStr(mr.env_expr, "model.env_expr"),
         has_api_key: bool(mr.has_api_key, "model.has_api_key"),
-        context_window: num(mr.context_window, "model.context_window"),
-        max_output_tokens: num(mr.max_output_tokens, "model.max_output_tokens"),
-        input_limit: num(mr.input_limit, "model.input_limit"),
+        supports_contents: parseSupportsContents(mr.supports_contents, kind),
+        context_window: typeof mr.context_window === "number" && Number.isFinite(mr.context_window) ? mr.context_window : 64000,
+        max_output_tokens: typeof mr.max_output_tokens === "number" && Number.isFinite(mr.max_output_tokens) ? mr.max_output_tokens : 4096,
+        input_limit: inputLimit,
+        reasoning_effort: typeof mr.reasoning_effort === "string" ? mr.reasoning_effort : "",
       };
     }),
     plugins: pluginsArr.map((p, idx) => {
@@ -406,17 +547,90 @@ export function parseConfigView(raw: unknown): ConfigView {
     }),
     plugin_catalog: catalogArr.map((c, idx) => {
       const cr = record(c, `plugin_catalog[${idx}]`);
+      const name = typeof cr.name === "string" ? cr.name : str(cr.entry, "catalog.name");
+      const rawFields = Array.isArray(cr.key_fields) ? cr.key_fields : [];
+      const keyFields: [string, string][] = [];
+      for (const pair of rawFields) {
+        if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+          keyFields.push([pair[0], pair[1]]);
+        }
+      }
       return {
-        name: str(cr.name, "catalog.name"),
+        name,
+        title: typeof cr.title === "string" && cr.title ? cr.title : name,
+        capability_prefix: typeof cr.capability_prefix === "string" ? cr.capability_prefix : "",
+        extra: optStr(cr.extra, "catalog.extra"),
         summary: str(cr.summary, "catalog.summary"),
+        key_fields: keyFields,
         default_config: jsonObject(cr.default_config ?? {}, "catalog.default_config"),
-        snippet: str(cr.snippet, "catalog.snippet"),
+        snippet: typeof cr.snippet === "string" ? cr.snippet : "",
       };
     }),
     raw_toml: str(root.raw_toml, "raw_toml"),
     saved: typeof root.saved === "boolean" ? root.saved : undefined,
     restart_required: typeof root.restart_required === "boolean" ? root.restart_required : undefined,
     backup_name: typeof root.backup_name === "string" ? root.backup_name : undefined,
+  };
+}
+
+export function parseStorageStats(raw: unknown): StorageStats {
+  const r = record(raw, "storage_stats");
+  const countsRaw = r.table_counts !== undefined ? record(r.table_counts, "storage_stats.table_counts") : {};
+  const tableCounts: Record<string, number> = {};
+  for (const [k, v] of Object.entries(countsRaw)) {
+    if (typeof v === "number" && Number.isFinite(v)) tableCounts[k] = v;
+  }
+  const topRaw = Array.isArray(r.top_tables) ? r.top_tables : [];
+  const topTables: StorageTableRank[] = topRaw.map((entry, idx) => {
+    const tr = record(entry, `storage_stats.top_tables[${idx}]`);
+    return {
+      name: str(tr.name, "top_tables.name"),
+      bytes: typeof tr.bytes === "number" && Number.isFinite(tr.bytes) ? tr.bytes : undefined,
+      rows: typeof tr.rows === "number" && Number.isFinite(tr.rows) ? tr.rows : undefined,
+    };
+  });
+  return {
+    db_bytes: num(r.db_bytes, "storage_stats.db_bytes"),
+    wal_bytes: num(r.wal_bytes, "storage_stats.wal_bytes"),
+    logical_db_bytes: num(r.logical_db_bytes, "storage_stats.logical_db_bytes"),
+    freelist_pages: num(r.freelist_pages, "storage_stats.freelist_pages"),
+    freelist_bytes: num(r.freelist_bytes, "storage_stats.freelist_bytes"),
+    media_disk_bytes: num(r.media_disk_bytes, "storage_stats.media_disk_bytes"),
+    media_count: num(r.media_count, "storage_stats.media_count"),
+    pinned_media_count: num(r.pinned_media_count, "storage_stats.pinned_media_count"),
+    debug_trace_bytes: num(r.debug_trace_bytes, "storage_stats.debug_trace_bytes"),
+    journal_mode: str(r.journal_mode, "storage_stats.journal_mode"),
+    auto_vacuum: num(r.auto_vacuum, "storage_stats.auto_vacuum"),
+    table_counts: tableCounts,
+    top_tables: topTables,
+  };
+}
+
+export function parseMaintenanceReport(raw: unknown): MaintenanceReport {
+  const r = record(raw, "maintenance_report");
+  return {
+    ran_at: num(r.ran_at, "report.ran_at"),
+    deleted_evidence_items: num(r.deleted_evidence_items, "report.deleted_evidence_items"),
+    deleted_evidence_slices: num(r.deleted_evidence_slices, "report.deleted_evidence_slices"),
+    deleted_debug_traces: num(r.deleted_debug_traces, "report.deleted_debug_traces"),
+    deleted_debug_trace_bytes: num(r.deleted_debug_trace_bytes, "report.deleted_debug_trace_bytes"),
+    deleted_media_files: num(r.deleted_media_files, "report.deleted_media_files"),
+    deleted_media_bytes: num(r.deleted_media_bytes, "report.deleted_media_bytes"),
+    deleted_history_rows: num(r.deleted_history_rows, "report.deleted_history_rows"),
+    incremental_vacuum_pages: num(r.incremental_vacuum_pages, "report.incremental_vacuum_pages"),
+    freelist_pages_before: num(r.freelist_pages_before, "report.freelist_pages_before"),
+    freelist_pages_after: num(r.freelist_pages_after, "report.freelist_pages_after"),
+    db_bytes_after: num(r.db_bytes_after, "report.db_bytes_after"),
+    wal_bytes_after: num(r.wal_bytes_after, "report.wal_bytes_after"),
+    media_disk_bytes_after: num(r.media_disk_bytes_after, "report.media_disk_bytes_after"),
+  };
+}
+
+export function parseStorageCleanResult(raw: unknown): StorageCleanResult {
+  const r = record(raw, "storage_clean");
+  return {
+    report: parseMaintenanceReport(r.report),
+    stats: parseStorageStats(r.stats),
   };
 }
 
@@ -428,24 +642,32 @@ export function parseNotebooksOverview(raw: unknown): NotebooksOverview {
     instances: list.map((inst, idx) => {
       const ir = record(inst, `notebooks.instances[${idx}]`);
       const files = Array.isArray(ir.files) ? ir.files : [];
+      const parsedFiles = files.map((f, fIdx) => {
+        const fr = record(f, `files[${fIdx}]`);
+        const catRaw = str(fr.category, "category");
+        const category: NotebookFileSummary["category"] =
+          catRaw === "journal" || catRaw === "memory" || catRaw === "skills" ? catRaw : "notes";
+        return {
+          path: str(fr.path, "path"),
+          category,
+          title: str(fr.title, "title"),
+          description: str(fr.description, "description"),
+          size_bytes: num(fr.size_bytes, "size_bytes"),
+          updated_at: num(fr.updated_at, "updated_at"),
+        };
+      });
+      const totalFiles =
+        typeof ir.total_files === "number" && Number.isFinite(ir.total_files)
+          ? ir.total_files
+          : parsedFiles.length;
+      const truncated = typeof ir.truncated === "boolean" ? ir.truncated : totalFiles > parsedFiles.length;
       return {
         instance_id: str(ir.instance_id, "instance_id"),
         root_dir: str(ir.root_dir, "root_dir"),
         exists: bool(ir.exists, "exists"),
-        files: files.map((f, fIdx) => {
-          const fr = record(f, `files[${fIdx}]`);
-          const catRaw = str(fr.category, "category");
-          const category: NotebookFileSummary["category"] =
-            catRaw === "journal" || catRaw === "memory" || catRaw === "skills" ? catRaw : "notes";
-          return {
-            path: str(fr.path, "path"),
-            category,
-            title: str(fr.title, "title"),
-            description: str(fr.description, "description"),
-            size_bytes: num(fr.size_bytes, "size_bytes"),
-            updated_at: num(fr.updated_at, "updated_at"),
-          };
-        }),
+        total_files: totalFiles,
+        truncated,
+        files: parsedFiles,
       };
     }),
   };

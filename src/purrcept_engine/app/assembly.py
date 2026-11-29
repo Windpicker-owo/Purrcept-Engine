@@ -1,9 +1,4 @@
-"""解析显式插件入口并汇总纯声明，运行资源由 EngineHost 取得。
-
-配置校验与启动共用 prepare_plugins。只加载显式启用的工厂，不扫描插件市场，
-也不因查询声明打开网络或设备。全部纯声明和依赖核验通过后才能执行 build；
-Catalog 是模型目录、Worker 绑定与具体能力实现之间的唯一契约。
-"""
+"""解析显式插件入口、汇总纯声明与宿主内置能力适配（控制台、活动、原文证据与迟到回执）。"""
 
 from __future__ import annotations
 
@@ -12,31 +7,265 @@ import importlib
 import importlib.util
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
-from purrcept_engine.app.activity import activity_declaration
 from purrcept_engine.app.config import PluginSettings
-from purrcept_engine.app.console import console_blueprint
-from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
-from purrcept_engine.errors import ConfigError
-from purrcept_engine.plugin_system.contracts import PluginBlueprint, PluginFactory
+from purrcept_engine.domain.activities.contracts import ActivityError, ActivityRecovery
+from purrcept_engine.domain.activities.models import CommandKind
+from purrcept_engine.domain.activities.service import ActivityService
+from purrcept_engine.domain.evidence.models import EvidencePage, EvidenceSnapshot
+from purrcept_engine.domain.execution.catalog import (
+    CapabilityDeclaration,
+    Catalog,
+    ObjectDeclaration,
+)
+from purrcept_engine.domain.execution.models import CallRecord
+from purrcept_engine.domain.execution.providers import (
+    CallContext,
+    CallOutcome,
+    CapabilityImplementation,
+    CapabilityInputError,
+    FunctionCapability,
+)
+from purrcept_engine.domain.inputs.models import MediaAsset
+from purrcept_engine.errors import ConfigError, StorageError
+from purrcept_engine.infrastructure.sqlite.evidence import EvidenceLedger
+from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.plugin_system.contracts import (
+    PluginBlueprint,
+    PluginFactory,
+    PluginPorts,
+    PluginRuntime,
+)
 from purrcept_engine.plugins.audio_files import audio_files_blueprint
 from purrcept_engine.plugins.images import images_blueprint
 from purrcept_engine.plugins.stickers import stickers_blueprint
+from purrcept_engine.serialization import public_value
+from purrcept_engine.values import decode_object, encode_json
+
+
+class _ConsoleOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    text: str
+
+
+def console_blueprint(output: Callable[[str], None]) -> PluginBlueprint:
+    """声明本地控制台 ``me.console.output`` 能力。"""
+    declaration = CapabilityDeclaration(
+        "console.output",
+        "console",
+        "output",
+        "向当前控制台的用户显示一段文字。",
+        _ConsoleOutput,
+        10.0,
+        'await me.console.output(text="你好。")',
+        usage="已经决定对当前用户说话时调用；内部联想和推理不会自动显示给用户。",
+        concurrency="target_serial",
+    )
+
+    async def build(ports: PluginPorts) -> PluginRuntime:
+        del ports
+
+        async def deliver(parameters: _ConsoleOutput, context: CallContext) -> CallOutcome:
+            del context
+            output(parameters.text)
+            return CallOutcome("confirmed", {"channel": "console", "text": parameters.text})
+
+        return PluginRuntime((FunctionCapability(declaration, deliver),))
+
+    return PluginBlueprint(
+        (ObjectDeclaration("console", "console", "本地控制台", "subject"),),
+        (declaration,),
+        build,
+    )
+
+
+class _ActivityParameters(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    command: CommandKind
+    activity_id: str | None = None
+    definition: str | None = None
+    goal: str | None = None
+    additional_seconds: float | None = None
+    reason: str | None = None
+    instructions: str | None = None
+    capabilities: list[str] | None = None
+
+
+ACTIVITY_DECLARATION = CapabilityDeclaration(
+    "activity.control",
+    "subject",
+    "activity",
+    "创建、暂停、恢复、结束或调整局部活动；额度追加不会自动恢复。",
+    _ActivityParameters,
+    10.0,
+    'await me.activity(command="start", definition="已登记定义", goal="局部目标")',
+    usage=(
+        "start 使用 definition/goal，start 和 adjust 可传 instructions 与 capabilities；"
+        "其余控制引用 activity_id，受理与真实确认分别查询。"
+        "重启待核对活动首次 resume/end 只返回 reconciliation、decision_required=true、"
+        "command=null；收到完整核对材料后，用新的行动明确 resume 或 end。"
+        "未知停止状态不能 resume，明确 end 仍需驱动实际确认。"
+    ),
+    control=True,
+)
+
+
+def activity_declaration(names: tuple[str, ...]) -> CapabilityDeclaration[_ActivityParameters]:
+    """在冻结目录中列出实际可启动的活动定义。"""
+    return replace(
+        ACTIVITY_DECLARATION,
+        usage=ACTIVITY_DECLARATION.usage + " 已登记定义：" + ("、".join(names) or "无"),
+    )
+
+
+def activity_capability(
+    service: ActivityService, names: tuple[str, ...] = ()
+) -> CapabilityImplementation:
+    """将活动服务绑定到 ``me.activity`` 目录能力。"""
+
+    async def invoke(parameters: _ActivityParameters, context: CallContext) -> CallOutcome:
+        try:
+            control = await service.subject_command(
+                context.call_id,
+                parameters.command,
+                action_id=context.action_id,
+                presented_call_ids=context.presented_call_ids,
+                activity_id=parameters.activity_id,
+                definition=parameters.definition,
+                goal=parameters.goal,
+                additional_seconds=parameters.additional_seconds,
+                reason=parameters.reason,
+                instructions=parameters.instructions,
+                capabilities=parameters.capabilities,
+            )
+        except ActivityError as error:
+            if error.__cause__ is not None:
+                raise
+            raise CapabilityInputError(str(error)) from error
+        record = await service.activity(control.activity_id)
+        if isinstance(control, ActivityRecovery):
+            result = decode_object(
+                encode_json(
+                    {
+                        "command": None,
+                        "activity": public_value(record),
+                        "remaining_seconds": record.remaining_seconds,
+                        "reconciliation": {
+                            "stopped": control.observation.stopped,
+                            "evidence_json": control.observation.evidence_json,
+                        },
+                        "decision_required": True,
+                    }
+                )
+            )
+            return CallOutcome("confirmed", result)
+        result = decode_object(
+            encode_json(
+                {
+                    "command": public_value(control),
+                    "activity": public_value(record),
+                    "remaining_seconds": record.remaining_seconds,
+                }
+            )
+        )
+        return CallOutcome("confirmed", result)
+
+    return FunctionCapability(activity_declaration(names), invoke)
+
+
+class EvidenceAccess:
+    """向插件暴露的受限原文快照、分页与媒体端口适配器。"""
+
+    def __init__(self, ledger: EvidenceLedger, page_chars: int) -> None:
+        self._ledger = ledger
+        self._page_chars = page_chars
+
+    @property
+    def page_chars(self) -> int:
+        return self._page_chars
+
+    async def record_document(self, snapshot: EvidenceSnapshot) -> EvidenceSnapshot:
+        return await self._ledger.record_document(snapshot)
+
+    async def read_slice(self, reference: str) -> EvidencePage:
+        return await self._ledger.read_slice(reference)
+
+    async def capture(
+        self, snapshot: EvidenceSnapshot, assets: tuple[MediaAsset, ...]
+    ) -> EvidenceSnapshot:
+        return await self._ledger.capture(snapshot, assets)
+
+    async def get_media(self, media_id: str) -> bytes | None:
+        return await self._ledger.get_media(media_id)
+
+    async def put_evidence(self, snapshot: EvidenceSnapshot) -> EvidenceSnapshot:
+        return await self._ledger.put_evidence(snapshot)
+
+    async def read_evidence(
+        self,
+        evidence_id: str,
+        *,
+        level: str = "evidence",
+        cursor: str | None = None,
+        max_chars: int = 8000,
+        version: int | None = None,
+    ) -> EvidencePage:
+        return await self._ledger.read_evidence(
+            evidence_id, level=level, cursor=cursor, max_chars=max_chars, version=version
+        )
+
+    async def read_evidence_cursor(self, cursor: str, *, max_chars: int = 8000) -> EvidencePage:
+        return await self._ledger.read_evidence_cursor(cursor, max_chars=max_chars)
+
+
+class LateCallResults:
+    """将插件迟到协议回执追加到已开始的原始能力调用记录。"""
+
+    def __init__(self, store: Store, paths: frozenset[str]) -> None:
+        self.store = store
+        self.paths = paths
+
+    async def record(self, context: CallContext, outcome: CallOutcome) -> CallRecord:
+        """核验调用归属并等待首版结果落盘后，追加迟到的真实回执版本。"""
+        while True:
+            revision = self.store.change_revision
+            action = await self.store.get_action(context.action_id)
+            call = (
+                None
+                if action is None
+                else next((item for item in action.calls if item.call_id == context.call_id), None)
+            )
+            if (
+                action is None
+                or call is None
+                or call.path not in self.paths
+                or action.input_id != context.input_id
+                or call.started_at is None
+            ):
+                raise CapabilityInputError("迟到回执没有对应本插件的实际已开始调用。")
+            if not self.store.authority_available:
+                raise StorageError("权威存储不能保存迟到回执。")
+            if call.receipt_revision > 0:
+                break
+            await self.store.wait_for_change(revision)
+        return await self.store.record_call_result(
+            context.call_id,
+            state=outcome.state,
+            result_json=encode_json(outcome.value).decode("utf-8"),
+            error_type=outcome.error_type,
+            error=outcome.error,
+            media=outcome.media,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedPlugins:
-    """已核验的冻结目录与按显式配置顺序排列的资源构造计划。
-
-    Attributes:
-        catalog: 全部已启用插件共同生成的冻结目录。
-        blueprints: 按已核验依赖排列的插件实例身份与纯声明。
-    """
+    """校验完成的冻结能力目录与按配置顺序排列的插件声明列表。"""
 
     catalog: Catalog
     blueprints: tuple[tuple[str, PluginBlueprint], ...]
@@ -52,25 +281,7 @@ def prepare_plugins(
     factories: Mapping[str, PluginFactory],
     console_output: Callable[[str], None] | None = None,
 ) -> PreparedPlugins:
-    """纯校验所有启用插件及依赖，失败前不构造任何实际资源。
-
-    Args:
-        settings: 当前组件已校验的配置或纯声明。
-        base_dir: 解析相对配置路径的基准目录。
-        factories: 按配置入口名显式登记的可信插件工厂。
-        console_output: 显式控制台能力使用的文字输出回调。
-
-    Returns:
-        全部已核验 Blueprint 与冻结目录，不包含已启动的设备。
-
-    Raises:
-        ConfigError: 配置字段、资源声明或目录绑定不满足本入口的装配要求。
-
-    Note:
-        factories 是应用明确登记的内置或程序式工厂；外部 entry 采用包的
-        module:attribute。导入工厂必须遵循纯声明契约，第三方 Python 插件属于
-        可信宿主代码，不声称以 Worker 沙箱隔离插件本身。
-    """
+    """校验所有启用插件的配置、依赖与目录声明，构造冻结能力目录（不启动外部资源）。"""
     if not base_dir.is_absolute():
         raise ConfigError("插件路径解析必须提供绝对基准目录。")
     peer_ids = {identity for identity, _ in peers}
@@ -125,7 +336,6 @@ def prepare_plugins(
                 raise ConfigError(f"plugins.{item.instance_id}: 缺少依赖 {module_name}")
         objects.extend(blueprint.objects)
         blueprints.append((item.instance_id, blueprint))
-    # phone 是启用应用的实际包含关系；目录不生成没有业务的遥控能力。
     if any(obj.parent_id == "phone" for obj in objects) and not any(
         obj.object_id == "phone" for obj in objects
     ):
@@ -140,8 +350,7 @@ def prepare_plugins(
 
 
 def _external_factory(entry: str, base_dir: Path, manifest_dir: Path | None) -> PluginFactory:
-    """只解析显式包入口；错误定位入口而不输出可能包含配置秘密的异常。"""
-    # 内置别名同样只在明确启用时导入纯工厂；未启用可选设备不会加载依赖。
+    """解析显式 ``module:attribute`` 或 ``local/<name>:attribute`` 插件工厂入口。"""
     module_name, separator, attribute = entry.partition(":")
     if (
         not separator
@@ -157,15 +366,15 @@ def _external_factory(entry: str, base_dir: Path, manifest_dir: Path | None) -> 
             else importlib.import_module(module_name)
         )
         value: object = getattr(module, attribute)
-    except (ImportError, AttributeError):
-        raise ConfigError(f"无法加载插件纯声明入口：{entry}") from None
+    except (ImportError, AttributeError) as error:
+        raise ConfigError(f"无法加载插件纯声明入口：{entry}（{error}）") from error
     if not isinstance(value, PluginFactory):
         raise ConfigError(f"插件入口必须导出 PluginFactory：{entry}")
     return value
 
 
 def _local_module(name: str, base_dir: Path, manifest_dir: Path | None) -> ModuleType:
-    """只加载显式 local/包名 对应的可信 plugins 子包，不扫描其他文件。"""
+    """按显式 ``local/包名`` 加载配置目录下 ``plugins/<name>/__init__.py``。"""
     if not name.isidentifier() or name.startswith("_"):
         raise ConfigError("本地插件入口必须为 local/包名:factory。")
     root = (base_dir / "plugins").resolve()
@@ -191,7 +400,6 @@ def _local_module(name: str, base_dir: Path, manifest_dir: Path | None) -> Modul
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        # 导入失败清除半成品，保留原异常；不自动重试导入或装配。
         for key in tuple(sys.modules):
             if key == identity or key.startswith(identity + "."):
                 del sys.modules[key]

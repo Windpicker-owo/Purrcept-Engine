@@ -10,27 +10,19 @@ from typing import TYPE_CHECKING
 
 from purrcept_core.models import DecisionBackend, ModelBackend
 
-from purrcept_engine.app.activity import activity_capability
+from purrcept_engine.app.assembly import EvidenceAccess, LateCallResults, activity_capability
 from purrcept_engine.app.config import GenerationModelSettings
-from purrcept_engine.app.evidence import EvidenceAccess
-from purrcept_engine.app.host_state import EngineState
-from purrcept_engine.app.lifecycle import HostLifecycle
+from purrcept_engine.app.lifecycle import EngineState, HostLifecycle, storage_retention_policy
 from purrcept_engine.app.notebook_resources import NotebookAccess, PluginModel
 from purrcept_engine.app.panel import PanelController
-from purrcept_engine.app.receipts import LateCallResults
 from purrcept_engine.app.subject import build_subject
 from purrcept_engine.domain.activities.service import ActivityService
-from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.execution.ports import ActionExecutor
 from purrcept_engine.errors import ConfigError, HostStateError
-from purrcept_engine.infrastructure.models.clients import (
-    DecisionResource,
-    GenerationResource,
-)
+from purrcept_engine.infrastructure.models.clients import DecisionResource, GenerationResource
 from purrcept_engine.infrastructure.sqlite.store import Store
-from purrcept_engine.plugin_system.captions import SpeechCaption
-from purrcept_engine.plugin_system.contracts import PluginPorts
+from purrcept_engine.plugin_system import PluginPorts, SpeechCaption
 from purrcept_engine.values import JsonObject
 
 if TYPE_CHECKING:
@@ -46,9 +38,10 @@ class EngineAssembly:
         self.state = state
         self.lifecycle = lifecycle
         self.host = host
+        self._stage_started = time.perf_counter()
 
     async def start(self) -> None:
-        """按阶段完成资源装配，最后放行插件接入与主体循环。"""
+        """按阶段完成资源装配，最后放行插件接入、主体循环与周期性存储维护。"""
         try:
             store = await self._open_store()
             generation, decisions = self._open_models()
@@ -73,7 +66,7 @@ class EngineAssembly:
 
         if self.state.phase == "running":
             self.state.maintenance_task = asyncio.create_task(
-                self.lifecycle.maintain_diagnostics(), name="engine-diagnostic-retention"
+                self.lifecycle.maintain_storage(), name="engine-storage-maintenance"
             )
             self.state.maintenance_task.add_done_callback(self.lifecycle.maintenance_done)
         _logger.info("宿主核心存储已就绪。", extra={"host_instance": self.state.instance_id})
@@ -92,17 +85,15 @@ class EngineAssembly:
             unknown_call_protection_seconds=(
                 self.state.config.context.unknown_call_protection_seconds
             ),
+            retention_policy=storage_retention_policy(self.state.config.storage),
         )
         self.state.store = store
         return store
 
     def _open_models(self) -> tuple[dict[str, ModelBackend], dict[str, DecisionBackend]]:
-        """阶段 2：按主体与已启用插件声明创建生成模型和判断模型客户端。"""
+        """阶段 2：按主体与已启用插件声明创建生成模型和专用判断模型客户端。"""
         self.stage("models")
-        model_names = {
-            self.state.config.subject.foreground,
-            self.state.config.subject.reflection,
-        }
+        model_names = {self.state.config.subject.foreground}
         for _, blueprint in self.state.prepared.blueprints:
             model_names.update(requirement.model for requirement in blueprint.model_requirements)
         if self.state.config.subject.attention is not None:
@@ -283,9 +274,6 @@ class EngineAssembly:
             plugins=self.state.plugins,
             can_start=self.lifecycle.check_owned_dispatch,
             wakeup_committed=self.state.work_changed.set,
-            evidence=EvidenceService(
-                store.evidence, page_chars=self.state.config.context.page_chars
-            ),
         )
         self.state.panel = PanelController(
             self.state.instance_id,
@@ -314,7 +302,6 @@ class EngineAssembly:
             await self.state.subject.service.start()
 
     def stage(self, name: str | None) -> None:
-        """记录上一个启动阶段的耗时并切换当前阶段标识。"""
         now = time.perf_counter()
         previous = self.state.startup_stage
         if previous is not None:
@@ -325,7 +312,6 @@ class EngineAssembly:
         self._stage_started = now
 
     def bind_audio_body(self) -> None:
-        """将现场语音输出插件与唯一 Live2D 身体实例绑定，驱动实时口型同步。"""
         outputs = tuple(
             runtime.audio_output
             for runtime in self.state.plugins.values()
@@ -341,7 +327,6 @@ class EngineAssembly:
             self.state.audio_output.bind_body(bodies[0] if bodies else None)
 
     def caption_snapshot(self) -> tuple[SpeechCaption, ...]:
-        """读取当前正在播放的语音字幕快照。"""
         return tuple(
             caption
             for runtime in self.state.plugins.values()

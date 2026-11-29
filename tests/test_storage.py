@@ -11,9 +11,9 @@ import pytest
 
 from purrcept_engine.domain.inputs.models import InputSource, InputSubmission, MediaAsset
 from purrcept_engine.errors import StorageError
+from purrcept_engine.infrastructure.sqlite.inputs import PeerAdmission
 from purrcept_engine.infrastructure.sqlite.schema import initialize
 from purrcept_engine.infrastructure.sqlite.store import Store
-from purrcept_engine.infrastructure.sqlite.store_inputs import PeerAdmission
 
 _TIME = datetime(2026, 10, 12, 8, 0, tzinfo=UTC)
 
@@ -418,15 +418,37 @@ async def test_corrupt_database_is_not_replaced(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_broken_media_reference_is_not_silently_omitted(tmp_path: Path) -> None:
+async def test_expired_media_degrades_gracefully_and_corrupt_blob_latches_fault(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "state.sqlite3"
     store = await Store.open(path)
-    first = await store.admit(submission(media=(MediaAsset(b"original", "image/png"),)))
+    first = await store.admit(
+        submission("ephemeral", media=(MediaAsset(b"original", "image/png"),))
+    )
+    second = await store.admit(
+        submission("corrupted", media=(MediaAsset(b"must-stay-intact", "image/png"),))
+    )
     try:
+        first_record = await store.get_input(first.input_id)
+        second_record = await store.get_input(second.input_id)
+        assert first_record is not None and second_record is not None
+        first_media_id = first_record.media[0].media_id
+        second_media_id = second_record.media[0].media_id
+
+        # 过期清理删除 media 元数据后，历史输入记录仍可读且 get_media 优雅返回 None。
         with sqlite3.connect(path) as connection:
-            connection.execute("DELETE FROM media")
+            connection.execute("DELETE FROM media WHERE media_id=?", (first_media_id,))
+        reloaded = await store.get_input(first.input_id)
+        assert reloaded is not None and reloaded.media[0].byte_length == len(b"original")
+        assert await store.get_media(first_media_id) is None
+
+        # 若磁盘上的外部媒体字节被篡改损坏，则读取触发 invalid_record 并锁存存储故障。
+        media_file = tmp_path / "media" / second_media_id[:2] / f"{second_media_id}.png"
+        assert media_file.is_file()
+        media_file.write_bytes(b"tampered-bytes")
         with pytest.raises(StorageError) as invalid:
-            await store.get_input(first.input_id)
+            await store.get_media(second_media_id)
         assert invalid.value.code == "invalid_record"
         with pytest.raises(StorageError):
             await store.admit(submission("later"))
@@ -436,10 +458,16 @@ async def test_broken_media_reference_is_not_silently_omitted(tmp_path: Path) ->
     # 普通重开不再做全库外键扫描；完整检查属于明确的离线维护。
     from purrcept_engine.infrastructure.sqlite.maintenance_cli import check_database
 
+    with sqlite3.connect(path) as connection:
+        assert check_database(connection) == {"quick_check": "ok", "foreign_key_check": "ok"}
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute(
+            "INSERT INTO input_processing VALUES('ghost-input', 1, 'attention', '', NULL, 1.0)"
+        )
+        connection.commit()
     with sqlite3.connect(path) as connection, pytest.raises(StorageError) as failed:
         check_database(connection)
     assert failed.value.code == "invalid_record"
-    assert table_counts(path) == (1, 0, 1, 1)
 
 
 @pytest.mark.asyncio

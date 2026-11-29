@@ -1,13 +1,4 @@
-"""从已调音 PCM 提取稀疏韵律候选，并按实际播放时钟选择表演。
-
-SpeechPerformance 由 Live2DRuntime 独占；feed 可先于播放开始，只保存有界
-候选，不触发动作。begin 绑定真实播放身份、语义和期限，sample 只交付当前
-媒体时刻附近的一次机会。finish/reset 撤销材料，迟到帧不能复活旧发言。
-
-分析仅使用 20 ms 单声道 s16le 的能量包络、相对上升和停顿，是保守的表演
-启发式，不识别语言重音、音高或情绪。没有音频回压、网络、线程或原生资源；
-口型仍归运行时，最终动作优先级和连续收势归 MotionController。
-"""
+"""从 20 ms 单声道 PCM 提取重音与停顿候选，按媒体播放时钟触发语音表演动作。"""
 
 from __future__ import annotations
 
@@ -17,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
-from purrcept_engine.plugin_system.body import BodyIntent
+from purrcept_engine.plugin_system import BodyIntent
 from purrcept_engine.plugins.live2d.models import BodyStyle
 
 
@@ -40,24 +31,14 @@ class _Event:
 
 
 class SpeechPerformance:
-    """在宿主事件循环串行使用的单发言分析器和调度器。
-
-    feed 输入由 BodyPort 校验格式；同身份采样顺序递增，重复块被忽略，缺口
-    重置包络以免跨缺口制造强调。至多保留 512 个候选，满时丢新候选而不
-    挤掉尚未播放的开头。一次发言最多选择六个头部动作，其他机会自然略过。
-    """
+    """基于能量包络与停顿的单发言韵律分析与动作机会调度器。"""
 
     def __init__(self, style: BodyStyle) -> None:
-        """绑定本地动作密度与幅度，不读取外部时钟或拥有播放资源。
-
-        Args:
-            style: 发言动作间隔、幅度与缺省力度。
-        """
         self._style = style
         self.reset()
 
     def reset(self) -> None:
-        """丢弃连接之前的全部准备与采用状态；新连接不得复活旧发言。"""
+        """清空全部缓存候选与发言状态。"""
         self._identity: str | None = None
         self._retired: str | None = None
         self._active = False
@@ -72,24 +53,12 @@ class SpeechPerformance:
         self._reset_envelope()
 
     def _reset_envelope(self) -> None:
-        """连续性中断后重新积累证据，不能把缺失音频当作停顿或能量突变。"""
         self._fast = self._baseline = 0.0
         self._voiced = self._quiet = 0.0
         self._last_accent = -math.inf
 
     def feed(self, playback: str, sample_rate: int, sample: int, pcm: bytes) -> bool:
-        """登记一块已校验的 20 ms PCM，成功接管时返回 True。
-
-        Args:
-            playback: 宿主串行播放器身份，不能来自模型文本。
-            sample_rate: 与身体校准一致的采样率。
-            sample: 本块首样本在当前发言中的位置。
-            pcm: 单声道小端 16 位采样，长度必须为 sample_rate/50 个样本。
-
-        Returns:
-            是否接管；旧身份、重复块或没有起点的新材料返回 False。
-            调用只更新本地有限状态，不证明已经实际播放。
-        """
+        """输入一块 20 ms 单声道 s16le PCM 提取重音/停顿候选，被接纳返回 True。"""
         if playback == self._retired or (self._active and playback != self._identity):
             return False
         if playback != self._identity:
@@ -143,13 +112,7 @@ class SpeechPerformance:
             self._dropped += 1
 
     def begin(self, playback: str, intent: BodyIntent | None, deadline: float) -> None:
-        """在实际播放开始后绑定语义；保留同身份已经准备的 PCM 候选。
-
-        Args:
-            playback: 当前真实播放身份。
-            intent: 本次发言语义；缺省只提供停顿眨眼机会，不自动摆头。
-            deadline: 宿主收紧后的单调截止时刻。
-        """
+        """播放开始时绑定本次发言意图与截止时刻，保留同身份已提取的候选。"""
         if playback != self._identity:
             self._events.clear()
             self._next_sample = 0
@@ -161,16 +124,7 @@ class SpeechPerformance:
         self._last_gesture = -math.inf
 
     def sample(self, elapsed: float, now: float) -> SpeechCue | None:
-        """取当前媒体时刻附近的一次机会；时钟不前进则不重复交付。
-
-        Args:
-            elapsed: 实际播放器秒数；不能由墙钟外推。
-            now: 用于截止判定的单调时间。
-
-        Returns:
-            最多一项已消费的机会；超过 250 ms 的旧事件直接丢弃。
-            手势选择仍需 MotionController 检查显式动作占用。
-        """
+        """按播放器已播放秒数提取当前时刻附近的一次动作机会，超时 250 ms 的旧候选直接略过。"""
         if not self._active or now >= self._deadline or elapsed <= self._cursor:
             return None
         self._cursor = elapsed

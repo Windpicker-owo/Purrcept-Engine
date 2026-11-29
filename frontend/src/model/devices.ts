@@ -115,15 +115,15 @@ export function deviceTechnical(device: Device): [string, Json | undefined][] {
   const s = device.state;
   const known: [string, Json | undefined][] = (() => {
     switch (device.kind) {
-      case "qq": return [["连接方式", s.mode], ["恢复尝试", s.attempts], ["连接代次", s.generation], ["原因", s.reason], ["等待真实响应", s.pending_calls], ["迟到结果待核对", s.pending_late_results], ["未接管缺口", s.gap_counts]];
-      case "voice_input": return [["输入模式", s.mode], ["输入设备索引", s.device], ["收音会话", s.session_id], ["当前片段", s.utterance_id], ["识别状态", s.recognition_state], ["识别中的文字", s.partial], ["最近发言处理", s.latest_input], ["待交付片段", s.pending_utterances], ["输入电平", s.level], ["故障", s.error]];
-      case "audio": return [["当前播放", s.active], ["候播数量", count(s.queued)], ["候播上限", s.max_pending], ["最近真实结果", s.last], ["故障", s.error]];
-      case "computer": return [["连接", s.connected], ["连续观察", s.observing], ["观察代次", s.generation], ["当前窗口", s.foreground], ["等待主体处理的输入", s.input_id], ["最新候选画面", s.candidate], ["采集时间", typeof s.captured_at === "number" ? time(s.captured_at) : undefined], ["故障", s.error]];
-      case "live2d": return [["播放关联", s.playback_id], ["姿态意图", s.intent_id], ["已经采用", s.adopted], ["播放进度（秒）", s.elapsed_seconds], ["故障", s.error]];
-      default: return [["状态", s.state], ["原因", s.reason], ["故障", s.error]];
+      case "qq": return [["连接方式", s.mode], ["重连尝试", s.attempts], ["说明", s.reason], ["等待中的请求", s.pending_calls]];
+      case "voice_input": return [["输入模式", s.mode], ["麦克风索引", s.device], ["识别状态", s.recognition_state], ["识别中的文字", s.partial], ["最近发言处理", s.latest_input], ["输入电平", s.level], ["故障", s.error]];
+      case "audio": return [["当前播放", s.active], ["候播数量", count(s.queued)], ["候播上限", s.max_pending], ["最近播放结果", s.last], ["故障", s.error]];
+      case "computer": return [["已连接", s.connected], ["持续观察", s.observing], ["当前窗口", s.foreground], ["采集时间", typeof s.captured_at === "number" ? time(s.captured_at) : undefined], ["故障", s.error]];
+      case "live2d": return [["播放关联", s.playback_id], ["姿态意图", s.intent_id], ["正在跟随", s.adopted], ["播放进度（秒）", s.elapsed_seconds], ["故障", s.error]];
+      default: return [["状态", s.state], ["说明", s.reason], ["故障", s.error]];
     }
   })();
-  return [["实例", device.instance_id], ["类别", device.kind], ["控制版本", device.revision], ["状态值", s.state], ...known];
+  return [["实例 ID", device.instance_id], ["能力类型", device.kind], ["状态", s.state], ...known];
 }
 
 /**

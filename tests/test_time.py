@@ -233,7 +233,7 @@ async def test_atomic_firing_failure_rolls_back_inputs_evidence_and_consumption(
     finally:
         await failed.close()
     with sqlite3.connect(path) as inspect:
-        assert inspect.execute("SELECT count(*) FROM knowledge_evidence").fetchone() == (0,)
+        assert inspect.execute("SELECT count(*) FROM evidence_items").fetchone() == (0,)
         assert inspect.execute("SELECT count(*) FROM alarm_firings").fetchone() == (0,)
 
 
@@ -393,11 +393,12 @@ async def test_capacity_rejection_keeps_alarm_then_real_admission_after_space_re
         await asyncio.wait_for(attempted.wait(), 1)
         await clock.stop_inputs()
         assert attempts == 1
-        assert clock.snapshot()["failure"] == {
-            "error_type": "StorageError",
-            "code": "input_capacity",
-            "state": "waiting_capacity",
-        }
+        failure = clock.snapshot()["failure"]
+        assert isinstance(failure, dict)
+        assert failure["error_type"] == "StorageError"
+        assert failure["code"] == "input_capacity"
+        assert failure["state"] == "waiting_capacity"
+        assert isinstance(failure["error"], str) and failure["error"]
         assert await port.alarms("clock") == (scheduled,)
         assert len(await database.pending()) == 1
         await database.complete_input(existing.input_id)
@@ -449,7 +450,7 @@ def host_config(tmp_path: Path) -> EngineConfig:
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "test", "reflection": "test"},
+        "subject": {"foreground": "test"},
         "plugins": [
             {"instance_id": "clock", "entry": "clock", "config": {"timezone": "UTC"}},
             {"instance_id": "bed", "entry": "bed", "config": {}},

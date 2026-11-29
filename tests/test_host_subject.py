@@ -24,7 +24,6 @@ from purrcept_core.models import (
 )
 
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
-from purrcept_engine.app.config import GenerationModelSettings
 from purrcept_engine.values import decode_object
 
 
@@ -63,7 +62,7 @@ def config(directory: Path) -> EngineConfig:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main", "reflection": "main"},
+            "subject": {"foreground": "main"},
         }
     )
 
@@ -99,18 +98,8 @@ async def test_configured_embedding_failure_ends_one_turn_and_preserves_host(
         async def embed(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
             raise failure
 
-    class Reflection:
-        async def generate(
-            self, request: ModelRequest, *, model: str, emit: ModelEventSink | None = None
-        ) -> ModelResponse:
-            return ModelResponse(Message.assistant("本批没有结构化完成回执。"))
-
     original = config(tmp_path)
     raw = original.model_dump()
-    main = original.models["main"]
-    assert isinstance(main, GenerationModelSettings)
-    raw["models"]["reflection"] = main.model_dump()
-    raw["subject"]["reflection"] = "reflection"
     raw["plugins"] = [
         {
             "instance_id": "notes",
@@ -139,7 +128,7 @@ async def test_configured_embedding_failure_ends_one_turn_and_preserves_host(
     )
     host = EngineHost(
         EngineConfig.validate(raw, base_dir=tmp_path),
-        generation_backends={"main": backend, "reflection": Reflection()},
+        generation_backends={"main": backend},
         plugin_embeddings={"notes": Embedding()},
     )
     await host.start()
@@ -203,7 +192,6 @@ async def test_host_uses_real_core_worker_and_continuous_history(tmp_path: Path)
             "read_evidence",
             "plan_wakeup",
             "resolve_plan",
-            "respond_supervision",
         )
         assert any(
             "me.console.output" in block.text
@@ -285,29 +273,11 @@ async def test_host_reuses_actual_input_usage_for_next_independent_turn(tmp_path
         await host.close()
 
 
-async def test_generation_attention_uses_model_configured_output_budget(tmp_path: Path) -> None:
-    """走真实应用装配，注意判断与前台均遵守所引用模型的输出声明。"""
+def test_generation_attention_is_rejected_by_v2_config(tmp_path: Path) -> None:
+    """v2 配置严格禁止将生成模型绑定为快速注意判断（subject.attention 仅限 decision 模型）。"""
+    from purrcept_engine.errors import ConfigError
+
     raw = config(tmp_path).model_dump()
     raw["subject"]["attention"] = "main"
-    raw["subject"]["attention_batch_seconds"] = 0.0
-    backend = Backend(
-        (
-            ModelResponse(Message.assistant('{"attention":"wake","reason":"新的独立输入"}')),
-            ModelResponse(Message.assistant("内部处理完成")),
-        )
-    )
-    host = EngineHost(
-        EngineConfig.validate(raw, base_dir=tmp_path), generation_backends={"main": backend}
-    )
-    await host.start()
-    try:
-        now = datetime.now(UTC)
-        admission = await host.submit(
-            InputSubmission(InputSource("test", "a", "c", "text", "budget"), "新输入", now, now)
-        )
-        await wait_processed(host, admission.input_id)
-        assert len(backend.requests) == 2
-        assert backend.requests[0].tools == ()
-        assert all(request.settings.max_output_tokens == 1000 for request in backend.requests)
-    finally:
-        await host.close()
+    with pytest.raises(ConfigError, match="decision"):
+        EngineConfig.validate(raw, base_dir=tmp_path)

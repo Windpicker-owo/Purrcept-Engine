@@ -8,13 +8,13 @@ dist/
 build/
 .purrcept/
 .purrcept-engine/
+.purrcept-backups/
 .test-tmp*/
 .pytest-*/
 .validation/
 purrcept.toml
 # 配置目录下的外部插件由使用者维护；随包内置插件仍在 src/purrcept_engine/plugins。
-/plugins/*
-!/plugins/bilibili/
+/plugins/
 
 node_modules/
 frontend/.test-tmp/

@@ -1,100 +1,76 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="按 WebUI 首页舞台绘制的 Purrcept Engine 示意图：持续在线的 AI 主体宿主，有新消息或到点的提醒时她会自己开始。白色猫头吉祥物从斜切色块底边探出，蓝色眼睛表示运行中，看向当前行动路径：她、电脑观察（已完成）、手机（运行中）。">
+  <img src="./assets/readme/hero.svg" width="100%" alt="Purrcept Engine 示意图：持续在线的 AI 主体宿主，收到消息、语音或到点提醒后自主决定观察或行动。">
+</p>
+
+<h1 align="center">Purrcept Engine</h1>
+
+<p align="center">
+  <strong>连续主体宿主与显式行动引擎</strong> — 为个人 AI 伙伴打造的统一感知世界、一次性 Python 行动沙箱与 Markdown 长期记忆框架。
 </p>
 
 <p align="center">
-  <a href="docs/code-review.md">架构导读与代码审查</a> ·
-  <a href="docs/architecture.md">架构与调用链</a> ·
+  <a href="docs/getting-started.md">快速部署</a> ·
   <a href="docs/configuration.md">配置说明</a> ·
-  <a href="docs/behavior.md">主体运行行为</a> ·
-  <a href="docs/input-materials.md">输入材料契约</a> ·
-  <a href="docs/distribution.md">构建与分发</a> ·
+  <a href="docs/architecture.md">架构与原理</a> ·
+  <a href="docs/plugins/README.md">插件目录</a> ·
+  <a href="docs/operations.md">运维与开发</a> ·
   <a href="CONTRIBUTING.md">贡献指南</a>
 </p>
 
-**Purrcept Engine** 是 Purrcept 的连续主体宿主。它不是一问一答的聊天机器人：
-QQ 消息、语音和空闲计时都作为**刺激**进入同一个主体；注意模型判断
-是留存、唤醒还是抢占，主脑在连续会话里自己决定要不要行动，而真正对外生效的
-只有显式能力调用。每条输入、模型请求和行动回执都留在同一个 SQLite 库里。
+---
 
-## 主体能做什么
+**Purrcept Engine** 是一个面向个人场景的实验性连续主体宿主。它有意跳出传统“一问一答 / 多轮 ReAct 调工具 / 按聊天窗口隔离”的聊天机器人范式，把模型放进一个持续运行的单一世界里：
 
-主脑通过 `me.*` 能力与世界交互。下面是一轮思考中可能出现的真实能力调用
-（参数从略）：
+- **唯一主体世界（Single-Subject Unified World）**：QQ 群聊与私聊、安卓手机、本机麦克风、终端输入、定时闹钟与空闲思考，全部作为**刺激（Stimulus）**汇入同一个主体的连续上下文，不再按渠道割裂记忆。
+- **世界节点树 + 一次性 Python 行动代码**：能力挂载在清晰的对象树下（`me.*` 与同住同伴 `world.*`）。主脑无需多轮 JSON 工具来回乒乓，直接编写一段简短的异步 Python 行动脚本，由隔离 Worker 进程一次编排完成；**只有显式调用 `me.*` 才会对外产生效果**，主脑输出的普通文本只是内心思考。
+- **专用轻量判断模型（可选，如 JEV）**：面对高频群聊等背景噪音，可接入独立的专用判断模型（`kind = "decision"`）以极低延迟完成 `observe` / `wake` / `urgent` 分级分流，决定是否唤醒主脑。新手可完全省略，默认直接唤醒主脑。
+- **Markdown 长期记忆 + 增量 CRUD 后台整理**：磁盘上的 Markdown 手账（`journal/` 与 `memory/`）是长期记忆的唯一权威来源，人类可直接用任意编辑器翻看修改；后台整理通过 9 个精准 CRUD 工具对 `memory/` 做增量维护，配合 SQLite FTS5 与可选向量混合检索。
+- **单机自维护 SQLite v19 存储**：WAL 模式 + 增量空间回收，大媒体自动外置到 `<data_dir>/media/` 并按保留策略自动清理，避免长期运行导致数据库膨胀。
+
+## 一段真实的行动代码长什么样？
+
+主脑被唤醒后，可以在一轮思考中通过 `play_action` 执行如下异步 Python 代码（由隔离 Worker 沙箱通过本地 IPC 调度宿主侧真实能力）：
 
 ```python
-me.phone.qq.file_url(file_id=...)  # 取得私聊或群文件的下载链接
-me.notebook.save_file(url=..., path="attachments/qq/报告.pdf")
-me.computer.screenshot()  # 原图入库，并返回本地 JPEG 路径
-me.phone.qq.send(..., images=[path])  # 把截图发回 QQ
-me.microphone.speak(...)  # 合成并播放语音
-me.bed.rest(...)  # 睡觉：普通刺激只记历史
+from world import me
+
+# 截取当前屏幕，将截图发回 QQ，同时顺手记一条日记
+shot = await me.computer.screenshot(target="foreground_monitor")
+await me.phone.qq.send(chat="private", target_id="123456", text="我刚看了一眼屏幕", images=[shot["path"]])
+await me.notebook.append(content="帮对方检查了当前窗口状态。")
 ```
 
-每次调用都有逐次回执；未知结果不会被自动重放。用 `uv run purrcept-engine catalog`
-可以列出当前配置实际装配的能力目录。
+多主体同住模式下，不同主体还可以彼此感知和互动：
 
-## 为什么是“持续主体”
+```python
+from world import kuri
 
-- **注意分级，而不是有消息就回。** 刺激协调者统一合批：`observe` 留在收件箱，
-  `wake` 请求下一次思考，`urgent` 尝试抢占旧生成。QQ 私聊和直接 @ 是保底唤起。
-- **只有行动对外生效。** 主脑的最终文字属于内部结果；能力在隔离的 Windows Worker
-  中执行，取消等待不会撤销已开始的行动。
-- **一个库保存全部事实。** 宿主先取得数据目录锁，输入原文、媒体与待处理状态同事务
-  写入 `engine.sqlite3`，请求与回执都可追溯。
-- **会睡觉，也会主动想起你。** `me.bed.rest` 后只有高优先刺激能唤醒主脑；开启主动
-  思考后，空闲满间隔会以 `subject.idle` 保底唤起一次。
-- **长期记忆属于 Notebook。** 主体主动按日记手账，插件独立整理有据专题页；
-  Markdown 是唯一记忆权威，按需检索和逐层阅读。
-- **可以主动评价她的行为。** WebUI“行为审查”展示当轮刺激和完整行动，可选择
-  好/坏并留言；评价持久交给主脑与局部行为评审；主体主动记下的经验可由 Notebook 整理。
+state = await kuri.status()
+if state.online and not state.sleeping:
+    await kuri.whisper(text="要休息一会儿吗？")
+```
 
-## 工作方式
+运行 `uv run purrcept-engine catalog` 可随时查看当前配置下已装配的全部 `me.*` 能力与调用示例。
+
+## 工作循环
 
 <p align="center">
-  <img src="./assets/readme/lifecycle.svg" width="100%" alt="一条刺激的生命周期：01 接管（InputAdmissionService）、02 注意（StimulusCoordinator，observe/wake/urgent）、03 主脑（ContinuousSession）、04 行动（隔离 Worker 与 me.* 能力）、05 记忆（Notebook），随后回到注意持续循环。">
+  <img src="./assets/readme/lifecycle.svg" width="100%" alt="刺激生命周期：01 刺激入站 -> 02 轻量注意评估（observe/wake/urgent）-> 03 主脑连续会话 -> 04 隔离 Worker 执行 me.* 显式行动 -> 05 Markdown Notebook 长期记忆。">
 </p>
 
-收件箱遵循最高级统一原则：出现唤醒级刺激时，整个收件箱随它交给主脑。主脑空闲时
-作为新一轮输入，忙碌时在模型的下一次请求前并入当前思考；注意模型只是被调用的
-批次评估器，不拥有定时、提交或抢占。完整规则见 [主体运行行为](docs/behavior.md)。
-
-## 内置能力
-
-所有插件都需要在 `purrcept.toml` 中显式启用；纯配置声明不会打开设备。
-
-| 插件 | 能力 | 额外依赖 |
-| --- | --- | --- |
-| `notebook` | 笔记、局部编辑、技能与附件保存（`me.notebook.*`） | — |
-| `clock` | 读取时间、设置闹钟（`me.clock.*`） | 非 UTC 时区需 `time` |
-| `bed` | 睡眠与起床（`me.bed.*`） | — |
-| `qq` | 经 OneBot WebSocket 收发消息、文件与 QQ 空间（`me.phone.qq.*`） | `qq` |
-| `phone` | 安卓手机文字聊天、显式连接、截图及基础操作（`me.phone.*`）；[接入说明](docs/phone.md) | `phone` |
-| `computer` | 连接电脑、截图、连续观察与宿主 PowerShell 命令（`me.computer.*`） | — |
-| `browser` | 搜索、打开、阅读网页（`me.computer.browser.*`） | `browser` |
-| `meme` | 中文梗检索、详情、本地收藏与每日刺激提醒（`me.computer.meme.*`） | 非 UTC 时区需 `time`；[说明](src/purrcept_engine/plugins/meme/README.md) |
-| `microphone` | 语音合成与播放 | FFmpeg / FFplay |
-| `voice_input` | 收音、VAD 与 ASR | `voice-input` |
-| `live2d` | VTube Studio 身体表达（`me.live2d.*`） | `live2d` |
-
-看图能力 `me.view_image`、音频文件读取 `me.listen_audio` 和通用贴纸库 `me.stickers`
-由宿主默认装配。贴纸库支持收藏、分页检索、看图和删除，QQ 与手机聊天使用同一贴纸 ID。
-音频读取支持本地路径或 HTTP(S) WAV/MP3，最多20 MiB、10分钟，模型端点须支持音频输入。
-外部插件通过已安装包的 `module:attribute`
-或配置目录下的 `local/包名:factory` 显式加载。根目录 `plugins/` 是使用者自己的
-插件工作区，其中 B 站插件随仓库提供但不随包分发；其他本地插件不入库；`src/purrcept_engine/plugins/` 中的内置插件随包提供。
-
-B 站本地插件提供只读推荐、搜索、分 P 观影和评论，配置见 [B 站插件说明](docs/bilibili.md)。
+1. **刺激入站**：终端、QQ、手机、麦克风、闹钟等来源把文本、图片或音频写入收件箱。
+2. **注意分流（可选）**：私聊、直接 `@`、手机直连与终端输入保底唤醒；配置了专用判断模型（如 JEV）后，普通群聊等背景刺激先经其评估为 `observe`（留存收件箱）、`wake`（唤醒主脑）或 `urgent`（抢占当前生成）。
+3. **主脑思考**：一旦出现唤醒级刺激，整个收件箱随它一起交给连续会话中的主脑。
+4. **显式行动**：主脑通过隔离 Worker 运行 Python 行动脚本调用 `me.*` 能力，每次调用均记录清晰回执。
+5. **记忆沉淀**：主体主动用 `me.notebook.append` 记手账，后台增量整理工作器按需将稳定事实整理进 `memory/`。
 
 ## 快速开始
 
 > [!IMPORTANT]
-> 目前支持 **Windows x64 + Python 3.12**。Core、Purrcept LiteLLM 和官方 LiteLLM
-> 均从 PyPI 安装，无需同级 SDK 源码或本地补丁 wheel。
+> 当前运行平台支持 **Windows x64 + Python 3.12**。
+> 推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理环境；由于 `purrcept_litellm` 适配库当前随仓库 `vendor/` 目录分发，`uv sync --locked` 会自动从本地 wheel 解析，无需手动处理。
 
-### 1. 安装
-
-在 PowerShell 中克隆本仓库并创建环境：
+### 1. 克隆并安装依赖
 
 ```powershell
 git clone https://github.com/Windpicker-owo/Purrcept-Engine.git
@@ -102,103 +78,108 @@ cd Purrcept-Engine
 uv sync --locked
 ```
 
-也可在自己的 Python 3.12 虚拟环境中执行 `python -m pip install .`。
-可选面板、QQ 与时钟依赖按需安装，例如 `uv sync --locked --extra web --extra qq --extra time`。
-浏览器、声音和收音还需准备浏览器程序、FFmpeg 或 VAD 模型，见对应插件说明。
-
-### 2. 初始化向导与插件速查
-
-运行交互式向导，按提示填写模型地址、API Key（支持 `${OPENAI_API_KEY}` 等环境变量，本地 Ollama/vLLM 免密可直接留空）与角色名称，1 分钟即可生成可运行的单模型配置：
+按需安装可选依赖（例如启用 Web 后台和 QQ）：
 
 ```powershell
-uv run purrcept-engine init             # 交互式问答引导生成 purrcept.toml
-uv run purrcept-engine init --template  # 或跳过问答，直接生成带完整注释的模板
-uv run purrcept-engine plugins          # 查看内置插件目录
-uv run purrcept-engine plugins qq       # 查看指定插件的字段说明与可直接复制的 TOML 片段
+uv sync --locked --extra web --extra qq
+# 或一次性安装全部内置插件依赖：
+uv sync --locked --extra all
 ```
 
-| 常用配置项 | 说明 |
-| --- | --- |
-| `[models.main]` | `model` 使用 LiteLLM 服务商前缀，如 `openai/实际模型名` 或 `gemini/实际模型名`；`api_base` 可省略以使用服务商默认端点，也可显式指定网关。`api_key` 支持 `${ENV_VAR}`（本机/局域网免密服务可留空 `""`）。 |
-| `[subject]` | `foreground = "main"` 即可同时驱动主脑与后台反思，`attention = "main"` 复用同一生成模型完成收件箱评估。 |
-| `[subject.character]` | 配置角色名字 `name`、一句话简介 `one_line`、性格 `persona` 与说话风格 `speech_style`。 |
-| `[[plugins]]` | 在文件末尾取消注释或追加 `[[plugins]]` 即可启用插件，无需改动文件顶部。 |
-
-详细说明见 [配置说明](docs/configuration.md)。本地 `purrcept.toml` 已被 Git 忽略。
-
-### 3. 校验并启动
+如使用传统 `pip`（需 Python 3.12 虚拟环境），请显式指定 `vendor/` 目录：
 
 ```powershell
-uv run purrcept-engine check
-uv run purrcept-engine catalog
-uv run purrcept-engine run              # 默认输出本地时区的人话生命周期日志
-uv run purrcept-engine --debug run      # 开启 DEBUG 级别详细排障日志与堆栈
+python -m pip install --find-links vendor .
+# 带可选功能：
+python -m pip install --find-links vendor ".[web,qq]"
 ```
 
-`check` 只校验结构、引用与插件声明，不探测端点；`catalog` 显示当前实际装配的能力。
-启用 `console` 后在终端输入一行文字并回车。模型的内部最终文字不自动成为回复，
-只有显式输出能力会表达。可先运行 `uv run python examples/action.py` 离线验证
-控制台能力和真实 Worker。Ctrl+C 请求关闭，关闭期间再按一次强制退出。
+### 2. 初始化配置并体检
 
-安装 `web` extra 并在 `[web]` 中设置 `enabled = true` 后，启动会打印本机管理后台地址（默认端口 `8765`）。
-面板静态资源已预编译随包提供，开箱支持**网页实时对话调试、可视化修改角色人设与模型插件并无损写回 `purrcept.toml`、Notebook 记忆手账浏览与编辑、内嵌声线调音室（FFmpeg DSP 对比试听）与 Live2D 表演参数热更新**，无需额外打开第二个终端命令。关闭浏览器不会停止宿主。
+```powershell
+uv run purrcept-engine init        # 交互式向导，1 分钟生成带完整注释的 purrcept.toml
+uv run purrcept-engine doctor      # 检查环境、依赖、占位符与数据库状态
+```
 
-已有 Engine 数据升级前，请停止宿主并备份完整数据目录，具体规则见
-[数据格式与升级](docs/behavior.md#数据格式与升级)。
+- 只需配置 **1 个生成模型**（支持 DeepSeek、OpenAI、Gemini、OpenRouter 以及本地 Ollama / vLLM / LM Studio 免密接口）即可跑通。
+- `api_key` 支持 `${OPENAI_API_KEY}` 等环境变量引用；本机或局域网免密服务可直接留空 `""`。
+- 专用判断模型（JEV 等）为**完全可选项**：省略时所有刺激直接唤醒主脑，随时可后续追加。
 
-## 架构一览
+### 3. 启动引擎
+
+```powershell
+uv run purrcept-engine run          # 默认开启终端对话并输出人类可读日志
+uv run purrcept-engine --debug run  # 需要排障时开启 DEBUG 日志与详细堆栈
+```
+
+安装 `--extra web` 并在 `purrcept.toml` 中开启 `[web] enabled = true` 后，启动会输出本机管理后台地址（默认 `http://127.0.0.1:8765`），提供 8 项桌面导航工作台（`首页 / 对话 / 审查 / 记忆 / 设备 / 记录 / 用量 / 设置`）：支持网页对话调试、人工行为审查（逐轮查看刺激与回执并提交好/坏评价直达前台主脑；后台自动 LLM 行为评审已移除）、Markdown 手账管理、可视化/源码双模配置编辑、SQLite 存储体积监控与一键清理，以及内嵌声线调音室与 Live2D 表演调节。
+
+想离线体验隔离 Worker 与嵌入调用，可运行仓库随附的两个示例：
+
+```powershell
+uv run python examples/custom_plugin.py   # 零配置离线运行：演示自定义插件声明与隔离 Worker 调用
+uv run python examples/action.py          # 加载本地 purrcept.toml（需先 init 且 console = true）执行控制台行动
+```
+
+更完整的全新环境部署步骤与常见问题排查，请参阅 **[快速部署指南](docs/getting-started.md)**。
+
+## 内置插件与能力
+
+所有插件均在 `purrcept.toml` 中显式启用；仅声明配置不会打开硬件或联网。使用 `uv run purrcept-engine plugins [插件名]` 可随时查看字段说明与 TOML 示例。
+
+| 插件 | 能力路径 | 功能简介 | 额外依赖 |
+| --- | --- | --- | --- |
+| `notebook` | `me.notebook.*` | Markdown 手账、局部编辑、附件保存、技能与后台增量记忆整理 | 无 |
+| `clock` | `me.clock.*` | 读取当前时间与单次/每日闹钟 | 无（Windows `tzdata` 已内置） |
+| `bed` | `me.bed.*` | 自主睡眠与起床（入睡后普通刺激只记历史，不吵醒） | 无 |
+| `qq` | `me.phone.qq.*` | 经 OneBot v11 WebSocket 收发 QQ 消息、图片、语音、文件与空间 | `qq` |
+| `phone` | `me.phone.*` | 连接 Purrcept Go 安卓端聊天、头像同步与基础操作 | `phone` |
+| `computer` | `me.computer.*` | 桌面截图、连续观察与宿主 PowerShell 前/后台命令 | 无 |
+| `browser` | `me.computer.browser.*` | 网页搜索、打开、正文提取、点击输入与截图 | `browser` |
+| `meme` | `me.computer.meme.*` | 中文热梗检索、本地收藏与每日新梗提醒 | 无 |
+| `microphone` | `me.microphone.*` | TTS 语音合成、FFmpeg DSP 音效处理与本地播放 | 本机 FFmpeg / FFplay |
+| `voice_input` | `me.voice_input.*` | 本地麦克风收音、Silero VAD 分段打断与实时 ASR / 原声输入 | `voice-input` |
+| `live2d` | `me.live2d.*` | VTube Studio 表情、注视、语音韵律动作与口型同步 | `live2d` |
+| `gpt_image` | `me.computer.gpt_image.*` | 调用 OpenAI Images API 生成与编辑图像 | 无 |
+| `subagent` | `me.activity` | 受控后台子代理（调研 / 起草 / 自定义白名单能力委托） | 无 |
+
+此外，宿主默认装配看图（`me.view_image`）、听音频（`me.listen_audio`）与跨通道贴纸库（`me.stickers.*`）。详细说明见 **[插件目录](docs/plugins/README.md)**。
+
+## 常用 CLI 命令
+
+```powershell
+uv run purrcept-engine init [--template] [--force]     # 交互式配置向导（--template 生成注释模板；--force 备份后覆盖）
+uv run purrcept-engine check [--migrate]               # 校验配置语法、模型引用与待迁移项（--migrate 自动升级 v1）
+uv run purrcept-engine doctor [--probe]                # 体检环境、依赖、外部程序与数据库（--probe 探测模型接口）
+uv run purrcept-engine migrate [--dry-run]             # 将旧版 v1 配置无损升级至 schema_version = 2（--dry-run 仅预览）
+uv run purrcept-engine plugins [名称]                  # 查看内置插件列表与可直接复制的配置片段
+uv run purrcept-engine catalog                         # 打印当前配置装配的 me.* 能力目录
+uv run purrcept-engine run                             # 启动宿主（--debug / --log-level 调整日志详细度）
+uv run purrcept-engine db stats|clean|vacuum|check|migrate  # 离线统计、清理、压缩、校验与升级 SQLite 数据库
+```
+
+## 项目结构
 
 ```text
 src/purrcept_engine/
-├── app/              配置、显式装配、Host 生命周期，以及 CLI/Web/调音室入口
-├── domain/           主体、执行契约、活动、证据、Notebook 契约、上下文和业务值
-├── infrastructure/   SQLite、模型 SDK、隔离执行器与进程等资源实现
-├── plugin_system/    插件及替换执行器的统一公开契约
-└── plugins/          显式启用的具体设备与应用业务
+├── app/              配置 schema 与迁移、CLI、宿主装配与本地 Web 后台
+├── domain/           纯领域编排：刺激协调、连续会话、上下文容量、行动目录与活动状态
+├── infrastructure/   SQLite v19 存储、模型传输客户端、Windows 隔离 Worker 与日志
+├── plugin_system/    面向插件作者的统一契约（Blueprint / Ports / Runtime）
+└── plugins/          13 个内置插件与默认基础能力实现
 ```
 
-阅读入口：从 [`EngineHost`](src/purrcept_engine/app/host.py) 进入
-[`EngineAssembly`](src/purrcept_engine/app/bootstrap.py) 看装配，再进入 `SubjectService`
-看注意、前台与后台编排。嵌入调用可用 `EngineHost.execute` 明确执行行动，示例见
-[`examples/action.py`](examples/action.py)。完整调用链见 [代码架构与调用链](docs/architecture.md)。
-
-## 开发与验证
-
-```powershell
-$env:LITELLM_LOCAL_MODEL_COST_MAP = "True"
-uv run python -m pytest -q
-uv run ruff check src tests examples scripts
-uv run ruff format --check src tests examples scripts
-uv run pyright
-uv run python -m compileall -q src tests examples scripts
-uv run python -m build
-```
-
-类型检查使用 strict Pyright。离线验收在命令级设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，
-只选择 SDK 包内元数据；wheel 构建、非 editable 安装与离线冒烟见
-[构建与分发](docs/distribution.md)。前端开发和重建面板使用仓内固定 Design 包与 npm 锁，
-步骤见 [前端说明](frontend/README.md)，安装后直接使用随 wheel 分发的资源。
-
-## 文档
+## 文档导航
 
 | 文档 | 内容 |
 | --- | --- |
-| [架构导读与代码审查](docs/code-review.md) | 三分钟全局导读、模块职责速查与代码质量审查指南 |
-| [代码架构与调用链](docs/architecture.md) | 目录地图、依赖方向与主要调用路径 |
-| [配置说明](docs/configuration.md) | 最小配置、模型与容量估算、角色卡、预算及插件接入 |
-| [主体运行行为](docs/behavior.md) | 注意、睡眠、主动思考、记忆、插件与关闭细则 |
-| [输入材料契约](docs/input-materials.md) | 内容块布局、媒体投影与时间顺序 |
-| [构建与分发](docs/distribution.md) | PyPI 依赖、wheel 构建与独立安装冒烟 |
-| [运行治理与维护](docs/governance.md) | 健康、分析队列、诊断保留及离线维护契约 |
-| [修复验收记录](docs/repair-validation.md) | 五部分交付、质量检查、独立安装及合成性能测量 |
-| [断点调试指南](docs/debugging.md) | VS Code 启动配置与 decision 断点 |
-| [贡献指南](CONTRIBUTING.md) | 源码注释与公开 API 契约规范 |
+| [快速部署指南](docs/getting-started.md) | 干净 Windows 环境从零克隆、安装、配置、体检到首次对话与 WebUI |
+| [配置说明](docs/configuration.md) | `schema_version = 2` 配置详解、自动迁移、JEV 判断模型、存储保留与多主体同住 |
+| [架构与核心原理](docs/architecture.md) | 3 分钟全局导读、五层依赖边界、完整运行链路与插件开发契约 |
+| [插件目录](docs/plugins/README.md) | 全部 13 个内置插件与外部插件接入的配置与用法说明 |
+| [运维、调试与开发](docs/operations.md) | SQLite v19 维护与升级、日志与 VS Code 调试、前端构建与发版打包 |
+| [贡献指南](CONTRIBUTING.md) | 工程哲学、注释规范、类型与测试验证流程 |
 
-## 当前状态
+## 许可证
 
-- 当前验证范围以离线测试、临时 SQLite、真实 Windows Worker 和独立安装为主。
-- 离线验收不代表模型或设备的实际效果；部署时需自行确认端点、账号和设备配置。
-
-运行治理、健康查询、后台共享成本额度、诊断正文保留及离线数据库维护见
-[运行治理](docs/governance.md)。构建仅依赖仓内冻结产物和锁文件；适配库0.2.1尚未
-公开发布，本轮独立安装步骤及限制见 [构建与分发](docs/distribution.md)。
+本项目基于 [MIT License](LICENSE) 开源。

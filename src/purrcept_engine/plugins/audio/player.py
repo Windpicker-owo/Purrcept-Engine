@@ -1,12 +1,4 @@
-"""独立 FFplay PCM 播放器与真实播放时钟，不合成或拥有 Live2D。
-
-设备进度来自 FFplay 报出的媒体时钟；管道写入仅表示排队，不能触发
-BodyIntent。停止先设置本次撤销标记，再杀掉当前进程；启动窗口也要
-收回已创建进程。停音同时取消本次 PCM 消费等待，避免上游停顿占住播放队列；
-临时网络/解码迭代器由调用方收回，不跨播放复用。
-PCM 预读以真实媒体时钟限制在约 750ms 加一个上游块以内，避免系统管道缓存
-数秒声音时，让身体分析提前挤掉尚未播放的音素。此背压不等待视觉分析器。
-"""
+"""基于 FFplay 子进程的流式 PCM 播放器与媒体时钟解析器。"""
 
 from __future__ import annotations
 
@@ -29,15 +21,10 @@ _TERMINAL_CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 class AudioPlayer(Protocol):
-    """音频所有者创建、串行借用的设备，内置 FFplayPlayer。
-
-    play 接受调音后的 mono S16 PCM，必须以实际媒体时钟回调 started，
-    不能以请求、进程创建或写入管道宣称播放开始。interrupt 不能永久关闭
-    输出；close 才拒绝新播放。失败可能已经播放，结果不得触发自动重试。
-    """
+    """串行音频播放器协议（内置实现为 FFplayPlayer 与 StreamingPlayer）。"""
 
     def check_available(self) -> None:
-        """付费合成前检查本地依赖，不能打开设备或播放。"""
+        """检查本地播放依赖是否可用。"""
         ...
 
     async def play(
@@ -49,50 +36,22 @@ class AudioPlayer(Protocol):
         started: Callable[[], Awaitable[None]],
         progress: Callable[[float, float], None],
     ) -> PlaybackResult:
-        """等待资源实际终止，期限覆盖设备等待。
-
-        Args:
-            pcm: 已解码的 PCM 字节或按播放顺序产生的字节流。
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-            deadline: 所属事件循环的绝对单调截止时间，不是 Unix 时间戳。
-            started: 播放器实际开始后调用的异步确认函数。
-            progress: 接收实际播放位置和能量的同步回调。
-
-        Returns:
-            实际播放开始、停止和完成的事实，区别于仅合成成功。
-
-        Note:
-            取消保留真实终态。
-        """
+        """流式播放单声道 S16 PCM，在真实时钟启动后回调 started 并持续上报进度。"""
         ...
 
     async def interrupt(self, playback_id: str | None = None) -> None:
-        """撤当前启动/播放资格并等待当前进程真正退出。
-
-        Args:
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-        """
+        """中止当前播放并等待底层资源释放。"""
         ...
 
     async def close(self) -> None:
-        """禁止新播放并收回当前资源，重复关闭等待同一事实。"""
+        """关闭播放器并拒绝后续播放。"""
         ...
 
 
 async def launch(*arguments: str) -> asyncio.subprocess.Process:
-    """拥有启动任务直到实际返回。
+    """启动外部音视频子进程（Windows 下隐藏控制台窗口）。
 
-    Args:
-        arguments: 按已装配参数模型校验的能力关键字参数。
-
-    Returns:
-        当前所有者实际启动的解码或播放子进程。
-
-    Note:
-        取消窗口也收回已创建子进程。
-
-        shield 保护的是资源取得，不赋予迟到播放资格。取消后先取回进程并
-        终止，再重新抛出取消，避免 Windows 启动期间遗留无主资源。
+    Note: 屏蔽创建阶段取消，避免取消窗口在 Windows 上遗留孤儿进程。
     """
     task = asyncio.create_task(
         asyncio.create_subprocess_exec(
@@ -114,7 +73,7 @@ async def launch(*arguments: str) -> asyncio.subprocess.Process:
 
 
 class FFplayPlayer:
-    """仅占有音频子进程；FFplay 时钟确认不证明物理听感或精确 DAC 延迟。"""
+    """通过 FFplay 子进程 stdin 管道播放 PCM，并从 stderr stats 解析媒体时钟。"""
 
     def __init__(
         self,
@@ -123,13 +82,6 @@ class FFplayPlayer:
         sample_rate: int = 32000,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        """保存冻结程序/采样率，构造不创建播放器。
-
-        Args:
-            executable: 显式配置的外部程序路径，不自动寻找或安装替代程序。 默认 'ffplay'。
-            sample_rate: PCM 的明确采样率（Hz）。 默认 32000。
-            monotonic: 本实例使用的单调时钟，不与持久化墙钟混用。
-        """
         self._executable, self._rate, self._clock = executable, sample_rate, monotonic
         self._process: asyncio.subprocess.Process | None = None
         self._closed, self._revoked = False, False
@@ -138,11 +90,7 @@ class FFplayPlayer:
         self._feeding: asyncio.Task[None] | None = None
 
     def check_available(self) -> None:
-        """关闭或缺失程序在任何付费合成前明确失败。
-
-        Raises:
-            AudioError: 音频播放器已关闭。
-        """
+        """确认播放器未关闭且 ffplay 可执行。"""
         if self._closed:
             raise AudioError("音频播放器已关闭。")
         check_program(self._executable)
@@ -156,21 +104,7 @@ class FFplayPlayer:
         started: Callable[[], Awaitable[None]],
         progress: Callable[[float, float], None],
     ) -> PlaybackResult:
-        """一个媒体时钟对应一个身份，真实 started 之后才联动视觉。
-
-        Args:
-            pcm: 已解码的 PCM 字节或按播放顺序产生的字节流。
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-            deadline: 所属事件循环的绝对单调截止时间，不是 Unix 时间戳。
-            started: 播放器实际开始后调用的异步确认函数。
-            progress: 接收实际播放位置和能量的同步回调。
-
-        Returns:
-            实际播放开始、停止和完成的事实，区别于仅合成成功。
-
-        Raises:
-            RuntimeError: 音频队列违反单播放器不变量；播放器缺少已请求管道。
-        """
+        """启动 FFplay 流式播放 PCM，返回最终播放状态与已播放秒数。"""
         self.check_available()
         if self._playing:
             raise RuntimeError("音频队列违反单播放器不变量。")
@@ -345,11 +279,7 @@ class FFplayPlayer:
                 self._feeding = None
 
     async def interrupt(self, playback_id: str | None = None) -> None:
-        """启动与进程共享撤销标记，不能让迟到启动重新发声。
-
-        Args:
-            playback_id: 本次实际播放的稳定身份，用于拒绝迟到口型或停止确认。
-        """
+        """中止当前（或指定 playback_id 的）FFplay 播放并等待子进程退出。"""
         if playback_id is not None and playback_id != self._identity:
             return
         self._revoked = True

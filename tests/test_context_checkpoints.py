@@ -38,7 +38,13 @@ from purrcept_engine.domain.context.checkpoints import (
     encode_checkpoint,
 )
 from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite.checkpoints import intern_checkpoint, restore_checkpoint
+from purrcept_engine.infrastructure.sqlite.media import (
+    SCHEMA as MEDIA_SCHEMA,
+)
+from purrcept_engine.infrastructure.sqlite.media import (
+    intern_checkpoint,
+    restore_checkpoint,
+)
 from purrcept_engine.serialization import encode
 
 
@@ -127,7 +133,8 @@ def test_checkpoint_media_and_relationships_share_callers_transaction(tmp_path: 
     """同字节只存一份 BLOB，引用与状态同事务；helper 不自行提交。"""
     connection = sqlite3.connect(tmp_path / "state.sqlite")
     connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+    for statement in MEDIA_SCHEMA:
+        connection.execute(statement)
     connection.execute(
         "CREATE TABLE checkpoints (version INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
     )
@@ -198,7 +205,8 @@ def test_malformed_checkpoint_is_rejected_without_partial_recovery(change: str) 
 def test_missing_media_fails_instead_of_replacing_original_bytes(tmp_path: Path) -> None:
     """同库媒体回滚后无法恢复检查点，远端 URL 也不在恢复期访问。"""
     connection = sqlite3.connect(tmp_path / "missing.sqlite")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+    for statement in MEDIA_SCHEMA:
+        connection.execute(statement)
     connection.commit()
     try:
         connection.execute("BEGIN IMMEDIATE")

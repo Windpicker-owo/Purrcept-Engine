@@ -1,9 +1,4 @@
-"""SnowLuma 空间响应的用途明确短卡片，原响应保存由 QQService 负责。
-
-动作与字段依据旧可用路径及 https://snowluma.github.io/zh/docs/api/qzone/。
-这里不兼容探测 NapCat 别名；缺失、非预期条目保留位置和原因。短卡片不是
-完整原文，图片 URL 也不代表像素已取得；实际部署版本和取消赞效果仍须实机验收。
-"""
+"""QQ 空间（QZone）列表卡片与写操作回执投影。"""
 
 import re
 from html import unescape
@@ -13,15 +8,7 @@ from purrcept_engine.values import JsonObject, JsonValue
 
 
 def cards(data: JsonValue, *, feeds: bool) -> JsonObject:
-    """只投影文档实际 msglist/feeds 字段，不因旧别名猜测全页已解析。
-
-    Args:
-        data: 平台实际返回的空间 data，未知字段不得用请求值补成实际值。
-        feeds: 是否投影好友动态而非当前账号列表。
-
-    Returns:
-        业务对象，按实际结果提供 total、has_more、issues、coverage 字段。
-    """
+    """将 QZone 空间说说列表或好友动态响应投影为精简卡片数组。"""
     mapping = object_value(data)
     field = "feeds" if feeds else "msglist"
     items = mapping.get(field)
@@ -85,19 +72,7 @@ def cards(data: JsonValue, *, feeds: bool) -> JsonObject:
 
 
 def write_result(name: str, data: JsonValue, request: JsonObject) -> JsonObject:
-    """提取实际写入回执，不回显完整请求参数和确认套话。
-
-    Args:
-        name: 九项已声明空间能力中的当前操作名。
-        data: 平台实际返回的空间 data，未知字段不得用请求值补成实际值。
-        request: 按真实 SDK 布局编译的完整请求 JSON。
-
-    Returns:
-        业务对象，按实际结果提供身份字段、仅在缺失时附带 unknown_fields，以及非空 actual。
-
-    Note:
-        成功信封不补成平台未返回的 tid/right/id。
-    """
+    """将 QZone 写入类接口响应整理为业务回执，标记平台缺失的关键字段。"""
     mapping = object_value(data)
     result: JsonObject = {}
     if mapping:
@@ -128,12 +103,7 @@ def write_result(name: str, data: JsonValue, request: JsonObject) -> JsonObject:
             }
         )
     elif name == "qzone_delete":
-        result.update(
-            {
-                "tid": request.get("tid"),
-                "deleted": True,
-            }
-        )
+        result.update({"tid": request.get("tid"), "deleted": True})
     elif name == "qzone_ban":
         result.update(
             {

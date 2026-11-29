@@ -29,11 +29,12 @@ from purrcept_engine.app.config import RetrySettings
 from purrcept_engine.domain.context.capacity import (
     CapacityError,
     GenerationCapacity,
+    UsageMeter,
     assess_capacity,
     check_capacity,
+    estimate_tokens,
+    history_fingerprint,
 )
-from purrcept_engine.domain.context.token_estimation import estimate_tokens
-from purrcept_engine.domain.context.usage import UsageMeter, history_fingerprint
 from purrcept_engine.domain.model_requests.models import RequestScope
 from purrcept_engine.domain.model_requests.service import ModelGenerationBackend, RequestBudget
 from purrcept_engine.errors import StorageError
@@ -229,7 +230,7 @@ async def test_only_new_media_are_estimated_after_valid_usage(
             raise AssertionError("已有实际用量的旧图片不应再次解码估算。")
 
         monkeypatch.setattr(
-            "purrcept_engine.domain.context.token_estimation._image_tokens",
+            "purrcept_engine.domain.context.capacity._image_tokens",
             cannot_reestimate_old_image,
         )
         candidate = replace(original, messages=(*original.messages, Message.user("继续看上一张图")))

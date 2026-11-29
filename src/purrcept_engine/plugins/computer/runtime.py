@@ -1,12 +1,4 @@
-"""显式电脑连接、有限候选与按真实input_id确认的连续观察。
-
-ComputerRuntime独占一个驱动和采样任务，正式输入/媒体归宿主端口。一个已
-接管画面等待真实processed，另一个候选可被新画面替换；failed暂停，暂缓
-不解锁。没有react、独立画面解释、自动声音或重做旧行动。查询只读缓存。
-单次截图先保存同库证据，再写入配置目录的独立 JPEG；返回路径可用于显式
-发送。连续观察不写文件，关闭不删除已交付文件，也不自行执行消息发送。
-宿主命令委托给独立 CommandRunner；连接同时授予命令调用资格，断开回收其进程树。
-"""
+"""电脑插件运行时：管理桌面采集驱动、屏幕变化观察、截图持久化与宿主命令执行。"""
 
 from __future__ import annotations
 
@@ -74,17 +66,7 @@ def _write_screenshot(directory: Path, data: bytes) -> Path:
 
 
 def load_policy(path: Path) -> ObservationPolicy:
-    """只有不存在的业务文件采用初值。
-
-    Args:
-        path: 目标文件或目录路径。
-
-    Returns:
-        经过完整边界校验的观察策略。
-
-    Note:
-        坏JSON或不可读文件明确失败。
-    """
+    """读取观察策略 JSON 文件；文件不存在时返回默认策略。"""
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -93,12 +75,7 @@ def load_policy(path: Path) -> ObservationPolicy:
 
 
 def save_policy(path: Path, policy: ObservationPolicy) -> None:
-    """先写同目录临时文件，再原子替换，失败不采用未保存的新偏好。
-
-    Args:
-        path: 目标文件或目录路径。
-        policy: 明确的观察间隔、变化门槛与帧节流规则。
-    """
+    """将观察策略原子写入磁盘。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix="computer-", suffix=".tmp", dir=path.parent)
     try:
@@ -113,7 +90,7 @@ def save_policy(path: Path, policy: ObservationPolicy) -> None:
 
 @dataclass(frozen=True, slots=True)
 class _Candidate:
-    """冻结一帧观察候选及其连接和运行代次。"""
+    """待投递的屏幕变化候选帧。"""
 
     frame: ComputerFrame
     blocks: tuple[float, ...]
@@ -121,12 +98,7 @@ class _Candidate:
 
 
 class ComputerRuntime:
-    """插件拥有的电脑生命周期，驱动与命令只在显式连接后启用。
-
-    inputs/evidence为有限宿主端口；preferences为独立业务偏好文件，不恢复
-    连接。采集失败和主体失败都暂停交付，明确observe(start)创建新代次。
-    stop_inputs撤新采样资格，但不取消实际接管提交；close等资源真正结束。
-    """
+    """电脑插件运行时：管理显式连接、持续屏幕采样、单次截图与宿主命令。"""
 
     def __init__(
         self,
@@ -141,19 +113,6 @@ class ComputerRuntime:
         command_base_dir: Path,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        """构造只登记所有权，不读取设备或创建后台任务。
-
-        Args:
-            instance_id: 本次装配中唯一的插件或宿主实例身份。
-            driver_factory: 为当前插件实例创建独立设备驱动的工厂。
-            inputs: 正式接管与查询输入的有限端口，不持有主脑或通用存储。
-            evidence: 完整原文、媒体及不可变分页服务。
-            policy: 明确的观察间隔、变化门槛与帧节流规则。
-            preferences: 显式保存的观察偏好文件路径。
-            screenshot_dir: 单次截图的文件保存目录，关闭后仍保留已交付文件。
-            command_base_dir: 宿主命令默认工作目录，也是相对路径的解析基准。
-            monotonic: 本实例使用的单调时钟，不与持久化墙钟混用。
-        """
         self.instance_id, self._factory = instance_id, driver_factory
         self._inputs, self._evidence = inputs, evidence
         self.policy, self._preferences = policy, preferences
@@ -446,21 +405,7 @@ class ComputerRuntime:
     async def capture(
         self, policy: ObservationPolicy | None = None, *, native: bool = False
     ) -> ComputerFrame:
-        """采集互斥但断开不取采集锁。
-
-        Args:
-            policy: 此次观察显式覆盖的策略；None 使用已保存偏好。
-            native: 是否接管完整原生媒体，区别于文字投影。 默认 False。
-
-        Returns:
-            当前连接真实取得的完整画面、采集时刻与比较特征。
-
-        Raises:
-            ComputerError: 排队截图资格已撤销；截图属于已撤销连接或观察代次。
-
-        Note:
-            迟到帧不覆盖当前预览。
-        """
+        """采集一帧屏幕画面并更新最新缓存，断开或换代时拒绝迟到帧。"""
         driver, generation = self._require_driver(), self._generation
         async with self._capture_lock:
             if generation != self._generation:
@@ -485,26 +430,7 @@ class ComputerRuntime:
         }
 
     async def screenshot(self, target: str | None, monitor_id: str | None) -> CallOutcome:
-        """采集一次原始图像，保存同库媒体及可供显式发送的 JPEG 文件。
-
-        Args:
-            target: 可选的明确截图目标，具体支持范围由驱动核验。
-            monitor_id: 明确选择的显示器身份；None 使用驱动的默认显示器。
-
-        Returns:
-            图像媒体及 evidence_ref；文件保存完成时另有绝对 path、media_type、
-            sha256 和 mirror_state。文件失败返回 failed，仍交付已入库图像。
-
-        Raises:
-            ComputerError: 未连接、驱动失效或采集期间连接已撤销。
-            ValidationError: 截图目标与显示器参数不满足观察策略。
-            StorageError: 原图证据接管失败，此时不写入本地文件。
-
-        Note:
-            单次原始分辨率截图先接管 BLOB，再保存独立文件，不另投输入。
-            已开始的保存不随调用等待取消而撤回，关闭等待文件工作实际结束；
-            文件不自动清理，避免后续发送或其他插件仍在引用时被删除。
-        """
+        """采集原分辨率截图，先存入 EvidencePort 再落盘独立 JPEG 文件。"""
         policy = ObservationPolicy.model_validate(
             {
                 **self.policy.model_dump(),

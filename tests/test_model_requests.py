@@ -13,6 +13,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -82,6 +83,7 @@ from purrcept_engine.domain.model_requests.service import (
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.models.clients import DecisionResource, GenerationResource
 from purrcept_engine.infrastructure.models.compiler import compile_materials
+from purrcept_engine.infrastructure.sqlite import media as media_sql
 from purrcept_engine.infrastructure.sqlite import model_requests as sql
 from purrcept_engine.infrastructure.sqlite.store import Store
 
@@ -277,7 +279,7 @@ async def test_permanent_and_internal_failures_preserve_original_exception(
     assert len(backend.requests) == 1
     assert sink.results[0].failure is not None
     assert sink.results[0].failure.error_type.endswith(type(error).__name__)
-    assert "implementation" not in serialization.encode(sink.results[0])
+    assert sink.results[0].failure.message == str(error)
     await wrapper.close()
 
 
@@ -488,7 +490,7 @@ async def test_sqlite_roundtrip_and_interruption_preserve_attempt_facts(tmp_path
     assert record.request.materials_json is not None
     request = RequestEvidence(
         "interrupted",
-        RequestScope("reflection", "turn"),
+        RequestScope("foreground", "turn"),
         "generation",
         "openai/synthetic",
         record.request.materials_json,
@@ -964,32 +966,22 @@ async def test_real_store_sink_reconstructs_media_and_independent_attempts(tmp_p
                 "failed",
                 "succeeded",
             ]
-            with sqlite3.connect(path) as connection:
-                media: list[tuple[str, bytes]] = connection.execute(
-                    "SELECT media_id,content FROM media"
+            expected_media_id = hashlib.sha256(_MEDIA).hexdigest()
+            assert await store.get_media(expected_media_id) == _MEDIA
+            with closing(sqlite3.connect(path)) as connection:
+                media_rows: list[tuple[str, str | None, bytes | None]] = connection.execute(
+                    "SELECT media_id, rel_path, content FROM media"
                 ).fetchall()
-                assert media == [(hashlib.sha256(_MEDIA).hexdigest(), _MEDIA)]
-                assert connection.execute(
-                    "SELECT count(*) FROM model_request_media"
-                ).fetchone() == (2,)
-                assert connection.execute(
-                    "SELECT count(*) FROM model_attempt_media"
-                ).fetchone() == (2,)
+                assert len(media_rows) == 1
+                assert media_rows[0][0] == expected_media_id
+                assert media_rows[0][1] is not None and media_rows[0][2] is None
+                assert connection.execute("SELECT count(*) FROM model_debug_traces").fetchone() == (
+                    2,
+                )
                 raw: str = connection.execute(
                     "SELECT evidence_json FROM model_requests LIMIT 1"
                 ).fetchone()[0]
                 assert json.loads(raw)["materials_json"] is None
-                body = connection.execute(
-                    "SELECT content_json FROM model_bodies WHERE kind='request' LIMIT 1"
-                ).fetchone()[0]
-                interned = json.loads(body)["payload"]["messages"][0]["content"]
-                assert (
-                    interned[0]["text"]
-                    == json.loads(material)["payload"]["messages"][0]["content"][0]["text"]
-                )
-                assert interned[1]["image_url"]["url"]["purrcept_media_id"] == media[0][0]
-                assert interned[2]["input_audio"]["data"]["purrcept_media_id"] == media[0][0]
-                assert interned[3]["image_url"]["url"] == "https://remote.invalid/never-fetched.png"
         finally:
             await wrapper.close()
     finally:
@@ -1001,18 +993,19 @@ async def test_real_store_sink_reconstructs_media_and_independent_attempts(tmp_p
         await reopened.close()
 
 
-@pytest.mark.parametrize("table", ["model_request_media", "model_attempt_media"])
+@pytest.mark.parametrize("stage", ["request", "attempt"])
 async def test_real_store_media_reference_failure_rolls_back_whole_commit(
     tmp_path: Path,
-    table: Literal["model_request_media", "model_attempt_media"],
+    stage: Literal["request", "attempt"],
 ) -> None:
-    """引用写失败不能留下新 BLOB、半个请求或虚假成功结果，且阻止再派发。"""
+    """调试缓冲写失败不能留下半个请求、多余媒体索引或虚假成功结果，且阻止再派发。"""
     path = tmp_path / "fault.sqlite"
     store = await Store.open(path)
-    with sqlite3.connect(path) as connection:
+    event = "INSERT" if stage == "request" else "UPDATE"
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(
-            f"CREATE TRIGGER reject_media BEFORE INSERT ON {table} "
-            "BEGIN SELECT RAISE(ABORT, 'synthetic reference write fault'); END"
+            f"CREATE TRIGGER reject_trace BEFORE {event} ON model_debug_traces "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic trace write fault'); END"
         )
     backend = _MediaBackend(b"new-response-media")
     wrapper = ModelGenerationBackend(
@@ -1030,13 +1023,16 @@ async def test_real_store_media_reference_failure_rolls_back_whole_commit(
         assert not store.authority_available
         with pytest.raises(StorageError):
             await wrapper.generate(_media_request(), model="openai/synthetic")
-        with sqlite3.connect(path) as connection:
-            content: list[tuple[bytes]] = connection.execute("SELECT content FROM media").fetchall()
-            if table == "model_request_media":
-                assert backend.requests == [] and content == []
+        with closing(sqlite3.connect(path)) as connection:
+            media_ids: list[tuple[str]] = connection.execute(
+                "SELECT media_id FROM media"
+            ).fetchall()
+            if stage == "request":
+                assert backend.requests == [] and media_ids == []
                 assert connection.execute("SELECT count(*) FROM model_requests").fetchone() == (0,)
             else:
-                assert len(backend.requests) == 1 and content == [(b"request-media",)]
+                assert len(backend.requests) == 1
+                assert media_ids == [(hashlib.sha256(b"request-media").hexdigest(),)]
                 assert connection.execute("SELECT result_json FROM model_attempts").fetchone() == (
                     None,
                 )
@@ -1047,7 +1043,7 @@ async def test_real_store_media_reference_failure_rolls_back_whole_commit(
 
 @pytest.mark.parametrize("fault", ["missing", "corrupt"])
 async def test_real_store_request_media_loss_is_explicit(tmp_path: Path, fault: str) -> None:
-    """引用缺失或 BLOB 摘要不符均拒绝伪造公开请求，不读取外部媒体。"""
+    """磁盘媒体损坏拒绝伪造公开请求；已回收缺失媒体在调试回放中优雅降级且不还原原字节。"""
     path = tmp_path / "loss.sqlite"
     store = await Store.open(path)
     wrapper = ModelGenerationBackend(
@@ -1062,14 +1058,21 @@ async def test_real_store_request_media_loss_is_explicit(tmp_path: Path, fault: 
     try:
         await wrapper.generate(_media_request(), model="openai/synthetic")
         identity = _request_ids(path)[0]
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             if fault == "missing":
                 connection.execute("DELETE FROM media")
             else:
-                connection.execute("UPDATE media SET content=?", (b"corrupted bytes",))
-        with pytest.raises(StorageError) as caught:
-            await store.get_request(identity)
-        assert caught.value.code == "invalid_record"
+                rel_row = connection.execute("SELECT rel_path FROM media").fetchone()
+                assert rel_row is not None and isinstance(rel_row[0], str)
+                (tmp_path / "media" / rel_row[0]).write_bytes(b"corrupted bytes")
+        if fault == "corrupt":
+            with pytest.raises(StorageError) as caught:
+                await store.get_request(identity)
+            assert caught.value.code == "invalid_record"
+        else:
+            degraded = await store.get_request(identity)
+            assert degraded is not None and degraded.request.materials_json is not None
+            assert "<media_expired:" in degraded.request.materials_json
     finally:
         await wrapper.close()
         await store.close()
@@ -1102,19 +1105,20 @@ def test_core_checkpoint_media_roundtrip_and_transaction_ownership(tmp_path: Pat
     )
     original = serialization.encode(checkpoint)
     connection = sqlite3.connect(tmp_path / "checkpoint.sqlite")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+    for stmt in media_sql.SCHEMA:
+        connection.execute(stmt)
     connection.commit()
     try:
         connection.execute("BEGIN IMMEDIATE")
-        interned, references = sql.intern_core_media(connection, original)
+        interned, references = media_sql.intern_core_media(connection, original)
         assert connection.in_transaction
         assert references == (hashlib.sha256(_MEDIA).hexdigest(),)
-        assert sql.restore_core_media(connection, interned) == original
+        assert media_sql.restore_core_media(connection, interned) == original
         assert connection.execute("SELECT count(*) FROM media").fetchone() == (1,)
         connection.rollback()
         assert connection.execute("SELECT count(*) FROM media").fetchone() == (0,)
         with pytest.raises(StorageError, match="缺失"):
-            sql.restore_core_media(connection, interned)
+            media_sql.restore_core_media(connection, interned)
     finally:
         connection.close()
 
@@ -1243,12 +1247,13 @@ def test_core_media_codec_rejects_damaged_json_with_explicit_storage_reason(
 ) -> None:
     """损坏 JSON、非有限数字或缺少媒体字段报告权威损坏，不伪造空材料。"""
     connection = sqlite3.connect(tmp_path / "damaged.sqlite")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+    for stmt in media_sql.SCHEMA:
+        connection.execute(stmt)
     connection.commit()
     try:
         connection.execute("BEGIN IMMEDIATE")
         with pytest.raises(StorageError) as caught:
-            sql.intern_core_media(connection, encoded)
+            media_sql.intern_core_media(connection, encoded)
         assert caught.value.code == "invalid_record" and connection.in_transaction
         connection.rollback()
         assert connection.execute("SELECT count(*) FROM media").fetchone() == (0,)
@@ -1256,12 +1261,18 @@ def test_core_media_codec_rejects_damaged_json_with_explicit_storage_reason(
         connection.close()
 
 
-def test_core_media_intern_does_not_reuse_existing_damaged_blob(tmp_path: Path) -> None:
+def test_core_media_intern_does_not_reuse_existing_damaged_blob() -> None:
     """现有摘要身份指向错误字节时明确失败，不覆盖旧 BLOB 或续用坏引用。"""
-    connection = sqlite3.connect(tmp_path / "existing.sqlite")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY, content BLOB NOT NULL)")
+    connection = sqlite3.connect(":memory:")
+    for stmt in media_sql.SCHEMA:
+        connection.execute(stmt)
     identity = hashlib.sha256(_MEDIA).hexdigest()
-    connection.execute("INSERT INTO media VALUES (?, ?)", (identity, b"old corrupt bytes"))
+    corrupt = b"old corrupt bytes"
+    connection.execute(
+        "INSERT INTO media(media_id, media_type, byte_length, rel_path, content, "
+        "created_at, last_accessed_at, pinned) VALUES (?, ?, ?, NULL, ?, 0.0, 0.0, 0)",
+        (identity, "image/png", len(corrupt), corrupt),
+    )
     connection.commit()
     response = ModelResponse(
         Message(MessageRole.ASSISTANT, content=(ImageBlock(ImageBytes(_MEDIA, "image/png")),))
@@ -1269,9 +1280,9 @@ def test_core_media_intern_does_not_reuse_existing_damaged_blob(tmp_path: Path) 
     try:
         connection.execute("BEGIN IMMEDIATE")
         with pytest.raises(StorageError) as caught:
-            sql.intern_core_media(connection, serialization.encode(response))
+            media_sql.intern_core_media(connection, serialization.encode(response))
         assert caught.value.code == "invalid_record"
         connection.rollback()
-        assert connection.execute("SELECT content FROM media").fetchone() == (b"old corrupt bytes",)
+        assert connection.execute("SELECT content FROM media").fetchone() == (corrupt,)
     finally:
         connection.close()

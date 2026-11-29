@@ -28,7 +28,11 @@ from purrcept_engine.domain.execution.providers import CallContext, CallOutcome,
 from purrcept_engine.domain.inputs.models import InputContext
 from purrcept_engine.domain.subject.models import SessionRecord, SessionScope
 from purrcept_engine.infrastructure.locking import InstanceLock
-from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite.store import (
+    DEFAULT_RETENTION_POLICY,
+    StorageRetentionPolicy,
+    Store,
+)
 from purrcept_engine.plugin_system.contracts import (
     PluginBlueprint,
     PluginFactory,
@@ -73,6 +77,7 @@ async def resources(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Resources
         max_inputs: int = 1024,
         max_input_bytes: int = 256 * 1024 * 1024,
         unknown_call_protection_seconds: float = 86400.0,
+        retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
     ) -> Store:
         del cls
         previous = set(threading.enumerate())
@@ -81,6 +86,7 @@ async def resources(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Resources
             max_inputs=max_inputs,
             max_input_bytes=max_input_bytes,
             unknown_call_protection_seconds=unknown_call_protection_seconds,
+            retention_policy=retention_policy,
         )
         owned.stores.append(store)
         owned.threads.extend(
@@ -257,7 +263,6 @@ def _config(
         },
         "subject": {
             "foreground": "main",
-            "reflection": "main",
         },
         "plugins": [{"instance_id": identity, "entry": identity} for identity in plugins],
     }

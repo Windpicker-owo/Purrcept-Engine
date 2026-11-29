@@ -12,6 +12,10 @@ from pathlib import Path
 
 import pytest
 from purrcept_core.models import (
+    ChoiceAnswer,
+    ChoiceProbability,
+    DecisionRequest,
+    DecisionResponse,
     Message,
     ModelEventSink,
     ModelRequest,
@@ -22,6 +26,7 @@ from purrcept_core.models import (
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
 from purrcept_engine.app.panel import ControlRequest
 from purrcept_engine.domain.inputs.models import InputContext
+from purrcept_engine.domain.subject.attention import ATTENTION_QUESTION
 from purrcept_engine.domain.subject.models import InputProcessing
 from purrcept_engine.domain.subject.settings import CoordinatorSettings
 from purrcept_engine.infrastructure.sqlite.store import Store
@@ -50,6 +55,38 @@ class _Model:
         return ModelResponse(Message.assistant(self.response))
 
 
+@dataclass
+class _DecisionModel:
+    """记录专用快速注意判断请求，支持可选阻塞与固定选项返回。"""
+
+    requests: asyncio.Queue[DecisionRequest] = field(
+        default_factory=lambda: asyncio.Queue[DecisionRequest]()
+    )
+    release: asyncio.Event | None = None
+    choice: str = "observe"
+
+    async def decide(self, request: DecisionRequest, *, model: str) -> DecisionResponse:
+        del model
+        self.requests.put_nowait(request)
+        if self.release is not None:
+            await self.release.wait()
+        return DecisionResponse(
+            (
+                ChoiceAnswer(
+                    "attention",
+                    self.choice,
+                    tuple(
+                        ChoiceProbability(
+                            option.value, 0.9 if option.value == self.choice else 0.05
+                        )
+                        for option in ATTENTION_QUESTION.choices
+                    ),
+                    0.8,
+                ),
+            )
+        )
+
+
 def _config(
     path: Path, *, enabled: bool = False, seconds: float = 0.15, attention: bool = False
 ) -> EngineConfig:
@@ -61,13 +98,19 @@ def _config(
         "context_window": 100_000,
         "max_output_tokens": 1000,
     }
+    decision_model = {
+        "kind": "decision",
+        "model": "typed/offline",
+        "api_base": "http://127.0.0.1:9999/v1",
+        "api_key": "synthetic",
+        "input_limit": 100_000,
+    }
     return EngineConfig.validate(
         {
             "host": {"data_dir": path},
-            "models": {"main": model, **({"attention": model} if attention else {})},
+            "models": {"main": model, **({"attention": decision_model} if attention else {})},
             "subject": {
                 "foreground": "main",
-                "reflection": "main",
                 "attention": "attention" if attention else None,
                 "attention_batch_seconds": 0.01,
                 "proactive_thinking": enabled,
@@ -191,14 +234,7 @@ async def test_long_foreground_waits_full_interval_after_completion(
         error=ModelUnavailableError("离线失败替身", provider="offline") if failed else None,
     )
     config = _config(tmp_path, enabled=True, seconds=seconds)
-    # 失败会唤起后台反思；使用独立后端，队列只观察前台真实唤醒。
-    config = config.model_copy(
-        update={
-            "models": {**config.models, "reflection": config.models["main"]},
-            "subject": config.subject.model_copy(update={"reflection": "reflection"}),
-        }
-    )
-    host = EngineHost(config, generation_backends={"main": model, "reflection": _Model()})
+    host = EngineHost(config, generation_backends={"main": model})
     await host.start()
     try:
         await host.submit(_input("long-turn"))
@@ -245,10 +281,11 @@ async def test_continuous_observe_inputs_wake_since_last_foreground_completion(
     """连续背景输入只重置静默期限，主脑结案独立重置空闲期限。"""
     seconds = 0.5
     model = _Model()
-    attention = _Model(response='{"attention":"observe"}')
+    attention = _DecisionModel(choice="observe")
     host = EngineHost(
         _config(tmp_path, enabled=True, seconds=seconds, attention=True),
-        generation_backends={"main": model, "attention": attention},
+        generation_backends={"main": model},
+        decision_backends={"attention": attention},
     )
     await host.start()
     producer: asyncio.Task[None] | None = None
@@ -294,10 +331,11 @@ async def test_foreground_timeout_wakes_during_attention_and_late_result_is_stal
     """注意调用不能阻塞到期唤醒，迟到判断也不能撤销已取走批次或抢占新轮次。"""
     foreground_release, attention_release = asyncio.Event(), asyncio.Event()
     model = _Model(release=foreground_release)
-    attention = _Model(release=attention_release, response='{"attention":"' + late_choice + '"}')
+    attention = _DecisionModel(release=attention_release, choice=late_choice)
     host = EngineHost(
         _config(tmp_path, enabled=True, seconds=0.2, attention=True),
-        generation_backends={"main": model, "attention": attention},
+        generation_backends={"main": model},
+        decision_backends={"attention": attention},
     )
     await host.start()
     try:

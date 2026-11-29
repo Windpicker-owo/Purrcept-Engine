@@ -792,9 +792,23 @@ dependencies = [
     { name = "purrcept-core", marker = "sys_platform == 'win32'" },
     { name = "purrcept-litellm", marker = "sys_platform == 'win32'" },
     { name = "pydantic", marker = "sys_platform == 'win32'" },
+    { name = "tomlkit", marker = "sys_platform == 'win32'" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
+all = [
+    { name = "cryptography", marker = "sys_platform == 'win32'" },
+    { name = "numpy", marker = "sys_platform == 'win32'" },
+    { name = "onnxruntime", marker = "sys_platform == 'win32'" },
+    { name = "patchright", marker = "sys_platform == 'win32'" },
+    { name = "qrcode", marker = "sys_platform == 'win32'" },
+    { name = "sounddevice", marker = "sys_platform == 'win32'" },
+    { name = "starlette", marker = "sys_platform == 'win32'" },
+    { name = "trafilatura", marker = "sys_platform == 'win32'" },
+    { name = "uvicorn", marker = "sys_platform == 'win32'" },
+    { name = "websockets", marker = "sys_platform == 'win32'" },
+]
 browser = [
     { name = "patchright", marker = "sys_platform == 'win32'" },
     { name = "trafilatura", marker = "sys_platform == 'win32'" },
@@ -806,15 +820,11 @@ phone = [
     { name = "cryptography", marker = "sys_platform == 'win32'" },
     { name = "qrcode", marker = "sys_platform == 'win32'" },
     { name = "starlette", marker = "sys_platform == 'win32'" },
-    { name = "tomlkit", marker = "sys_platform == 'win32'" },
     { name = "uvicorn", marker = "sys_platform == 'win32'" },
     { name = "websockets", marker = "sys_platform == 'win32'" },
 ]
 qq = [
     { name = "websockets", marker = "sys_platform == 'win32'" },
-]
-time = [
-    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 voice-input = [
     { name = "numpy", marker = "sys_platform == 'win32'" },
@@ -826,7 +836,6 @@ web = [
     { name = "cryptography", marker = "sys_platform == 'win32'" },
     { name = "qrcode", marker = "sys_platform == 'win32'" },
     { name = "starlette", marker = "sys_platform == 'win32'" },
-    { name = "tomlkit", marker = "sys_platform == 'win32'" },
     { name = "uvicorn", marker = "sys_platform == 'win32'" },
     { name = "websockets", marker = "sys_platform == 'win32'" },
 ]
@@ -843,37 +852,33 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "av", specifier = "==16.1.0" },
-    { name = "cryptography", marker = "extra == 'phone'", specifier = ">=44,<48" },
+    { name = "av", specifier = ">=16.1,<17" },
     { name = "cryptography", marker = "extra == 'web'", specifier = ">=44,<48" },
-    { name = "httpx", specifier = "==0.28.1" },
-    { name = "litellm", specifier = "==1.109.1" },
-    { name = "numpy", marker = "extra == 'voice-input'", specifier = "==2.5.1" },
-    { name = "onnxruntime", marker = "extra == 'voice-input'", specifier = "==1.30.0" },
-    { name = "openai", specifier = "==2.49.0" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "litellm", specifier = ">=1.109.1,<2" },
+    { name = "numpy", marker = "extra == 'voice-input'", specifier = ">=2.5,<3" },
+    { name = "onnxruntime", marker = "extra == 'voice-input'", specifier = ">=1.30,<2" },
+    { name = "openai", specifier = ">=2.49,<3" },
     { name = "patchright", marker = "extra == 'browser'", specifier = ">=1.50,<2" },
-    { name = "pillow", specifier = "==12.3.0" },
+    { name = "pillow", specifier = ">=12,<13" },
     { name = "purrcept-core", specifier = ">=0.6.0,<0.7" },
+    { name = "purrcept-engine", extras = ["qq", "browser", "web", "phone", "voice-input", "live2d"], marker = "extra == 'all'" },
+    { name = "purrcept-engine", extras = ["web"], marker = "extra == 'phone'" },
     { name = "purrcept-litellm", path = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl" },
-    { name = "pydantic", specifier = "==2.13.4" },
-    { name = "qrcode", marker = "extra == 'phone'", specifier = "==8.2" },
-    { name = "qrcode", marker = "extra == 'web'", specifier = "==8.2" },
-    { name = "sounddevice", marker = "extra == 'voice-input'", specifier = "==0.5.6" },
-    { name = "starlette", marker = "extra == 'phone'", specifier = "==0.49.3" },
-    { name = "starlette", marker = "extra == 'web'", specifier = "==0.49.3" },
-    { name = "tomlkit", marker = "extra == 'phone'", specifier = "==0.15.1" },
-    { name = "tomlkit", marker = "extra == 'web'", specifier = "==0.15.1" },
+    { name = "pydantic", specifier = ">=2.13,<3" },
+    { name = "qrcode", marker = "extra == 'web'", specifier = ">=8,<9" },
+    { name = "sounddevice", marker = "extra == 'voice-input'", specifier = ">=0.5,<1" },
+    { name = "starlette", marker = "extra == 'web'", specifier = ">=0.49,<1" },
+    { name = "tomlkit", specifier = ">=0.13,<1" },
     { name = "trafilatura", marker = "extra == 'browser'", specifier = ">=2,<3" },
-    { name = "tzdata", marker = "extra == 'time'", specifier = "==2026.5" },
-    { name = "uvicorn", marker = "extra == 'phone'", specifier = "==0.39.0" },
-    { name = "uvicorn", marker = "extra == 'web'", specifier = "==0.39.0" },
-    { name = "websockets", marker = "extra == 'live2d'", specifier = "==15.0.1" },
-    { name = "websockets", marker = "extra == 'phone'", specifier = "==15.0.1" },
-    { name = "websockets", marker = "extra == 'qq'", specifier = "==15.0.1" },
-    { name = "websockets", marker = "extra == 'voice-input'", specifier = "==15.0.1" },
-    { name = "websockets", marker = "extra == 'web'", specifier = "==15.0.1" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2025" },
+    { name = "uvicorn", marker = "extra == 'web'", specifier = ">=0.39,<1" },
+    { name = "websockets", marker = "extra == 'live2d'", specifier = ">=15,<16" },
+    { name = "websockets", marker = "extra == 'qq'", specifier = ">=15,<16" },
+    { name = "websockets", marker = "extra == 'voice-input'", specifier = ">=15,<16" },
+    { name = "websockets", marker = "extra == 'web'", specifier = ">=15,<16" },
 ]
-provides-extras = ["qq", "time", "browser", "web", "phone", "voice-input", "live2d"]
+provides-extras = ["qq", "time", "browser", "web", "phone", "voice-input", "live2d", "all"]
 
 [package.metadata.requires-dev]
 dev = [

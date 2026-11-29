@@ -111,13 +111,13 @@ def test_invalid_targets_never_modify_configuration(
 
 def test_failed_replace_keeps_original_and_backup_and_supports_repreview(config_path: Path) -> None:
     plan = prepare(config_path, "192.0.2.10", 8766)
-    with patch("purrcept_engine.app.phone_setup.os.replace", side_effect=PermissionError):
+    with patch("purrcept_engine.app.config_migration.os.replace", side_effect=PermissionError):
         with pytest.raises(PermissionError):
             apply(plan)
     assert config_path.read_bytes() == plan.original
-    backups = list(config_path.parent.glob("*.phone-backup-*"))
+    backups = list((plan.data_dir / "config-backups").glob("*.phone-*.bak"))
     assert len(backups) == 1 and backups[0].read_bytes() == plan.original
-    assert not list(config_path.parent.glob(".phone-setup-*"))
+    assert not list(config_path.parent.glob("*.tmp"))
     fresh = prepare(config_path, "192.0.2.10", 8766)
     assert not fresh.create_identity
     apply(fresh)

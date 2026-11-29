@@ -26,6 +26,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from purrcept_engine.app.local_http import LocalHttpBoundary
+from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.plugin_system import AudioError, BodyIntent
 from purrcept_engine.plugins.audio.dsp import VoiceProfile, decode_pcm
 from purrcept_engine.plugins.audio.player import FFplayPlayer
@@ -234,11 +235,15 @@ def create_studio(
 
     async def invalid(request: Request, error: Exception) -> Response:
         del request
-        message = "参数或文件无效，请检查模型和设置。"
+        detail = redact_secrets(str(error)).strip()
         if isinstance(error, PreferenceConflict):
-            message = str(error)
+            message = detail or "偏好文件已被其他操作修改。"
         elif isinstance(error, AudioError):
-            message = "试听失败，请检查本地音频与播放器。"
+            message = f"试听失败：{detail}" if detail else "试听失败，请检查本地音频与播放器。"
+        else:
+            message = (
+                f"参数或文件无效：{detail}" if detail else "参数或文件无效，请检查模型和设置。"
+            )
         return JSONResponse(
             {"message": message}, status_code=409 if isinstance(error, PreferenceConflict) else 400
         )

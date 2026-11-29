@@ -15,9 +15,8 @@ from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from purrcept_engine.app.assembly import prepare_plugins
+from purrcept_engine.app.assembly import EvidenceAccess, prepare_plugins
 from purrcept_engine.app.config import PluginSettings
-from purrcept_engine.app.evidence import EvidenceAccess
 from purrcept_engine.domain.inputs.models import Admission, InputRecord, InputSubmission
 from purrcept_engine.domain.subject.models import InputProcessing
 from purrcept_engine.errors import StorageError

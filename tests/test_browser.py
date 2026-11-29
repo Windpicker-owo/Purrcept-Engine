@@ -19,7 +19,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from purrcept_engine import EngineConfig, EngineHost
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.evidence.models import EvidenceInputError, EvidenceSnapshot
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.domain.execution.providers import CallContext, CapabilityInputError
@@ -33,15 +33,17 @@ from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserError,
     BrowserInputError,
+    BrowserSettings,
     ImageCapture,
+    NavigationPolicy,
     PageView,
+    SearchEngine,
     SnapshotResult,
+    normalize_and_authorize_url,
 )
-from purrcept_engine.plugins.browser.locate import resolve_launch
-from purrcept_engine.plugins.browser.navigation import NavigationPolicy, normalize_and_authorize_url
+from purrcept_engine.plugins.browser.patchright import resolve_launch
 from purrcept_engine.plugins.browser.search import build_search_url, parse_search_results
 from purrcept_engine.plugins.browser.session import BrowserSession
-from purrcept_engine.plugins.browser.settings import BrowserSettings, SearchEngine
 from purrcept_engine.values import JsonObject, decode_object
 
 
@@ -626,7 +628,7 @@ async def test_real_host_worker_all_browser_paths_and_native_receipts(tmp_path: 
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "test", "reflection": "test"},
+        "subject": {"foreground": "test"},
         "plugins": [
             {"instance_id": "computer", "entry": "computer", "config": {}},
             {"instance_id": "browser", "entry": "offline_browser", "config": {}},

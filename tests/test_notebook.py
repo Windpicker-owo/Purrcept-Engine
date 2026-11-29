@@ -22,11 +22,18 @@ import pytest
 from pydantic import ValidationError
 
 from purrcept_engine import EngineConfig, EngineHost, HostStateError
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.infrastructure.sqlite.store import Store
-from purrcept_engine.plugins.notebook import Notebook, NotebookError, factory
-from purrcept_engine.plugins.skills import parse_note
+from purrcept_engine.plugins.notebook import Notebook, NotebookError, create_exclusive, factory
+from purrcept_engine.plugins.skills import (
+    append_memory_body,
+    merge_memory_sources,
+    note_overview,
+    parse_note,
+    render_memory_page,
+    update_frontmatter_summary,
+)
 from purrcept_engine.values import JsonObject, decode_object
 
 
@@ -625,7 +632,7 @@ def _config(directory: Path) -> EngineConfig:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "local", "reflection": "local"},
+            "subject": {"foreground": "local"},
             "plugins": [
                 {
                     "instance_id": "notes",
@@ -736,6 +743,100 @@ async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: 
         await host.close()
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
         row = connection.execute(
-            "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=?", (evidence_id,)
+            "SELECT payload_json FROM evidence_items WHERE evidence_id=?", (evidence_id,)
         ).fetchone()
         assert row is not None and "实际原文" in str(row[0])
+
+
+async def test_single_read_does_not_double_read_file(
+    fixture: _Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读取单篇笔记只应读取文件一次，不再重复 seek(0) 读两遍。"""
+    import builtins
+    from typing import BinaryIO, cast
+
+    await fixture.notebook.write("note.md", "单次读取验证内容")
+    reads = 0
+    seeks = 0
+    original_open = builtins.open
+
+    class _CountingBinary:
+        def __init__(self, inner: BinaryIO) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _CountingBinary:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)  # type: ignore[arg-type]
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal reads
+            reads += 1
+            return self._inner.read(size)
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            nonlocal seeks
+            seeks += 1
+            return self._inner.seek(offset, whence)
+
+    def counting_open(file: object, mode: str = "r", *args: object, **kwargs: object) -> object:
+        handle = cast(object, original_open(file, mode, *args, **kwargs))  # type: ignore[call-overload]
+        if mode == "rb" and str(file).endswith("note.md"):
+            return _CountingBinary(cast(BinaryIO, handle))
+        return handle
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    page = await fixture.notebook.read("note.md", max_chars=1000)
+    assert page["content"] == "单次读取验证内容"
+    assert reads == 1 and seeks == 0
+
+
+async def test_cross_platform_start_and_exclusive_create(tmp_path: Path) -> None:
+    """Notebook 模块无 Win32 ctypes 绑定，且 POSIX link 原子新建路径可拒绝覆盖。"""
+    source = (Path(__file__).parents[1] / "src/purrcept_engine/plugins/notebook.py").read_text(
+        encoding="utf-8"
+    )
+    assert "ctypes" not in source and "msvcrt" not in source and "ReplaceFileW" not in source
+
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    staged = notes_dir / ".staged-1.tmp"
+    staged.write_bytes(b"first-content")
+    dest = notes_dir / "linked.md"
+    create_exclusive(staged, dest, use_link=True)
+    assert dest.read_bytes() == b"first-content" and not staged.exists()
+
+    second = notes_dir / ".staged-2.tmp"
+    second.write_bytes(b"overwrite-attempt")
+    with pytest.raises(FileExistsError):
+        create_exclusive(second, dest, use_link=True)
+    assert dest.read_bytes() == b"first-content"
+
+
+def test_skills_memory_markdown_helpers() -> None:
+    """验证记忆页渲染、摘要更新、正文追加与来源去重合并。"""
+    ref1 = "slice:" + "1" * 64
+    ref2 = "slice:" + "2" * 64
+    page = render_memory_page("小雨偏好", "- 喜欢乌龙茶。", (ref1,))
+    assert "summary: 小雨偏好" in page and "## 要点" not in page and f"- {ref1}" in page
+
+    updated = update_frontmatter_summary(page, "小雨的饮茶与聚会偏好")
+    assert "summary: 小雨的饮茶与聚会偏好" in updated and "- 喜欢乌龙茶。" in updated
+
+    appended = append_memory_body(updated, "- 周末常去河畔散步。", (ref1, ref2))
+    body_part, _, sources_part = appended.rpartition("\n## 来源\n")
+    assert "- 喜欢乌龙茶。\n- 周末常去河畔散步。" in body_part
+    assert sources_part.strip().splitlines() == [f"- {ref1}", f"- {ref2}"]
+
+    merged = merge_memory_sources(appended, (ref2,))
+    assert merged == appended
+
+    parsed = parse_note(
+        "memory/people/小雨.md", appended, version="v1", byte_count=len(appended), occurred_at=1.0
+    )
+    assert note_overview(parsed) == "- 喜欢乌龙茶。\n- 周末常去河畔散步。"

@@ -7,6 +7,7 @@ import json
 import sqlite3
 import subprocess
 import tomllib
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -23,8 +24,8 @@ from pydantic import BaseModel
 from purrcept_engine import EngineConfig, EngineHost
 from purrcept_engine.app.onboarding import PLUGIN_GUIDES
 from purrcept_engine.domain.activities.models import ActivityRecord
-from purrcept_engine.infrastructure.sqlite import activities as sql
 from purrcept_engine.infrastructure.sqlite.schema import initialize
+from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system import (
     CapabilityDeclaration,
     Catalog,
@@ -43,7 +44,7 @@ def test_configuration_and_guide(tmp_path: Path) -> None:
         "subagent.draft",
         "subagent.custom",
     ]
-    assert {r.model for r in blueprint.model_requirements} == {"oc-deepseek-flash"}
+    assert {r.model for r in blueprint.model_requirements} == {"main"}
     blueprint = factory.prepare(
         "worker", {"model": "main", "profiles": {"proof": {"model": "editor"}}}, tmp_path
     )
@@ -224,8 +225,6 @@ def _host(tmp_path: Path, backend: _Backend, **settings: object) -> EngineHost:
             },
             "subject": {
                 "foreground": "main",
-                "reflection": "main",
-                "behavior_review_enabled": False,
             },
             "plugins": [
                 {"instance_id": "clock", "entry": "clock"},
@@ -317,7 +316,7 @@ async def test_real_tools_and_evidence_delivery(tmp_path: Path) -> None:
             )
             snapshot = json.loads(
                 db.execute(
-                    "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=? AND version=?",
+                    "SELECT payload_json FROM evidence_items WHERE evidence_id=? AND version=?",
                     (work["evidence_ref"], work["evidence_version"]),
                 ).fetchone()[0]
             )
@@ -426,7 +425,7 @@ async def test_exhaustion_and_failure_deliver_partial_evidence(
         _, reply = await backend.next()
         if not times_out:
             reply.set_result(_calls(ToolCallBlock("clock", "me-clock-read")))
-        await _state(host, cmd.activity_id, "awaiting_decision")
+        await _state(host, cmd.activity_id, "failed" if times_out else "paused")
         with sqlite3.connect(tmp_path / "state/engine.sqlite3") as db:
             kind, body = db.execute(
                 "SELECT kind,payload_json FROM activity_feedback WHERE activity_id=?",
@@ -442,9 +441,9 @@ async def test_exhaustion_and_failure_deliver_partial_evidence(
 
 
 @pytest.mark.parametrize("version", [16, 17])
-def test_existing_activity_rows_migrate_losslessly(tmp_path: Path, version: int) -> None:
+async def test_existing_activity_rows_migrate_losslessly(tmp_path: Path, version: int) -> None:
     path = tmp_path / "old.sqlite3"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         legacy = Path(__file__).with_name("fixtures") / "schema_v16.json"
         historical = json.loads(legacy.read_text(encoding="utf8"))
         if version == 16:
@@ -471,17 +470,19 @@ def test_existing_activity_rows_migrate_losslessly(tmp_path: Path, version: int)
             "'explicit','starting',1,1,'confirmed',1,NULL,2,'running',1,NULL,NULL)"
         )
         db.commit()
-    with sqlite3.connect(path) as db:
-        initialize(db)
-        initialize(db)
-        record, command = sql.get_activity(db, "a"), sql.get_activity_command(db, "c")
+    migrated = await Store.open(path)
+    await migrated.close()
+    reopened = await Store.open(path)
+    try:
+        record = await reopened.get_activity("a")
+        command = await reopened.get_activity_command("c")
         assert record and command and record.options_json == command.options_json == "{}"
         assert record.goal == command.goal == "旧目标" and record.used_seconds == 9
-        assert (
-            record.version == 2
-            and command.applied
-            and db.execute("PRAGMA foreign_key_check").fetchall() == []
-        )
+        assert record.version == 2 and command.applied
+    finally:
+        await reopened.close()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 async def test_draft_cannot_follow_junction_into_memory(tmp_path: Path) -> None:

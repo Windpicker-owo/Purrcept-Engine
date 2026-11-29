@@ -552,20 +552,7 @@ class CliLogging:
         include_console: bool = True,
         subject_id: str | None = None,
     ) -> CliLogging:
-        """打开数据目录下的滚动日志文件并绑定到包级 logger。
-
-        Args:
-            data_dir: 当前实例独占的数据目录。
-            retention_days: 日志文件保留天数，默认 7 天。
-            max_bytes: 单个日志文件最大字节数，最小 64 字节。
-            max_files: 最多保留的日志文件份数，默认 7 份。
-            level: 日志级别（如 ``"DEBUG"`` 或 ``"INFO"``）。
-            console: 可选的终端输出流，默认使用 ``sys.stderr``。
-            include_console: 若外层 ``console_logging`` 已挂载终端输出，可设为 False 避免重复。
-
-        Returns:
-            已挂载处理器的 ``CliLogging`` 实例。
-        """
+        """打开数据目录下的滚动日志文件并挂载到包级 logger，可选同时启用终端输出。"""
         for name, value in (("retention_days", retention_days), ("max_files", max_files)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} 必须是正整数。")

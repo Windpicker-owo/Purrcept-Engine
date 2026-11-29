@@ -22,6 +22,7 @@ from purrcept_core.models import (
 from purrcept_core.models.tools import ToolSet
 
 from purrcept_engine.app.config import EngineConfig, GenerationModelSettings
+from purrcept_engine.app.subject import diagnostic_trace_bytes
 from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
 from purrcept_engine.domain.evidence.models import (
     EvidenceCandidate,
@@ -40,7 +41,7 @@ from purrcept_engine.domain.notebook.embedding import EmbeddingProvider, Reranke
 from purrcept_engine.domain.notebook.settings import EmbeddingSettings
 from purrcept_engine.infrastructure.models.compiler import compile_materials
 from purrcept_engine.infrastructure.models.embedding import OpenAIEmbeddingResource
-from purrcept_engine.infrastructure.sqlite.evidence_port import EvidenceLedger
+from purrcept_engine.infrastructure.sqlite.evidence import EvidenceLedger
 from purrcept_engine.infrastructure.sqlite.notebook import NotebookLedger
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.values import JsonObject, decode_object
@@ -110,7 +111,7 @@ class PluginModel:
             scope=RequestScope(self.owner, batch_id, material_refs=sources),
             budget=budget,
             policy=self.retry,
-            diagnostic_bytes=self.config.diagnostics.max_bytes,
+            diagnostic_bytes=diagnostic_trace_bytes(self.config.storage),
             can_start=self.can_start,
         )
         try:
@@ -165,6 +166,10 @@ class NotebookAccess:
     async def advance(self, work: Work, cursor: str | None) -> None:
         """为仍匹配的源版本推进实际处理范围。"""
         await self.ledger.advance(work, cursor)
+
+    async def reset_cursor(self, work: Work) -> None:
+        """重置仍匹配源版本的失效续读游标，避免旧游标陷入退避死循环。"""
+        await self.ledger.reset_cursor(work)
 
     async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
         """保留未完成范围，并持久保存失败冷却。"""

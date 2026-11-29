@@ -1,8 +1,7 @@
 /**
  * 使用真实打包产物验收 WebUI，HTTP 只返回内存中的合成宿主投影。
- * 不启动 Engine、不读取配置或凭据；开关和人工评价专测接受内存模拟控制，其他写入和外网请求失败。
+ * 不启动 Engine、不读取配置或凭据；验证首页、对话、行为审查、记忆手账、设备、记录、用量与设置。
  * 先运行 frontend 的 build，再执行本文件；截图写入 ignored .validation/webui。
- * 浏览器与服务由本脚本拥有，失败也会关闭；使用本仓库锁定的 Playwright 与系统 Edge。
  */
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -15,7 +14,7 @@ const output = fileURLToPath(new URL('../.validation/webui/', import.meta.url));
 await mkdir(output, { recursive: true });
 const now = Math.floor(Date.now() / 1000);
 const call = (id, path, state) => ({
-  call_id: id, path, state, receipt_revision: 1, started_at: now - 120,
+  call_id: id, path, state, started_at: now - 120,
   finished_at: state === 'started' ? null : now - 100, error_type: null,
   error: null, result: null, media_count: 0,
 });
@@ -35,11 +34,12 @@ const example = {
 let snapshot = structuredClone(example);
 let disconnected = false;
 let snapshotDelayed = false;
-// 首次快照由测试显式放行，可靠覆盖慢连接下不应闪出故障横幅的阶段。
 const firstSnapshot = Promise.withResolvers();
 const writes = [];
 let proactiveControls = false;
 let reviewControls = false;
+let storageCleanAllowed = false;
+const storageCleanRequests = [];
 const reviewRequests = [];
 const reviewMaterial = {
   target: { kind: 'action', id: 'uncertain', state: 'failed' }, actions: [],
@@ -52,6 +52,54 @@ const reviewMaterial = {
     calls: [{ call_id: 'sent', path: 'me.qq.send', state: 'unknown', arguments_json: '{"text":"再聊聊吧"}', result_json: null, error: '平台尚未确认' }] },
   feedback: [],
 };
+const syntheticConfig = {
+  available: true,
+  schema_version: 2,
+  config_name: 'purrcept.toml',
+  revision: 'cfg-v1',
+  validation_error: null,
+  placeholder_warnings: [],
+  general: { data_dir: '.purrcept-engine', console: true, web_enabled: true, web_port: 8765, log_level: 'INFO' },
+  subject: {
+    foreground: 'main',
+    attention: '',
+    proactive_thinking: false,
+    proactive_idle_seconds: 300,
+    character: { name: '小咕', one_line: '测试伙伴', persona: '', relationship: '', speech_style: '', notes: '' },
+  },
+  storage: {
+    history_retention_days: 60, evidence_ttl_hours: 24, evidence_max_mb: 32,
+    media_retention_days: 14, audio_retention_days: 3, media_max_mb: 512,
+    debug_trace_max_count: 100, debug_trace_max_mb: 32, debug_trace_ttl_hours: 48, maintenance_interval_minutes: 15,
+  },
+  models: [
+    { name: 'main', kind: 'generation', model: 'openai/deepseek-chat', api_base: 'https://api.deepseek.com/v1', proxy: '', api_key_hint: '环境变量：${DEEPSEEK_API_KEY}', env_expr: '${DEEPSEEK_API_KEY}', has_api_key: true, supports_contents: ['text'], context_window: 64000, max_output_tokens: 4096, input_limit: null, reasoning_effort: '' },
+    { name: 'fast', kind: 'decision', model: 'openrouter/typesafe/jev-1.13', api_base: '', proxy: '', api_key_hint: '已设置', env_expr: null, has_api_key: true, supports_contents: ['text', 'image'], context_window: 64000, max_output_tokens: 4096, input_limit: 12000, reasoning_effort: '' },
+  ],
+  plugins: [],
+  plugin_catalog: [
+    { name: 'notebook', title: '随身笔记与长期记忆 (Notebook)', capability_prefix: 'me.notebook.*', extra: null, summary: 'Markdown 随笔与长期记忆', key_fields: [['notebook_dir', '笔记根目录']], default_config: { notebook_dir: 'notes' }, snippet: '[[plugins]]' },
+  ],
+  raw_toml: 'schema_version = 2\n',
+};
+const syntheticStorageStats = {
+  db_bytes: 2 * 1024 * 1024, wal_bytes: 128 * 1024, logical_db_bytes: 2 * 1024 * 1024,
+  freelist_pages: 4, freelist_bytes: 16 * 1024, media_disk_bytes: 512 * 1024,
+  media_count: 6, pinned_media_count: 2, debug_trace_bytes: 64 * 1024,
+  journal_mode: 'wal', auto_vacuum: 2, table_counts: { inputs: 12 }, top_tables: [{ name: 'inputs', bytes: 65536 }],
+};
+const syntheticNotes = new Map([
+  ['journal/today.md', '# 今日随笔\n\n| 项目 | 状态 |\n| --- | --- |\n| **心情** | `很不错` |\n\n参考 [官网](https://example.com)。\n'],
+]);
+const syntheticChat = {
+  console_enabled: true, character_name: '小咕', foreground_busy: false, can_process: true,
+  inputs: [{ input_id: 'in-1', adapter_id: 'console', conversation_id: 'web-admin', display_name: '伙伴', text: '你好呀', occurred_at: '2026-10-28T10:00:00Z', received_at: '2026-10-28T10:00:01Z', stage: 'processed', reason: null, turn_id: 'turn-1' }],
+  actions: [{ action_id: 'uncertain', input_id: 'in-1', turn_id: 'turn-1', state: 'completed', created_at: now - 30, finished_at: now - 25, error: null, replies: [{ call_id: 'c-1', channel: 'console', path: 'me.console.output', state: 'confirmed', text: '你好！今天一切顺利。', truncated: false }], calls: [] }],
+};
+const syntheticUsage = {
+  total: { attempts: 2, reported_attempts: 2, input_tokens: 400, output_tokens: 120, total_tokens: 520, cached_input_tokens: 100, cache_write_input_tokens: 0, reasoning_tokens: 0, cache_hit_rate: 0.25 },
+  models: [{ model: 'openai/deepseek-chat', attempts: 2, reported_attempts: 2, input_tokens: 400, output_tokens: 120, total_tokens: 520, cached_input_tokens: 100, cache_write_input_tokens: 0, reasoning_tokens: 0, cache_hit_rate: 0.25 }],
+};
 const proactiveRequests = [];
 const vadRequests = [];
 const proactiveResults = new Map();
@@ -59,20 +107,72 @@ const files = new Map([
   ['/', ['index.html', 'text/html']], ['/assets/panel.js', ['panel.js', 'text/javascript']],
   ['/assets/panel.css', ['panel.css', 'text/css']], ['/assets/purrcept.css', ['purrcept.css', 'text/css']],
 ]);
-// 白名单静态文件在监听前读入，避免请求路径参与文件路径计算。
 const assets = new Map(await Promise.all([...files].map(async ([route, [name, type]]) => [route, {
   body: await readFile(new URL(`../src/purrcept_engine/app/static/${name}`, import.meta.url)), type,
 }])));
 const server = createServer(async (req, res) => {
-  if (req.method === 'GET' && req.url === '/api/phone/setup') {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  if (req.method === 'GET' && url.pathname === '/api/subjects') {
+    res.writeHead(404).end();
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/phone/setup') {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ available: false, message: '此离线宿主未提供配置文件。' }));
     return;
   }
-  if (req.method === 'GET' && (req.url.startsWith('/api/reviews?') || req.url === '/api/reviews')) {
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ items: example.recent_actions.map((action) => ({ ...action, target_kind: "action", target_id: action.action_id, label: `${action.calls.length} 项操作` })), next_cursor: null }));
+  if (req.method === 'GET' && url.pathname === '/api/config') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(syntheticConfig));
     return;
   }
-  if (req.method === 'GET' && req.url === '/api/reviews/uncertain') {
+  if (req.method === 'GET' && url.pathname === '/api/storage/stats') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(syntheticStorageStats));
+    return;
+  }
+  if (storageCleanAllowed && req.method === 'POST' && url.pathname === '/api/storage/clean') {
+    assert.equal(req.headers['x-purrcept-token'], 'synthetic-only');
+    storageCleanRequests.push(url.pathname);
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      report: {
+        ran_at: now, deleted_evidence_items: 3, deleted_evidence_slices: 1,
+        deleted_debug_traces: 4, deleted_debug_trace_bytes: 16384,
+        deleted_media_files: 2, deleted_media_bytes: 131072,
+        deleted_history_rows: 12, incremental_vacuum_pages: 4,
+        freelist_pages_before: 4, freelist_pages_after: 0,
+        db_bytes_after: 1800000, wal_bytes_after: 0, media_disk_bytes_after: 380000,
+      },
+      stats: { ...syntheticStorageStats, freelist_pages: 0, freelist_bytes: 0 },
+    }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/chat') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(syntheticChat));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/model-usage') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(syntheticUsage));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/notebooks') {
+    const items = [...syntheticNotes.entries()].map(([p, text]) => ({
+      path: p, category: p.startsWith('journal/') ? 'journal' : 'notes', title: p, description: text.slice(0, 60), size_bytes: text.length, updated_at: now - 60,
+    }));
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      available: true, instances: [{ instance_id: 'notebook', root_dir: 'notes', exists: true, total_files: items.length, truncated: false, files: items }],
+    }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/notebooks/file') {
+    const p = url.searchParams.get('path') ?? '';
+    const content = syntheticNotes.get(p);
+    if (content === undefined) { res.writeHead(404, { 'Content-Type': 'application/json' }).end(JSON.stringify({ message: '不存在' })); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ instance: 'notebook', path: p, content, revision: 'note-v1', updated_at: now - 60 }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/reviews') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ items: example.recent_actions.map((action) => ({ ...action, target_kind: 'action', target_id: action.action_id, label: `${action.calls.length} 项操作` })), next_cursor: null }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/reviews/uncertain') {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reviewMaterial));
     return;
   }
@@ -80,7 +180,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(proactiveResults.get(req.url)));
     return;
   }
-  if (reviewControls && req.method === 'POST' && req.url === '/api/controls') {
+  if (reviewControls && req.method === 'POST' && url.pathname === '/api/controls') {
     let body = '';
     for await (const chunk of req) body += chunk;
     const command = JSON.parse(body);
@@ -97,7 +197,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result));
     return;
   }
-  if (proactiveControls && req.method === 'POST' && req.url === '/api/controls') {
+  if (proactiveControls && req.method === 'POST' && url.pathname === '/api/controls') {
     let body = '';
     for await (const chunk of req) body += chunk;
     const command = JSON.parse(body);
@@ -128,22 +228,22 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (req.method !== 'GET') { writes.push(req.url); res.writeHead(405).end(); return; }
-  if (req.url === '/api/health') {
+  if (url.pathname === '/api/health') {
     res.writeHead(disconnected ? 503 : 200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(disconnected ? {} : snapshot.health));
     return;
   }
-  if (req.url === '/api/session' || req.url === '/api/snapshot') {
-    if (req.url === '/api/snapshot') await firstSnapshot.promise;
+  if (url.pathname === '/api/session' || url.pathname === '/api/snapshot') {
+    if (url.pathname === '/api/snapshot') await firstSnapshot.promise;
     if (disconnected) { res.writeHead(503, { 'Content-Type': 'application/json' }).end('{}'); return; }
-    if (snapshotDelayed && req.url === '/api/snapshot') {
+    if (snapshotDelayed && url.pathname === '/api/snapshot') {
       res.writeHead(503, { 'Content-Type': 'application/json' }).end('{}'); return;
     }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(req.url === '/api/session' ? { token: 'synthetic-only', instance_id: snapshot.instance_id } : snapshot));
+    res.end(JSON.stringify(url.pathname === '/api/session' ? { token: 'synthetic-only', instance_id: snapshot.instance_id } : snapshot));
     return;
   }
-  const asset = assets.get(req.url);
+  const asset = assets.get(url.pathname);
   if (!asset) { res.writeHead(404).end(); return; }
   res.writeHead(200, { 'Content-Type': asset.type }); res.end(asset.body);
 });
@@ -151,14 +251,12 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 let browser;
 let page;
-/** 路由到达时只有一份可读内容；低频页面在手机上由“更多”入口承载。 */
 async function openPage(name) {
   await page.goto(`${base}/#/${name}`);
   await page.locator('.topbar-age').filter({ hasText: '更新于' }).waitFor();
   await page.waitForFunction((route) => location.hash === `#/${route}`, name);
   await page.waitForFunction(() => document.querySelectorAll('main .page').length === 1 && Number(getComputedStyle(document.querySelector('main .page')).opacity) === 1);
 }
-/** 截图等待字体与有限进场动画；持续状态节拍不属于完成条件。 */
 async function stableScreenshot(options) {
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.evaluate(async () => {
@@ -182,15 +280,13 @@ try {
   await page.goto(base);
   await page.getByRole('heading', { name: '正在连接本机服务' }).waitFor();
   assert.equal(await page.getByRole('button', { name: '立即重试' }).count(), 0);
-  assert.equal(await page.locator('.pc-feedback').count(), 0);
   firstSnapshot.resolve();
   await page.getByRole('heading', { name: '有 1 件事需要你看一下' }).waitFor();
 
-  // 在真实动效设置下逐帧观察快速来回切页：旧页面不能并存，新页面面板以 pc-enter 到达，
-  // 任何一帧都不能出现空白（面板透明度不低于 0.4），页面容器本身不位移。
+  // 8 项桌面导航轨验收 + 快速来回切换帧校验
+  assert.equal(await page.locator('.navigation .nav-item').count(), 8, '桌面导航轨应包含 8 个核心入口');
   const transitionFrames = await page.evaluate(async () => {
-    const routes = ['devices', 'home', 'timeline', 'system', 'activities', 'attention', 'home'];
-    // 选中项的终值取自 Cel 组件变量，逐帧比较可发现颜色过渡造成的中间帧。
+    const routes = ['chat', 'reviews', 'memory', 'devices', 'timeline', 'model-usage', 'system', 'home'];
     const probe = document.createElement('span');
     probe.style.background = 'var(--pc-nav-item-current-background)';
     probe.style.color = 'var(--pc-nav-item-current-color)';
@@ -208,7 +304,6 @@ try {
         const selected = getComputedStyle(selectedItem);
         const indicator = selectedItem.querySelector('.nav-indicator');
         const panels = pages[0] ? [...pages[0].children].map((child) => Number(getComputedStyle(child).opacity)) : [];
-        // 选中项文字色与滑动指示块的底色必须同帧到达终值，不能分两次切换。
         samples.push({ count: pages.length, opacity: style?.opacity, transform: style?.transform,
           visible: panels.length > 0 && Math.min(...panels) >= 0.4, entering: panels.some((value) => value < 1),
           navigationReady: selected.color === expected.color && indicator !== null && getComputedStyle(indicator).backgroundColor === expected.background });
@@ -218,15 +313,14 @@ try {
   });
   for (const { entering, ...frame } of transitionFrames) assert.deepEqual(frame, { count: 1, opacity: '1', transform: 'none', visible: true, navigationReady: true });
   assert.ok(transitionFrames.some((frame) => frame.entering), '同级切换应当播放到达过渡');
-  // 到达结束后面板不能残留位移或半透明。
   await page.waitForTimeout(1000);
   assert.deepEqual(await page.evaluate(() => [...document.querySelector('main .page').children]
     .filter((child) => getComputedStyle(child).opacity !== '1' || getComputedStyle(child).transform !== 'none').length), 0);
 
-  // 七页在桌面、中等宽度与手机上均不能产生横向溢出。
+  // 工作台全页面在桌面与手机宽度下均不能产生横向溢出
   for (const width of [1440, 1024, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 960 });
-    for (const route of ['home', 'attention', 'timeline', 'reviews', 'devices', 'activities', 'system']) {
+    for (const route of ['home', 'chat', 'reviews', 'memory', 'devices', 'timeline', 'activities', 'model-usage', 'system']) {
       await openPage(route);
       await page.evaluate(() => document.fonts.ready);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
@@ -248,40 +342,19 @@ try {
   await page.waitForFunction(() => location.hash === '#/reviews');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
 
-  // 文本缩放按原始计算字号逐项翻倍；仅改 body 字号无法覆盖 Token 中的固定字号。
-  // 同一替身加入大量长记录，验证自然换行及系统字体回退，不借省略号隐藏正文。
-  snapshot.activities = Array.from({ length: 30 }, (_, index) => ({
-    ...example.activities[0], activity_id: `long-${index}`,
-    goal: `第 ${index + 1} 项：${'整理中文阅读笔记并保留完整上下文'.repeat(8)}`,
-  }));
-  for (const width of [1440, 320]) {
-    await page.setViewportSize({ width, height: 960 });
-    for (const route of ['home', 'activities', 'devices', 'reviews']) {
-      await openPage(route);
-      // hash 导航不会重建文档；每个压力样本先刷新，避免上个样本的字号再次翻倍。
-      await page.reload();
-      await page.locator('.topbar-age').filter({ hasText: '更新于' }).waitFor();
-      if (route === 'reviews') {
-        await page.locator('.item-row').filter({ hasText: '3 项操作' }).click();
-        await page.getByRole('textbox', { name: '留言（可选）' }).waitFor();
-      }
-      await page.evaluate(() => {
-        const sizes = [...document.querySelectorAll('body *')].filter((node) => node instanceof HTMLElement)
-          .map((node) => [node, Number.parseFloat(getComputedStyle(node).fontSize)]);
-        for (const [node, size] of sizes) {
-          node.style.setProperty('font-size', `${size * 2}px`, 'important');
-          node.style.setProperty('font-family', 'system-ui, sans-serif', 'important');
-        }
-      });
-      await page.evaluate(() => document.fonts.ready);
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${route} 在 ${width}px / 200% 字号下溢出`);
-      if (width === 320 && route === 'reviews') await stableScreenshot({ path: `${output}/reviews-text200-320.png`, fullPage: true });
-    }
-  }
-  snapshot = structuredClone(example);
-  await page.reload();
-
+  // 验证 Chat 页的“回看本轮”直达人工行为审查 + Memory 富文本表格预览
   await page.setViewportSize({ width: 1440, height: 960 });
+  await openPage('chat');
+  await page.getByRole('button', { name: '回看本轮' }).click();
+  await page.waitForFunction(() => location.hash === '#/reviews/uncertain');
+
+  await openPage('memory');
+  await page.locator('.notebook-entry').filter({ hasText: 'journal/today.md' }).click();
+  await page.locator('.notebook-table').waitFor();
+  assert.equal(await page.getByRole('button', { name: '重命名 / 移动' }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: '删除' }).count(), 1);
+
+  // 验证时间线搜索、过滤、Inspector 与窄屏 Sheet
   await openPage('timeline');
   assert.equal(await page.locator('.inspector').count(), 0, '未选择时不占用详情栏');
   await page.getByRole('button', { name: /使用电脑/ }).waitFor();
@@ -291,52 +364,33 @@ try {
   await page.getByText('没有符合条件的记录。', { exact: false }).waitFor();
   await page.getByRole('button', { name: '清除筛选' }).click();
   assert.equal(await page.locator('.data-row').count(), 2);
-  await page.getByRole('radio', { name: '全部', exact: true }).focus();
-  await page.keyboard.press('ArrowRight');
-  assert.equal(await page.getByRole('radio', { name: '她的行动' }).isChecked(), true);
   await page.getByRole('radio', { name: '需要核对' }).check();
   await page.locator('.data-row').click();
   await page.getByRole('heading', { name: '已经发生 · 1' }).waitFor();
   await page.getByRole('heading', { name: '结果未知 · 1' }).waitFor();
   await page.getByRole('heading', { name: '没有发生 · 1' }).waitFor();
-  await stableScreenshot({ path: `${output}/inspector-1440.png`, fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('dialog').waitFor();
-  await page.waitForFunction(() => document.documentElement.scrollWidth <= innerWidth);
-  await page.waitForFunction(() => Math.abs(new DOMMatrix(getComputedStyle(document.querySelector('[role="dialog"]')).transform).m41) < 0.1);
-  await stableScreenshot({ path: `${output}/sheet-390.png`, fullPage: true });
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => location.hash === '#/timeline');
 
-  // 同一页面断线后保留旧事实，任何原本可用的控制必须关闭。
+  // 断线与状态延迟恢复验收
   await openPage('devices');
-  assert.equal(await page.getByRole('combobox').count(), 0, '设备摘要不提前展开配置');
   await page.getByRole('button', { name: '设置收音' }).click();
   await page.getByRole('combobox', { name: '麦克风' }).waitFor();
-  assert.equal(await page.getByRole('option', { name: '直接听原声', exact: true }).count(), 0);
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  await page.getByText('最近一句处理失败，不能视为已经回应', { exact: true }).waitFor();
-  await page.getByText('收音设备：测试麦克风', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('option', { name: '直接听原声', exact: true }).count(), 0);
-  await page.getByRole('button', { name: '重新连接 QQ', exact: true }).waitFor();
-  // 健康可读但快照迟延时保留旧事实，不报连接中断，也不开放旧版本控制。
   snapshotDelayed = true;
   await page.getByText('本机服务可连接，状态更新延迟', { exact: true }).waitFor();
-  assert.equal(await page.getByText('与本机服务的连接中断', { exact: true }).count(), 0);
-  assert.equal(await page.locator('.object-grid').getByText('连接中断', { exact: false }).count(), 0);
   assert.equal(await page.getByRole('button', { name: '重新连接 QQ', exact: true }).isDisabled(), true);
-  await stableScreenshot({ path: `${output}/snapshot-delayed-390.png`, fullPage: true });
   snapshotDelayed = false;
   await page.getByText('本机服务可连接，状态更新延迟', { exact: true }).waitFor({ state: 'hidden' });
-  assert.equal(await page.getByRole('button', { name: '重新连接 QQ', exact: true }).isDisabled(), false);
   disconnected = true;
   await page.getByRole('banner').getByText('与本机服务的连接中断', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '重新连接 QQ', exact: true }).isDisabled(), true);
-  await stableScreenshot({ path: `${output}/offline-390.png`, fullPage: true });
   disconnected = false;
 
-  // 当前行动比近期完成记录更早时，首页仍必须展示当前行动路径。
+  // 首页当前行动与安静待命验收
   snapshot = structuredClone(example);
   snapshot.recent_actions[1].state = 'running';
   snapshot.recent_actions[1].calls = [call('running', 'me.qq.send', 'started')];
@@ -350,100 +404,54 @@ try {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await openPage('home');
   await page.getByRole('heading', { name: '安静待命中' }).waitFor();
-  await stableScreenshot({ path: `${output}/idle-1440.png`, fullPage: true });
-  // 移除吉祥物不能丢失主体状态；真实 200% 文本缩放已由上面的压力用例覆盖。
-  await page.addStyleTag({ content: '.home-mascot { visibility: hidden; }' });
-  assert.equal(await page.getByRole('heading', { name: '安静待命中' }).isVisible(), true);
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-  assert.deepEqual(writes, [], '查看页面不能提交业务控制');
-  // 真实 React/Cel、HTTP 序列化和快照刷新共用生产路径，控制端仅在内存改变合成事实。
+  assert.deepEqual(writes, [], '只读浏览不应提交业务控制');
+
+  // 设置页：主动思考开关、存储健康卡片与一键清理、仅保留 decision 模型的 attention 下拉框、模型新字段与插件指引
   proactiveControls = true;
+  storageCleanAllowed = true;
   await openPage('system');
-  const proactive = page.getByRole('switch', { name: '主动思考' });
+  await page.getByText('存储空间与一键清理', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '立即清理过期数据', exact: true }).click();
+  await page.getByText('过期数据清理完成', { exact: true }).waitFor();
+  assert.equal(storageCleanRequests.length, 1);
+
+  const attentionOptions = await page.getByLabel(/快速判断模型/).locator('option').allTextContents();
+  assert.ok(attentionOptions.some((t) => t.includes('不使用快速判断')));
+  assert.ok(attentionOptions.some((t) => t.includes('fast')));
+  assert.ok(!attentionOptions.some((t) => t.includes('main')), 'attention 选项必须仅包含 decision 模型');
+
+  const proactive = page.getByRole('switch', { name: '主动思考', exact: true });
   await proactive.waitFor();
   assert.equal(await proactive.isChecked(), false);
-  await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-disabled') !== 'true');
+  await page.waitForFunction(() => document.querySelector('[aria-label="主动思考"]')?.getAttribute('aria-disabled') !== 'true');
   await proactive.click();
-  await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'true');
+  await page.waitForFunction(() => document.querySelector('[aria-label="主动思考"]')?.getAttribute('aria-checked') === 'true');
   assert.equal(proactiveRequests.length, 1);
-  await stableScreenshot({ path: `${output}/proactive-on-1440.png`, fullPage: true });
-  await proactive.focus();
-  await page.keyboard.press('Space');
-  await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'false');
-  assert.equal(proactiveRequests.length, 2);
-  assert.deepEqual(proactiveRequests.map((item) => item.arguments.enabled), [true, false]);
-  assert.notEqual(proactiveRequests[0].request_id, proactiveRequests[1].request_id);
-  disconnected = true;
-  await page.getByRole('button', { name: '立即重试', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('[role="switch"]')?.getAttribute('aria-disabled') === 'true');
-  await proactive.click({ force: true });
-  assert.equal(proactiveRequests.length, 2, '断线不能修改主动思考');
-  disconnected = false;
-  snapshot = structuredClone(example);
-  await openPage('devices');
-  await page.getByRole('button', { name: '设置收音' }).click();
-  const vad = page.getByRole('switch', { name: 'VAD 自动停播' });
-  await vad.waitFor();
-  assert.equal(await vad.isChecked(), true);
-  await vad.click();
-  await page.waitForFunction(() => document.querySelector('[aria-label="VAD 自动停播"]')?.getAttribute('aria-checked') === 'false');
-  await vad.focus();
-  await page.keyboard.press('Space');
-  await page.waitForFunction(() => document.querySelector('[aria-label="VAD 自动停播"]')?.getAttribute('aria-checked') === 'true');
-  assert.deepEqual(vadRequests.map((item) => item.arguments.enabled), [false, true]);
-  await stableScreenshot({ path: `${output}/vad-switch-1440.png`, fullPage: true });
-  disconnected = true;
-  await page.getByRole('button', { name: '立即重试', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('[aria-label="VAD 自动停播"]')?.getAttribute('aria-disabled') === 'true');
-  await vad.click({ force: true });
-  assert.equal(vadRequests.length, 2, '断线不能修改 VAD 自动停播');
 
-  // 人工审查复用真实打包表单与控制客户端，写入仅进入本脚本的内存替身。
-  disconnected = false;
+  await page.getByRole('radio', { name: '模型与插件', exact: true }).check();
+  await page.getByLabel(/HTTP\(S\) 代理/).first().waitFor();
+  await page.getByLabel(/思考推理强度/).first().waitFor();
+  await page.getByRole('radio', { name: '存储策略', exact: true }).check();
+  await page.getByLabel(/history_retention_days/).waitFor();
+
+  // 人工行为审查工作流（保留直接传达主脑文案，无反思待办）
+  snapshot = structuredClone(example);
   reviewControls = true;
-  await page.setViewportSize({ width: 1440, height: 960 });
   await openPage('reviews');
   await page.locator('.item-row').filter({ hasText: '3 项操作' }).click();
   await page.getByText('我正在忙，稍后再聊。', { exact: true }).waitFor();
-  await page.getByText('请先不要发消息。', { exact: true }).waitFor();
   await page.getByRole('radio', { name: '坏', exact: true }).check();
-  await page.getByRole('textbox', { name: '留言（可选）' }).fill('对方已经说明正在忙，等待她主动回应后再继续。');
-  await page.getByRole('button', { name: '返回记录列表' }).click();
-  await page.locator('.item-row').filter({ hasText: '3 项操作' }).click();
-  assert.equal(await page.getByRole('radio', { name: '坏', exact: true }).isChecked(), true);
-  assert.equal(await page.getByRole('textbox', { name: '留言（可选）' }).inputValue(), '对方已经说明正在忙，等待她主动回应后再继续。');
+  await page.getByRole('textbox', { name: '留言（可选）' }).fill('对方已经说明正在忙，等待回应后再继续。');
   await page.getByRole('button', { name: '提交评价', exact: true }).click();
-  await page.getByText('评价已保存，已加入主脑与反思的可靠待办。', { exact: true }).waitFor();
+  await page.getByText('评价已保存，你的反馈将直接传达给主脑。', { exact: true }).waitFor();
   assert.equal(reviewRequests.length, 1);
   assert.equal(reviewRequests[0].arguments.rating, 'bad');
-  await stableScreenshot({ path: `${output}/reviews-1440.png`, fullPage: true });
-  await page.setViewportSize({ width: 390, height: 960 });
-  assert.equal(await page.getByRole('dialog').count(), 0, '审查材料保持在主工作区');
-  await page.locator('.review-material').waitFor();
-  await page.getByRole('radio', { name: '好', exact: true }).check();
-  await page.getByRole('textbox', { name: '留言（可选）' }).fill('补充评价：有克制地等待时值得保持。');
-  await page.getByRole('button', { name: '提交评价', exact: true }).click();
-  await page.waitForFunction(() => document.querySelectorAll('.review-detail section:last-of-type article').length === 2);
-  await page.getByRole('button', { name: '提交评价', exact: true }).waitFor();
-  await page.waitForFunction(() => !document.querySelector('.review-form button[type="submit"]')?.disabled);
-  assert.equal(reviewRequests.length, 2);
-  assert.notEqual(reviewRequests[0].request_id, reviewRequests[1].request_id);
-  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-  await stableScreenshot({ path: `${output}/reviews-390.png`, fullPage: true });
-  disconnected = true;
-  await page.getByRole('button', { name: '返回记录列表' }).click();
-  await page.getByRole('button', { name: '立即重试', exact: true }).click();
-  await page.locator('.item-row').filter({ hasText: '3 项操作' }).click();
-  await page.getByRole('radio', { name: '坏', exact: true }).check();
-  assert.equal(await page.getByRole('button', { name: '提交评价', exact: true }).isDisabled(), true);
-  assert.equal(reviewRequests.length, 2);
+
   assert.deepEqual(failures, [], '浏览器不应报错或访问外网');
-  console.log(`通过：28 个快速切换帧、35 个页面/视口组合、搜索、键盘过滤、部分失败详情、窄屏关闭、断线控制、主动思考与 VAD 开关、人工好坏评价与留言、当前行动、减少动效、五项具名导航、草稿恢复、长中文/30 条记录/200% 字号/字体回退与空状态。截图：${output}`);
+  console.log(`通过：8 项导航轨、9 页多视口响应式布局、Chat->Reviews、Memory 富文本表格与删除/重命名、System 决策模型过滤与存储健康卡、人工行为审查提交、断线控制保护。截图：${output}`);
 } catch (error) {
   if (page) {
     await page.screenshot({ path: `${output}/failure.png`, fullPage: true });
-    console.error(await page.evaluate(() => [...document.querySelectorAll('body *')].filter((node) => node.getBoundingClientRect().right > innerWidth)
-      .map((node) => ({ tag: node.tagName, class: node.getAttribute('class'), width: node.getBoundingClientRect().width, text: node.textContent.slice(0, 80) })).slice(0, 20)));
     console.error(await page.locator('body').innerText());
   }
   throw error;

@@ -29,7 +29,7 @@ from purrcept_engine.domain.activities.models import (
 from purrcept_engine.domain.context.maintenance import freeze_summary_source
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot, WakeupPlan
 from purrcept_engine.infrastructure.sqlite import queue as sqlite_queue
-from purrcept_engine.infrastructure.sqlite import store_sessions
+from purrcept_engine.infrastructure.sqlite import store as store_module
 from purrcept_engine.infrastructure.sqlite.schema import initialize
 from purrcept_engine.infrastructure.sqlite.store import Store
 
@@ -179,7 +179,7 @@ async def test_unknown_protection_expires_without_changing_receipt(
         )
         assert call.finished_at is not None
         now = call.finished_at + 59.0
-        monkeypatch.setattr(store_sessions, "time", SimpleNamespace(time=lambda: now))
+        monkeypatch.setattr(store_module, "time", SimpleNamespace(time=lambda: now))
         assert await store.protected_input_ids(("input-0",)) == {"input-0"}
         calls = (await store.subject_work())["calls"]
         assert isinstance(calls, list) and len(calls) == 1
@@ -223,8 +223,7 @@ async def test_unknown_protection_expires_without_changing_receipt(
                 text="original",
                 source_json="{}",
                 occurred_at=0.0,
-            ),
-            needs_reflection=False,
+            )
         )
         await store.evidence.plan_wakeup(
             WakeupPlan(id="pending", due=now + 3600, reason="后续核对", evidence="input-0")

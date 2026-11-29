@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from test_computer import Inputs, OfflineDriver
 
 from purrcept_engine import EngineConfig, EngineHost
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.inputs.models import InputSource
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system import CapabilityInputError
@@ -281,7 +281,7 @@ def _host(tmp_path: Path) -> EngineHost:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "test", "reflection": "test"},
+            "subject": {"foreground": "test"},
             "plugins": [{"instance_id": "computer", "entry": "computer-fixture"}],
         },
         base_dir=tmp_path,

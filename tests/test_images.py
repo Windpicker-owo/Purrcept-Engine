@@ -20,8 +20,8 @@ import pytest_asyncio
 from PIL import Image
 from purrcept_core.models import ImageBlock, ImageBytes
 
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.config import ExecutionSettings
-from purrcept_engine.app.evidence import EvidenceAccess
 from purrcept_engine.domain.context.materials import media_blocks
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration

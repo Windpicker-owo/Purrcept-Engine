@@ -1,68 +1,84 @@
 # ============================================================================
-# Purrcept Engine 配置文件模板 (purrcept.toml)
+# Purrcept Engine 配置文件模板 (purrcept.toml, schema_version = 2)
 #
-# 三步快速跑通：
-#   1. 修改下方 [models.main] 的 api_base、model 与 api_key
-#      - 支持读取环境变量，例如：api_key = "${OPENAI_API_KEY}"
-#      - 本机或局域网免密服务（如 Ollama / vLLM / LM Studio）可将 api_key 留空 ""
+# 新手 1 分钟上手（三步跑通）：
+#   1. 填写下方 [models.main] 的 model、api_base 与 api_key（云端填 "${OPENAI_API_KEY}"，
+#      本机/局域网 Ollama、vLLM、LM Studio 可直接留空 ""）
 #   2. 校验配置：uv run purrcept-engine check
 #   3. 启动运行：uv run purrcept-engine run
 #
-# 查看全部内置插件字段说明：uv run purrcept-engine plugins
+# 常用命令：
+#   - 交互式初始化向导：uv run purrcept-engine init
+#   - 旧配置平滑升级：  uv run purrcept-engine migrate
+#   - 查看全部内置插件：uv run purrcept-engine plugins
+#
+# 环境变量插值：
+#   所有字符串均支持 "${ENV_VAR}" 与 "${ENV_VAR:-默认值}"（字面量 "$" 写作 "$$"）。
 # ============================================================================
 
-# 开启终端对话输入：启动后直接在终端打字回车即可作为刺激发给主体。
-# 注意：主体的内部思考文字不会自动打印为回复，她通过调用 me.console.output 主动说话。
+# ============================================================================
+# 第一层：最小必填区（只填这一段即可跑通终端对话）
+# ============================================================================
+
+# [必填] 配置文件结构版本号；引擎升级时通过 `purrcept-engine migrate` 自动备份迁移
+schema_version = 2
+
+# [可选，默认 true] 开启终端对话输入：启动后直接在终端输入回车即可与主体交流
+# 说明：主体的内部思考不会自动打印为回复，她会通过显式调用 `me.console.output(...)` 发言
 console = true
 
-[host]
-# 运行数据、SQLite 数据库与日志目录（相对本配置文件所在目录解析）
-data_dir = ".purrcept-engine"
-
-[web]
-# 安装 Web 面板依赖（uv sync --extra web）后改为 true，启动会输出 http://127.0.0.1:8765 访问地址
-enabled = false
-port = 8765
-
-[logging]
-# 终端与文件日志级别：DEBUG / INFO / WARNING / ERROR（也可在启动时加 --debug 临时开启）
-level = "INFO"
-
-# ----------------------------------------------------------------------------
-# 1. 模型连接配置
-#    只需配置一个 OpenAI 兼容生成模型即可同时驱动主脑、反思与注意判断。
-# ----------------------------------------------------------------------------
+# --- 主对话模型（生成模型） ---
 [models.main]
-# 模型名称须保留 "openai/" 协议前缀，后接服务端真实的模型 ID
-# 例如："openai/deepseek-chat"、"openai/qwen-plus"、"openai/gpt-4o"、"openai/qwen2.5:14b"
+# [必填] 模型名称，OpenAI 兼容接口请保留 "openai/" 前缀，后接服务商真实的模型 ID
+# 示例：
+#   - DeepSeek:   "openai/deepseek-chat"
+#   - OpenAI:     "openai/gpt-4.1"
+#   - OpenRouter: "openai/anthropic/claude-sonnet-4"
+#   - 本地 Ollama: "openai/qwen2.5:14b"
 model = "openai/replace-with-your-model"
 
-# OpenAI 兼容接口地址（通常以 /v1 结尾；Ollama 本地默认填 "http://127.0.0.1:11434/v1"）
+# [可选，云端中转或本地服务建议填写] OpenAI 兼容接口基址（通常以 /v1 结尾）
+# 示例：
+#   - DeepSeek:   "https://api.deepseek.com/v1"
+#   - OpenAI:     "https://api.openai.com/v1"
+#   - OpenRouter: "https://openrouter.ai/api/v1"
+#   - 本地 Ollama: "http://127.0.0.1:11434/v1"
 api_base = "http://127.0.0.1:11434/v1"
 
-# 接口凭据：云端服务可填 "${OPENAI_API_KEY}" 或明文密钥；本机/局域网免密服务可直接留空 ""
+# [远程必填 / 本机局域网可留空 ""] 接口密钥，推荐使用环境变量避免明文入库
+# 示例："${DEEPSEEK_API_KEY}" / "${OPENAI_API_KEY}" / ""（本机免密）
 api_key = ""
 
-# 模型实际上下文窗口与单次最大输出 Token 数（须满足 max_output_tokens < context_window）
+# [可选，默认 64000 / 4096] 上下文窗口与单次最大输出 Token 数（须满足 max_output_tokens < context_window）
 context_window = 64000
 max_output_tokens = 4096
 
-# 可选思考强度，取值由所用模型支持的档位决定。省略时使用服务商默认值。
-# reasoning_effort = "high"
-
-# 模型原生支持的多模态输入类型：默认 ["text"]，按服务端能力可加 "image"、"audio"
+# [可选，默认 ["text"]] 模型原生支持的多模态输入类型，按模型能力可填写 ["text", "image", "audio", "video"]
 supports_contents = ["text"]
 
-# ----------------------------------------------------------------------------
-# 2. 主体与角色设定
-# ----------------------------------------------------------------------------
+# [可选，默认不传] 推理模型的思考强度（例如 "low" / "medium" / "high"，视服务商支持而定）
+# reasoning_effort = "high"
+
+# [可选，默认不设限] 若服务商限制单次最大输入 Token 数，可在此单独指定
+# input_limit = 64000
+
+# [可选，默认直连] 仅在需要经本机代理访问该模型时填写 HTTP(S) 代理地址
+# proxy = "http://127.0.0.1:7890"
+
+# --- 主体绑定与基础行为 ---
 [subject]
-foreground = "main"          # 主脑连续对话与行动使用的模型名
-reflection = "main"          # 后台行为复盘使用的模型名（省略时默认同 foreground）
-attention = "main"           # 收件箱注意评估使用的模型名（设为单模型即可开箱即用）
-proactive_thinking = false   # 空闲满 proactive_idle_seconds 秒后是否主动唤醒思考一次（会消耗 Token）
+# [必填] 主脑连续思考与行动所使用的生成模型名（引用上方 [models.<名称>]）
+foreground = "main"
+
+# [可选，默认省略] 专用快速注意判断模型名（仅接受下方 kind = "decision" 的模型，如 JEV）
+# 省略时所有入站消息直接唤醒主脑，零额外模型成本；如需高频消息预筛选再取消注释：
+# attention = "attention"
+
+# [可选，默认 false / 300.0] 空闲满指定秒数后是否主动唤醒思考一次（开启后会按间隔消耗 Token）
+proactive_thinking = false
 proactive_idle_seconds = 300.0
 
+# --- 角色身份设定（全部可选，留空字符串视为未设置） ---
 [subject.character]
 name = "小咕"
 one_line = "住在你电脑里的连续在线 AI 伙伴。"
@@ -73,152 +89,220 @@ notes = ""
 
 
 # ============================================================================
-# 3. 常用内置插件示例（按需取消注释即可启用，无需改动文件顶部）
-#    随时可运行 `uv run purrcept-engine plugins <插件名>` 查看完整字段与默认值
+# 第二层：常用功能、Web 工作台、可选专用判断模型与全部 13 个内置插件
 # ============================================================================
 
-# --- [插件 1] Notebook：随身日记、长期记忆与技能目录（强烈推荐开启） ---
+[host]
+# [可选，默认 ".purrcept-engine"] SQLite 状态库、媒体缓存与运行日志目录（相对本配置文件目录）
+data_dir = ".purrcept-engine"
+# [可选，默认 30.0] 收到退出信号后等待后台任务优雅收尾的秒数
+# close_seconds = 30.0
+
+[web]
+# [可选，默认 false] 开启本机 Web 管理与聊天调试后台（需安装 web 依赖：uv sync --extra web）
+enabled = false
+# [可选，默认 8765] 仅监听本机 127.0.0.1 的端口；设为 0 表示由系统分配空闲端口
+port = 8765
+
+[logging]
+# [可选，默认 "INFO"] 日志级别：DEBUG / INFO / WARNING / ERROR（启动时也可加 --debug 临时开启）
+level = "INFO"
+# [可选，默认 7 / 10485760 / 7] 文件日志留存天数、单文件上限（字节）与最多保留份数
+# retention_days = 7
+# max_bytes = 10485760
+# max_files = 7
+
+# --- [可选] 专用快速注意判断模型（仅支持 kind = "decision"，例如 JEV） ---
+# 用途：在 QQ 群聊、高频提醒等场景下，先用极低延迟决策模型判断是否需要唤醒主脑。
+# 启用方式：取消下方 [models.attention] 注释，并在上方 [subject] 中取消注释 `attention = "attention"`。
+# [models.attention]
+# kind = "decision"                         # [必填] 声明为专用决策模型
+# model = "openrouter/typesafe/jev-1.13"    # 示例："eu_jev/..."、"openrouter/typesafe/jev-1.13"、"openai/jev-local"
+# api_base = "https://openrouter.ai/api"    # [可选] 自定义网关或本地 JEV 服务地址（如 "http://127.0.0.1:8080/v1"）
+# api_key = "${OPENROUTER_API_KEY}"         # 本机免密 JEV 服务可留空 ""
+# input_limit = 12000                       # [可选，默认 12000] 单次判断上下文输入上限
+# supports_contents = ["text", "image"]     # [可选，默认 ["text", "image"]] 决策模型仅支持 text 与 image
+
+
+# ----------------------------------------------------------------------------
+# 内置插件目录（共 13 个，按需取消注释即可启用）
+# 说明：共享贴纸库 me.stickers 由宿主默认提供，无需配置插件；QQ 与手机聊天共用。
+# 随时可运行 `uv run purrcept-engine plugins <插件名>` 查看完整字段说明。
+# ----------------------------------------------------------------------------
+
+# --- [插件 1/13] Notebook：随身笔记、长期记忆与技能目录（强烈推荐开启） ---
 # [[plugins]]
-# instance_id = "notebook"
-# entry = "notebook"
-# enabled = true
+# instance_id = "notebook"                  # [必填] 实例唯一 ID
+# entry = "notebook"                        # [必填] 内置插件入口名
+# enabled = true                            # [可选，默认 true] 是否启用
 # [plugins.config]
-# notebook_dir = "notes"       # 笔记存放目录（相对本配置文件目录）
-# skills_dir = "skills"        # 技能目录（相对 notebook_dir，即 notes/skills）
-# seed_examples = true         # 首次启动写入示例笔记与睡眠技能说明
-# # 可选：后台自动将零散笔记整理为专题记忆页
+# notebook_dir = "notes"                    # [必填] 笔记根目录（相对本配置文件目录）
+# skills_dir = "skills"                     # [可选，默认 ""] 技能目录（相对 notebook_dir，常用 "skills"）
+# seed_examples = true                      # [可选，默认 true] 首次启动写入示例日记与技能说明
+# # [可选] 后台自动增量记忆整理（使用 9 个增量 CRUD 工具维护 notes/memory/ 下的专题记忆页）
 # # [plugins.config.consolidation]
-# # enabled = true
-# # model = "main"
-# # 可选：接入 Embedding 模型开启语义 + 关键词混合检索（不配则使用内置 FTS5 关键词检索）
+# # enabled = true                          # 开启自动整理
+# # model = "main"                          # 引用上方已声明的生成模型名
+# # batch_seconds = 300.0                   # 距离上次笔记变动满多少秒触发整理（默认 300）
+# # batch_changes = 8                       # 累计改动满多少次立即触发整理（默认 8）
+# # max_rounds = 10                         # 单次整理最大工具迭代轮数（默认 10）
+# # [可选] 接入 Embedding 模型开启语义 + 关键词混合检索（不配则使用内置 FTS5 关键词检索）
 # # [plugins.config.embedding]
 # # model = "openai/text-embedding-3-small"
 # # model_id = "embedding-v1"
 # # api_base = "https://api.openai.com/v1"
 # # api_key = "${OPENAI_API_KEY}"
 
-# --- [插件 2] Clock：读取当前时间与设置单次/每日闹钟（Windows 需 uv sync --extra time） ---
+# --- [插件 2/13] Clock：世界时钟与单次/每日定时闹钟（开箱即用，Windows 时区数据已内置） ---
 # [[plugins]]
 # instance_id = "clock"
 # entry = "clock"
 # [plugins.config]
-# timezone = "Asia/Shanghai"
+# timezone = "Asia/Shanghai"                # [可选，默认 "Asia/Shanghai"] IANA 时区名
+# label = "世界时钟"                         # [可选，默认 "世界时钟"] 展示名称
 
-# --- [插件 3] Bed：自主睡眠与起床状态管理（入睡后普通消息只记历史不吵醒） ---
+# --- [插件 3/13] Bed：自主睡眠与起床管理（入睡后普通消息只记历史不吵醒） ---
 # [[plugins]]
 # instance_id = "bed"
 # entry = "bed"
 
-# --- [插件 4] QQ：通过 OneBot v11 WebSocket 收发消息与图片（需 uv sync --extra qq） ---
+# --- [插件 4/13] Subagent：后台子代理（将调研、草稿或长任务委托给后台活动执行） ---
+# [[plugins]]
+# instance_id = "subagent"
+# entry = "subagent"
+# [plugins.config]
+# model = "main"                            # [推荐显式指定] 引用上方已声明的生成模型名（如 "main"）
+# max_steps = 12                            # [可选，默认 12] 单项活动最大推理步数
+# step_timeout_seconds = 45.0               # [可选，默认 45.0] 单步最大耗时秒数
+
+# --- [插件 5/13] QQ：OneBot v11 WebSocket 私聊/群聊/空间接入（需 uv sync --extra qq） ---
 # [[plugins]]
 # instance_id = "qq"
 # entry = "qq"
 # [plugins.config]
-# mode = "reverse"             # reverse=反向 WS 监听；direct=正向连接 OneBot 端
-# host = "127.0.0.1"
-# port = 8095
-# access_token = "${ONEBOT_ACCESS_TOKEN:-}"
-# private_list_type = "whitelist"
-# private_list = ["123456789"] # 替换为允许接收私聊的 QQ 号
-# group_list_type = "whitelist"
-# group_list = []              # 替换为允许接收消息的 QQ 群号
+# mode = "reverse"                          # [可选，默认 "reverse"] reverse=反向 WS 监听；direct=正向连接
+# host = "127.0.0.1"                        # [可选，默认 "127.0.0.1"] 监听或连接主机
+# port = 8095                               # [可选，默认 8095] WebSocket 端口
+# access_token = "${ONEBOT_ACCESS_TOKEN:-}" # [可选] OneBot 鉴权 Token，免密可留空
+# private_list_type = "whitelist"           # [可选] 私聊过滤模式："whitelist" 或 "blacklist"
+# private_list = ["123456789"]              # 替换为允许私聊的 QQ 号数组
+# group_list_type = "whitelist"             # [可选] 群聊过滤模式："whitelist" 或 "blacklist"
+# group_list = []                           # 替换为允许接收消息的 QQ 群号数组
 
-# --- [插件 5] Computer：观察宿主电脑窗口、截图与运行 PowerShell 命令 ---
+# --- [插件 6/13] Phone：Purrcept Go 安卓协同客户端（需 uv sync --extra phone，推荐用 `purrcept-phone` 配置） ---
+# [[plugins]]
+# instance_id = "phone"
+# entry = "phone"
+# [plugins.config]
+# listen_host = "0.0.0.0"                   # [可选，默认 "127.0.0.1"] 手机接入监听地址
+# port = 8766                               # [可选，默认 8766] HTTPS/WSS 端口（勿与 web.port 冲突）
+# public_url = "https://192.168.1.100:8766" # [必填] 手机可访问到的电脑 HTTPS 根地址
+# certificate = ".purrcept/phone/phone-cert.pem" # [必填] TLS 证书路径
+# private_key = ".purrcept/phone/phone-key.pem"  # [必填] TLS 私钥路径
+
+# --- [插件 7/13] Computer：宿主电脑前台窗口感知、截屏与受控 PowerShell ---
 # [[plugins]]
 # instance_id = "computer"
 # entry = "computer"
 
-# --- [插件 6] Browser：浏览器网页检索与阅读（需 uv sync --extra browser，依赖 computer 插件） ---
+# --- [插件 8/13] Browser：网页搜索与自动化阅读（需 uv sync --extra browser，依赖 computer 插件） ---
 # [[plugins]]
 # instance_id = "browser"
 # entry = "browser"
 # [plugins.config]
-# computer_id = "computer"
-# headless = true
-# channel = "chrome"
-# search_engine = "bing"       # 可选 "bing" 或 "duckduckgo"
+# computer_id = "computer"                  # [可选，默认 "computer"] 挂载目标 Computer 实例 ID
+# headless = true                           # [可选，默认 true] 是否无头后台运行
+# channel = "chrome"                        # [可选，默认 "chrome"] 浏览器渠道（如 "chrome" / "msedge"）
+# search_engine = "bing"                    # [可选，默认 "bing"] 搜索解析引擎："bing" 或 "duckduckgo"
 
-# --- [插件 7] Meme：中文热梗检索与每日新梗推送（Windows 非 UTC 需 uv sync --extra time） ---
+# --- [插件 9/13] Meme：中文热梗百科检索与每日新梗日报（依赖 computer 插件） ---
 # [[plugins]]
 # instance_id = "meme"
 # entry = "meme"
 # [plugins.config]
 # computer_id = "computer"
-# daily_enabled = true
-# daily_at = "09:00"
-# timezone = "Asia/Shanghai"
+# daily_enabled = true                      # [可选，默认 true] 是否开启每日定时新梗推送
+# daily_at = "09:00"                        # [可选，默认 "09:00"] 每日推送时刻（HH:MM）
+# timezone = "Asia/Shanghai"                # [可选，默认 "Asia/Shanghai"] IANA 时区名
 
-# --- [插件 8] Microphone：TTS 语音合成与外放（需系统 PATH 已安装 ffmpeg 与 ffplay） ---
-# [[plugins]]
-# instance_id = "microphone"
-# entry = "microphone"
-# [plugins.config]
-# api_base = "https://fishaudio.org/api/open/v3"
-# api_key = "${FISHAUDIO_API_KEY:-}"
-# model = "fishaudio-s21pro-flash"
-# voice_id = "replace-with-voice-id"
-
-# --- [插件 9] Voice Input：本地麦克风 VAD 收音与语音识别（需 uv sync --extra voice-input） ---
-# [[plugins]]
-# instance_id = "voice_input"
-# entry = "voice_input"
-# [plugins.config]
-# asr_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
-# asr_api_key = "${DASHSCOPE_API_KEY:-}"
-# asr_model = "fun-asr-realtime"
-# vad_interrupt_enabled = true
-
-# 共享贴纸库 me.stickers 由宿主默认提供，无需配置插件；QQ 与手机聊天共用。
-# --- [插件 10] Live2D：连接本机 VTube Studio 驱动表情与姿态（需 uv sync --extra live2d） ---
-# [[plugins]]
-# instance_id = "live2d"
-# entry = "live2d"
-# [plugins.config]
-# vts_url = "ws://127.0.0.1:8001"
-# profile_path = ".purrcept/live2d/profile.json"
-
-# --- [插件 11] Phone：接入 Purrcept Go 安卓客户端（需 uv sync --extra phone，推荐用 purrcept-phone 向导配置） ---
-# [[plugins]]
-# instance_id = "phone"
-# entry = "phone"
-# [plugins.config]
-# listen_host = "0.0.0.0"
-# port = 8766
-# public_url = "https://192.168.1.100:8766"
-# certificate = ".purrcept/phone/phone-cert.pem"
-# private_key = ".purrcept/phone/phone-key.pem"
-
-
-# --- [插件 13] GPT Image：me.computer.gpt_image（依赖 computer 插件） ---
+# --- [插件 10/13] GPT Image：OpenAI 生图与图像编辑（依赖 computer 插件） ---
 # [[plugins]]
 # instance_id = "gpt_image"
 # entry = "gpt_image"
 # [plugins.config]
-# computer_id = "computer"
-# api_key = "${OPENAI_API_KEY}"
-# model = "gpt-image-2.6-flare"
+# computer_id = "computer"                  # [可选，默认 "computer"] 挂载目标 Computer 实例 ID
+# api_key = "${OPENAI_API_KEY}"             # [必填] 有 GPT Image 权限的 OpenAI API 密钥
+# model = "gpt-image-2.6-flare"             # [可选] 默认生图模型 ID
+
+# --- [插件 11/13] Microphone：TTS 语音合成与实时播报（需系统 PATH 已安装 ffmpeg 与 ffplay） ---
+# [[plugins]]
+# instance_id = "microphone"
+# entry = "microphone"
+# [plugins.config]
+# api_base = "https://fishaudio.org/api/open/v3" # [必填] TTS 服务地址
+# api_key = "${FISHAUDIO_API_KEY:-}"        # [必填/视服务而定] TTS 服务凭据
+# model = "fishaudio-s21pro-flash"          # [必填] TTS 模型名
+# voice_id = "replace-with-voice-id"        # [必填] 目标音色 ID
+
+# --- [插件 12/13] Voice Input：本地麦克风 VAD 收音与实时 ASR（需 uv sync --extra voice-input） ---
+# [[plugins]]
+# instance_id = "voice_input"
+# entry = "voice_input"
+# [plugins.config]
+# vad_model_path = ".purrcept/voice-input/silero_vad.onnx" # [可选] Silero VAD ONNX 模型文件路径
+# asr_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference" # [必填] 实时语音识别 WebSocket 地址
+# asr_api_key = "${DASHSCOPE_API_KEY:-}"    # [必填] ASR 接口密钥
+# asr_model = "fun-asr-realtime"            # [必填] 实时语音识别模型名
+# vad_interrupt_enabled = true              # [可选，默认 true] 检测到说话时是否打断正在播放的语音
+
+# --- [插件 13/13] Live2D：连接本机 VTube Studio 驱动表情与姿态（需 uv sync --extra live2d） ---
+# [[plugins]]
+# instance_id = "live2d"
+# entry = "live2d"
+# [plugins.config]
+# vts_url = "ws://127.0.0.1:8001"           # [可选，默认 "ws://127.0.0.1:8001"] 本机 VTube Studio 地址
+# profile_path = ".purrcept/live2d/profile.json" # [必填] 模型参数绑定与校准 JSON 路径
 
 
 # ============================================================================
-# 4. 高级调优与资源配额（均已内置合理默认值，日常使用无需取消注释）
+# 第三层：高级存储留存、上下文压缩与沙箱限额（均有合理默认值，日常无需取消注释）
 # ============================================================================
 
-# # 若你有独立的专用判断模型（如 OpenRouter Jev / TypeSafe），可单独声明并在 [subject] 中将 attention 指向 "attention"：
-# # [models.attention]
-# # kind = "decision"
-# # model = "openrouter/typesafe/jev-1.13"
-# # api_base = "https://openrouter.ai/api"
-# # api_key = "${OPENROUTER_API_KEY}"
-# # input_limit = 8192
+# --- 数据库留存与外置媒体自动清理（全部采用人类可读单位：天 / 小时 / MB / 分钟） ---
+# [storage]
+# history_retention_days = 60               # 对话与事件历史保留天数（默认 60 天）
+# evidence_ttl_hours = 24                   # 活动证据暂存保留时长（默认 24 小时）
+# evidence_max_mb = 32                      # 活动证据总容量上限（默认 32 MB）
+# media_retention_days = 14                 # 外置图片/视频等媒体保留天数（默认 14 天）
+# audio_retention_days = 3                  # 语音/音频附件保留天数（默认 3 天）
+# media_max_mb = 512                        # 外置媒体目录总容量上限（默认 512 MB）
+# debug_trace_max_count = 100               # 模型调试记录最多保留条数（默认 100 条；0 表示不保留）
+# debug_trace_max_mb = 32                   # 模型调试记录总容量上限（默认 32 MB）
+# debug_trace_ttl_hours = 48                # 模型调试记录保留时长（默认 48 小时）
+# maintenance_interval_minutes = 15         # 后台定期清理间隔（默认 15 分钟）
 
-# # [context]
-# # summary_trigger = 0.8        # 上下文占用达 80% 时触发旧轮次摘要压缩
-# # summary_target = 0.5         # 压缩目标比例
-# # protected_turns = 2          # 常规摘要保留最近轮数；容量告警无旧区间时可压缩已完成近期轮次
-# # media_cleanup_threshold_mb = 30 # 完整请求超过 30 MB 时批量清理历史媒体；含 base64，1 MB = 1,000,000 字节
-# # unknown_call_protection_seconds = 86400.0 # 未知回执仅在最近 24 小时自动保护整轮原文
+# --- 上下文摘要与媒体裁剪 ---
+# [context]
+# summary_trigger = 0.8                     # 上下文占用达 80% 时触发旧轮次摘要压缩
+# summary_target = 0.5                      # 摘要压缩目标占用比例（须小于 summary_trigger）
+# input_reserve_fraction = 0.1              # 为系统指令与下轮新刺激预留的窗口比例
+# protected_turns = 2                       # 常规摘要优先保护的最近轮次数量
+# media_cleanup_threshold_mb = 30           # 单次请求超过 30 MB 时自动清理历史媒体（1 MB = 1,000,000 字节）
+# unknown_call_protection_seconds = 86400.0 # 未知回执在最近 24 小时内保护整轮原文不被摘要合并
+# page_chars = 8000                         # 长文本分页读取时的单页字符上限
 
-# # [execution]
-# # action_seconds = 180.0       # 单次行动脚本最大执行秒数
-# # max_workers = 4              # 隔离 Worker 最大并发数
-# # worker_memory_bytes = 536870912
+# --- 后台持续目标（Activity）配额 ---
+# [activities]
+# max_active = 8                            # 同时活跃的后台活动上限
+# initial_seconds = 3600.0                  # 新建活动初始授予的运行时间额度（秒）
+# max_remaining_seconds = 3600.0            # 续期后的最大剩余时间上限（秒）
+# checkpoint_seconds = 5.0                  # 活动进度落盘间隔（秒）
+
+# --- 隔离行动 Worker 资源限额 ---
+# [execution]
+# action_seconds = 180.0                    # 单次行动代码最大执行秒数
+# max_workers = 4                           # 隔离 Worker 最大并发数
+# max_calls = 32                            # 单次行动允许的跨进程能力调用上限
+# worker_memory_bytes = 536870912           # 单个隔离 Worker 内存上限（默认 512 MiB）
+# pending_input_bytes = 268435456           # 待发送刺激队列字节上限（默认 256 MiB）
+# frame_bytes = 67108864                    # 单帧 IPC 消息字节上限（默认 64 MiB）

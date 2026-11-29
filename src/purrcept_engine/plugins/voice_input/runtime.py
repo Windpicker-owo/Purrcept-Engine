@@ -1,11 +1,4 @@
-"""拥有一次收音会话的设备、VAD、有限识别任务与发言接管顺序。
-
-起音只取得缓存名额，自动停播开启时持续人声正式入账后由宿主停音并通知主脑下一次思考，
-不取消当前生成；最终文字或原生音频使用同一发言关系。未接管 PCM 随取消释放，已接管
-事务不撤销。孤立采集缺口作废残句并重建 VAD，后续发言继续使用同一声卡
-会话。开始/停止及自动停播开关由明确能力控制，页面刷新和断线不改变资源寿命。
-收尾等待捕获驱动的归还明证与全部有限任务结束，再向宿主区分历史错误和未释放设备。
-"""
+"""本机收音运行时：串联音频采集、VAD 分段、流式识别/原声切片与顺序入账。"""
 
 from __future__ import annotations
 
@@ -77,13 +70,7 @@ class _Utterance:
 
 
 class VoiceInputRuntime:
-    """插件 build 创建的单循环所有者，输入端口只交接事实和查询处理状态。
-
-    control 串行开始/停止，delivery 固定发言入账顺序。最多保留配置数量
-    的未结束识别；没有每帧任务或无限候选。过载暂停整场采集，未完成发言
-    标为缺口。可恢复的 CaptureGap 只作废当前残句，已结束的前句和已入账
-    speech_started 仍保留；新检测器使用独立状态，不跨缺口继承循环记忆。
-    """
+    """管理本机收音会话生命周期、VAD 分段、有界并发识别与按序刺激提交。"""
 
     def __init__(
         self,
@@ -96,20 +83,6 @@ class VoiceInputRuntime:
         *,
         native_audio_enabled: bool,
     ) -> None:
-        """保存明确依赖。
-
-        Args:
-            instance_id: 本次装配中唯一的插件或宿主实例身份。
-            settings: 当前组件已校验的配置或纯声明。
-            inputs: 正式接管与查询输入的有限端口，不持有主脑或通用存储。
-            capture_factory: 为当前插件实例创建独立捕获驱动的工厂。
-            vad_factory: 创建当前输入实例 VAD 检测器的工厂。
-            transcriber: 当前运行实例借用的流式转写资源。
-            native_audio_enabled: 宿主确认前台模型显式声明音频传输能力，可接管原声输入。
-
-        Note:
-            构造不打开声卡、VAD 或付费模型。
-        """
         self.instance_id, self.settings, self.inputs = instance_id, settings, inputs
         self.capture_factory, self.vad_factory, self.transcriber = (
             capture_factory,
@@ -142,22 +115,13 @@ class VoiceInputRuntime:
         self.device_cache: tuple[InputDevice, ...] | None = None
 
     def resources_released(self) -> bool:
-        """仅在已禁止开始、捕获及全部识别/接管等待实际结束后证明归还。
-
-        Returns:
-            历史接管异常可以保留；设备清理失败或任务仍在运行时返回 False。
-        """
+        """返回采集设备及后台识别任务是否已完全停止并释放。"""
         return (
             self.closed and self._capture_released and (self.driver is None or self.driver.done())
         )
 
     def snapshot(self) -> JsonObject:
-        """读取实际阶段和来源，识别完成不冒充主体已处理或已经回应。
-
-        Returns:
-            业务对象，按实际结果提供 state、session_id、mode、device、source_name、
-            utterance_id、level、partial、error、asr_ready 等 字段。
-        """
+        """返回完整收音状态、历史、缺口及已枚举设备列表的只读快照。"""
         return {
             "state": self.state,
             "session_id": self.session,
@@ -244,21 +208,7 @@ class VoiceInputRuntime:
         return result
 
     def set_vad_interrupt(self, enabled: bool) -> JsonObject:
-        """切换本次运行的 VAD 自动停播，收音和分段继续使用原有状态。
-
-        Args:
-            enabled: 是否在后续持续人声确认时请求停播并提交起音通知。
-
-        Returns:
-            修改后的收音快照，重复设置相同值不增加版本。
-
-        Raises:
-            VoiceInputError: 参数不是布尔值，或插件已经关闭。
-
-        Note:
-            在所属事件循环同步生效；不撤回已发出的停播请求，也不补发已跳过的
-            起音通知。重启恢复配置默认值，停止再开始收音保留本次选择。
-        """
+        """运行时动态开关 VAD 自动停播（仅影响后续持续人声确认）。"""
         if type(enabled) is not bool:
             raise VoiceInputError("VAD 自动停播开关必须为布尔值。")
         if self.closed:
@@ -269,11 +219,7 @@ class VoiceInputRuntime:
         return self.snapshot()
 
     async def devices(self) -> JsonObject:
-        """明确枚举输入设备，不开始收音。
-
-        Returns:
-            业务对象，按实际结果提供 devices、devices_loaded 字段。
-        """
+        """枚举本机可用音频输入设备并更新缓存。"""
         devices = await self.capture_factory().devices()
         self.device_cache = devices
         return {
@@ -282,19 +228,7 @@ class VoiceInputRuntime:
         }
 
     async def start(self, mode: InputMode, device: int | None) -> JsonObject:
-        """按明确模式与设备启动收音，首帧到达后确认 listening。
-
-        Args:
-            mode: 明确的 asr（转写）或 audio（原声）模式，不接受缺省模式。
-            device: 显式选定的输入设备序号；None 交由设备适配器解析。
-
-        Raises:
-            VoiceInputError: 设备、捕获格式、VAD/ASR 协议或有界帧队列不满足收音要求。
-            TimeoutError: 麦克风启动超过 20 秒，当前启动已取消。
-
-        Note:
-            串行取得设备；第一帧实际到达后才确认 listening，不自动重新启动。
-        """
+        """按指定模式与输入设备启动收音会话，收到首帧后进入 listening 状态。"""
         async with self.control:
             if self.closed:
                 raise VoiceInputError("收音插件已关闭。")

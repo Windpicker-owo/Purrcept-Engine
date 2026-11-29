@@ -496,3 +496,21 @@ async def test_failed_socket_close_keeps_resource_reference(
     assert caught.value.exceptions == (socket.close_failure,)
     assert driver.socket_retained is True
     assert driver.resources_released is False
+
+
+async def test_api_error_surfaces_error_id_and_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile: ModelProfile
+) -> None:
+    token, socket = tmp_path / "token", Socket()
+    token.write_text("saved-token", encoding="utf-8")
+    socket.overrides["AuthenticationRequest"] = {
+        "messageType": "APIError",
+        "data": {"errorID": 50, "message": "Token expired or invalid"},
+    }
+    driver, _ = driver_with_socket(monkeypatch, token, profile, socket)
+    with pytest.raises(BodyError) as caught:
+        await driver.connect()
+    assert not isinstance(caught.value, BodyUnavailable)
+    assert "errorID=50" in str(caught.value)
+    assert "Token expired or invalid" in str(caught.value)
+    await driver.close()

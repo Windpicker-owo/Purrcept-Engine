@@ -1,13 +1,8 @@
-"""真实临时SQLite验证摘要资格、CAS、媒体归档和安装事务回滚。
-
-摘要响应通过同连接的正式请求账本保存，测试不以孤立假结果绕过权威提交。
-原始历史、媒体和来源仅使用本次生成的副本，无用户数据或真实模型调用。
-"""
+"""真实临时 SQLite 验证 v19 扁平单父摘要资格、CAS、媒体更新与安装事务回滚。"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -29,7 +24,6 @@ from purrcept_core.models import (
     TextBlock,
 )
 
-import purrcept_engine.domain.context.summary_materials as context_summary_materials
 from purrcept_engine.domain.context.capacity import GenerationCapacity, assess_capacity
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
 from purrcept_engine.domain.context.maintenance import (
@@ -39,33 +33,23 @@ from purrcept_engine.domain.context.maintenance import (
     build_summary_proposal,
     candidate_checkpoint,
     freeze_summary_source,
+    summary_message,
 )
-from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.models import (
     AttemptEvidence,
     AttemptStart,
     RequestEvidence,
     RequestScope,
 )
-from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite import evidence, maintenance, model_requests, subject
-from purrcept_engine.infrastructure.sqlite.checkpoints import intern_checkpoint, restore_checkpoint
+from purrcept_engine.infrastructure.sqlite import maintenance, model_requests, schema, subject
+from purrcept_engine.infrastructure.sqlite.media import intern_checkpoint
 from purrcept_engine.serialization import encode
 
 
 @pytest.fixture
 def connection(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     database = sqlite3.connect(tmp_path / "maintenance.sqlite3")
-    database.execute("PRAGMA foreign_keys=ON")
-    database.execute("CREATE TABLE media(media_id TEXT PRIMARY KEY,content BLOB NOT NULL)")
-    database.execute("CREATE TABLE inputs(input_id TEXT PRIMARY KEY)")
-    for statement in (
-        *model_requests.SCHEMA,
-        *subject.SCHEMA,
-        *evidence.SCHEMA,
-        *maintenance.SCHEMA,
-    ):
-        database.execute(statement)
+    schema.initialize(database)
     try:
         yield database
     finally:
@@ -73,7 +57,7 @@ def connection(tmp_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def checkpoint() -> ConversationCheckpoint:
-    """六个完整轮次含旧/近期不同媒体，提醒和continuation必须完整保留。"""
+    """六个完整轮次含旧/近期不同媒体，提醒和 continuation 必须完整保留。"""
     messages: list[Message] = []
     boundaries: list[int] = []
     for index in range(6):
@@ -104,17 +88,6 @@ def checkpoint() -> ConversationCheckpoint:
 
 def saved_source(connection: sqlite3.Connection, *, version: int = 3) -> SummarySource:
     original = checkpoint()
-    evidence.put_evidence(
-        connection,
-        EvidenceSnapshot(
-            evidence_id="input-source",
-            version=1,
-            kind="input",
-            text="long-term original",
-            source_json="{}",
-            occurred_at=1.0,
-        ),
-    )
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         stored, media = intern_checkpoint(connection, encode_checkpoint(original))
@@ -130,7 +103,7 @@ def saved_source(connection: sqlite3.Connection, *, version: int = 3) -> Summary
 
 
 def assessment_payload(value: ConversationCheckpoint) -> dict[str, object]:
-    """计量两侧都包含固定前缀和实时尾部，此测试不声称是真实媒体token计量。"""
+    """计量两侧都包含固定前缀和实时尾部，验证摘要缩容效果。"""
     return {
         "model": "same-model",
         "max_tokens": 100,
@@ -153,7 +126,7 @@ def proposal(
     state: str = "succeeded",
     owner: str = "foreground",
 ) -> SummaryProposal:
-    summary = context_summary_materials.summary_message(source, "实际摘要正文")
+    summary = summary_message(source, "实际摘要正文")
     candidate = candidate_checkpoint(source, summary)
     large = GenerationCapacity(100_000, 100)
     candidate_size = assess_capacity(assessment_payload(candidate), large).estimate.input_units
@@ -161,7 +134,7 @@ def proposal(
     before = assess_capacity(assessment_payload(source.checkpoint), limits)
     after = assess_capacity(assessment_payload(candidate), limits)
     reference = "summary:" + source.coverage_id
-    evidence = RequestEvidence(
+    req = RequestEvidence(
         request_id,
         RequestScope(owner, reference, material_refs=(reference,)),
         "generation",
@@ -172,7 +145,7 @@ def proposal(
         120.0,
         180.0,
     )
-    model_requests.begin_request(connection, evidence)
+    model_requests.begin_request(connection, req)
     start = AttemptStart(request_id, request_id + ":attempt", 1, time.monotonic() + 120)
     model_requests.begin_attempt(connection, start)
     model_requests.finish_attempt(
@@ -196,9 +169,10 @@ def proposal(
     )
 
 
-def test_atomic_install_keeps_complete_archive_and_source_and_candidate_media(
+def test_atomic_install_clears_source_checkpoint_and_updates_session_media(
     connection: sqlite3.Connection,
 ) -> None:
+    """安装成功后清空旧占位检查点，仅固定新会话仍引用的媒体，消除旧媒体锁死。"""
     source = saved_source(connection)
     assert maintenance.reserve_summary(connection, source) == "reserved"
     candidate = proposal(connection, source)
@@ -207,31 +181,21 @@ def test_atomic_install_keeps_complete_archive_and_source_and_candidate_media(
     current = subject.session(connection, "foreground")
     assert current.version == 4 and current.checkpoint_json is not None
     row = connection.execute(
-        "SELECT source_checkpoint_json,candidate_checkpoint_json,summary_request_id "
+        "SELECT source_checkpoint_json, summary_request_id, installed_version, parent_coverage_id "
         "FROM summary_attempts"
     ).fetchone()
-    assert row is not None
-    assert row[0] == "null" and row[1] is None
-    body = connection.execute(
-        "SELECT content_json FROM model_bodies WHERE kind='summary'"
-    ).fetchone()[0]
-    archived = json.loads(body)
-    assert restore_checkpoint(connection, archived["source_checkpoint_json"]) == source.checkpoint
-    assert (
-        restore_checkpoint(connection, archived["candidate_checkpoint_json"]) == candidate.candidate
-    )
-    assert row[2] == candidate.summary_request_id
+    assert row == (None, candidate.summary_request_id, 4, None)
     assert candidate.candidate.history.turn_index == 2
     assert candidate.candidate.history.continuation == source.checkpoint.history.continuation
     assert candidate.candidate.reminders == source.checkpoint.reminders
-    assert connection.execute("SELECT count(*) FROM summary_source_media").fetchone() == (2,)
-    assert connection.execute("SELECT count(*) FROM summary_candidate_media").fetchone() == (1,)
+    # 旧轮次中的 image-0 已不再被 session_media 锁定，只剩 image-5。
     old_media = hashlib.sha256(b"image-0").hexdigest()
-    assert connection.execute(
-        "SELECT 1 FROM summary_source_media WHERE media_id=?", (old_media,)
-    ).fetchone()
-    with pytest.raises(sqlite3.IntegrityError), connection:
-        connection.execute("DELETE FROM media WHERE media_id=?", (old_media,))
+    recent_media = hashlib.sha256(b"image-5").hexdigest()
+    session_media_ids = {
+        r[0] for r in connection.execute("SELECT media_id FROM session_media").fetchall()
+    }
+    assert session_media_ids == {recent_media}
+    assert old_media not in session_media_ids
 
 
 def test_middle_summary_reopens_with_protected_original_media_and_exact_order(
@@ -253,20 +217,20 @@ def test_middle_summary_reopens_with_protected_original_media_and_exact_order(
     with sqlite3.connect(database) as reopened:
         current = subject.session(reopened, "foreground")
         assert current.checkpoint_json is not None
-        checkpoint = decode_checkpoint(current.checkpoint_json)
-        assert checkpoint == candidate.candidate
+        restored = decode_checkpoint(current.checkpoint_json)
+        assert restored == candidate.candidate
         assert (
-            checkpoint.history.messages[: source.start_message]
+            restored.history.messages[: source.start_message]
             == source.checkpoint.history.messages[: source.start_message]
         )
         assert (
-            checkpoint.history.messages[source.start_message + 1 :]
+            restored.history.messages[source.start_message + 1 :]
             == source.checkpoint.history.messages[source.end_message :]
         )
-        assert checkpoint.history.turn_boundaries == (3, 6, 9)
-        assert checkpoint.history.turn_index == 3
+        assert restored.history.turn_boundaries == (3, 6, 9)
+        assert restored.history.turn_index == 3
         assert reopened.execute("SELECT count(*) FROM session_media").fetchone() == (2,)
-        assert "旧轮次 2–4" in checkpoint.history.messages[source.start_message].text
+        assert "旧轮次 2–4" in restored.history.messages[source.start_message].text
 
 
 @pytest.mark.parametrize("change", ("stale", "busy"))
@@ -294,7 +258,7 @@ def test_reserve_and_install_version_and_idle_are_real_database_gates(
     assert maintenance.reserve_summary(connection, source) == change
     assert connection.execute("SELECT count(*) FROM summary_attempts").fetchone() == (0,)
     with connection:
-        connection.execute("UPDATE subject_sessions SET version=3,active_turn=NULL")
+        connection.execute("UPDATE subject_sessions SET version=3, active_turn=NULL")
     assert maintenance.reserve_summary(connection, source) == "reserved"
     candidate = proposal(connection, source)
     with connection:
@@ -303,9 +267,9 @@ def test_reserve_and_install_version_and_idle_are_real_database_gates(
         else:
             connection.execute("UPDATE subject_sessions SET active_turn='active'")
     assert maintenance.install_summary(connection, candidate) is None
-    assert connection.execute(
-        "SELECT candidate_checkpoint_json FROM summary_attempts"
-    ).fetchone() == (None,)
+    assert connection.execute("SELECT installed_version FROM summary_attempts").fetchone() == (
+        None,
+    )
     assert subject.session(connection, "foreground").checkpoint_json == encode_checkpoint(
         source.checkpoint
     )
@@ -322,7 +286,7 @@ def test_startup_releases_failed_coverage_after_version_and_tail_change(
     )
     with connection:
         stored, _ = intern_checkpoint(connection, encode_checkpoint(changed))
-        connection.execute("UPDATE subject_sessions SET version=9,checkpoint_json=?", (stored,))
+        connection.execute("UPDATE subject_sessions SET version=9, checkpoint_json=?", (stored,))
     frozen = freeze_summary_source(changed, owner_id="foreground", source_version=9)
     assert frozen is not None and frozen.coverage_id == source.coverage_id
     with connection:
@@ -341,7 +305,7 @@ def test_forged_or_failed_candidates_never_replace_committed_history(
     candidate = proposal(
         connection,
         source,
-        owner="reflection" if field == "request_owner" else "foreground",
+        owner="other" if field == "request_owner" else "foreground",
         state="failed" if field == "request_state" else "succeeded",
     )
     if field == "checkpoint":
@@ -351,7 +315,7 @@ def test_forged_or_failed_candidates_never_replace_committed_history(
     elif field == "protection":
         candidate = replace(candidate, source=replace(source, protected_turns=1))
     elif field == "text":
-        fake = context_summary_materials.summary_message(source, "不是实际响应正文")
+        fake = summary_message(source, "不是实际响应正文")
         candidate = replace(candidate, summary=fake, candidate=candidate_checkpoint(source, fake))
     elif field == "capacity":
         candidate = replace(candidate, after=candidate.before)
@@ -361,210 +325,109 @@ def test_forged_or_failed_candidates_never_replace_committed_history(
     assert subject.session(connection, "foreground").checkpoint_json == encode_checkpoint(
         source.checkpoint
     )
-    assert connection.execute(
-        "SELECT candidate_checkpoint_json FROM summary_attempts"
-    ).fetchone() == (None,)
+    assert connection.execute("SELECT installed_version FROM summary_attempts").fetchone() == (
+        None,
+    )
 
 
-def test_media_relation_failure_rolls_back_archive_candidate_session_and_version(
+def test_session_media_failure_rolls_back_summary_install(
     connection: sqlite3.Connection,
 ) -> None:
+    """更新 session_media 失败时整体回滚，会话版本与占位记录不受污染。"""
     source = saved_source(connection)
     assert maintenance.reserve_summary(connection, source) == "reserved"
     candidate = proposal(connection, source)
     connection.execute(
-        "CREATE TRIGGER reject_candidate_media BEFORE INSERT ON summary_candidate_media "
-        "BEGIN SELECT RAISE(ABORT,'synthetic media relationship failure'); END"
+        "CREATE TRIGGER reject_session_media BEFORE INSERT ON session_media "
+        "BEGIN SELECT RAISE(ABORT,'synthetic session_media failure'); END"
     )
-    with pytest.raises(sqlite3.IntegrityError, match="synthetic media"):
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic session_media"):
         maintenance.install_summary(connection, candidate)
     assert subject.session(connection, "foreground").version == 3
     assert subject.session(connection, "foreground").checkpoint_json == encode_checkpoint(
         source.checkpoint
     )
     assert connection.execute(
-        "SELECT candidate_checkpoint_json,summary_request_id FROM summary_attempts"
+        "SELECT installed_version, summary_request_id FROM summary_attempts"
     ).fetchone() == (None, None)
     assert connection.execute("SELECT count(*) FROM session_media").fetchone() == (2,)
-    assert connection.execute("SELECT count(*) FROM summary_source_media").fetchone() == (2,)
 
 
-def test_revoked_exact_source_version_cannot_be_requalified_by_new_version(
+def test_flat_parent_summary_lineage_is_recorded_and_validated(
     connection: sqlite3.Connection,
 ) -> None:
+    """多代摘要仅记录直接父 coverage_id，拒绝未安装或版本倒挂的父摘要。"""
     source = saved_source(connection)
+    first_coverage = source.coverage_id
     assert maintenance.reserve_summary(connection, source) == "reserved"
-    candidate = proposal(connection, source)
-    evidence.revoke_evidence(connection, "input-source", 1)
-    evidence.put_evidence(
-        connection,
-        EvidenceSnapshot(
-            evidence_id="input-source",
-            version=2,
-            kind="input",
-            text="newer fact",
-            source_json="{}",
-            occurred_at=2.0,
-        ),
+    first_prop = proposal(connection, source, request_id="gen-1")
+    assert maintenance.install_summary(connection, first_prop) == 4
+
+    # 追加两轮新对话，令第二代摘要覆盖第一代摘要。
+    session = subject.session(connection, "foreground")
+    assert session.checkpoint_json is not None
+    cp = decode_checkpoint(session.checkpoint_json)
+    history = cp.history
+    extra = (
+        Message.user("new turn 1 " * 100),
+        Message.assistant("reply 1"),
+        Message.user("new turn 2 " * 100),
+        Message.assistant("reply 2"),
     )
-    with pytest.raises(SummaryError, match="撤销"):
-        maintenance.install_summary(connection, candidate)
-    assert subject.session(connection, "foreground").version == 3
-
-
-def test_revocation_before_reservation_cannot_borrow_newer_fact(
-    connection: sqlite3.Connection,
-) -> None:
-    source = saved_source(connection)
-    evidence.revoke_evidence(connection, "input-source", 1)
-    evidence.put_evidence(
-        connection,
-        EvidenceSnapshot(
-            evidence_id="input-source",
-            version=2,
-            kind="input",
-            text="newer fact",
-            source_json="{}",
-            occurred_at=2.0,
-        ),
-    )
-    with pytest.raises(SummaryError, match="失效"):
-        maintenance.reserve_summary(connection, source)
-    assert connection.execute("SELECT count(*) FROM summary_attempts").fetchone() == (0,)
-    assert subject.session(connection, "foreground").version == 3
-
-
-def test_failed_source_media_archive_relationship_does_not_consume_coverage(
-    connection: sqlite3.Connection,
-) -> None:
-    source = saved_source(connection)
-    connection.execute(
-        "CREATE TRIGGER reject_source_media BEFORE INSERT ON summary_source_media "
-        "BEGIN SELECT RAISE(ABORT,'synthetic source relationship failure'); END"
-    )
-    with pytest.raises(sqlite3.IntegrityError, match="synthetic source"):
-        maintenance.reserve_summary(connection, source)
-    assert connection.execute("SELECT count(*) FROM summary_attempts").fetchone() == (0,)
-    assert connection.execute("SELECT count(*) FROM summary_source_media").fetchone() == (0,)
-    assert subject.session(connection, "foreground").checkpoint_json == encode_checkpoint(
-        source.checkpoint
-    )
-
-
-def shared_ancestor_source(connection: sqlite3.Connection) -> SummarySource:
-    """安装两代真实摘要并保留共同祖先，供下一次维护复核依赖图。"""
-    source = saved_source(connection)
-    for index in range(2):
-        assert maintenance.reserve_summary(connection, source) == "reserved"
-        candidate = proposal(connection, source, request_id=f"ancestor-request-{index}")
-        assert maintenance.install_summary(connection, candidate) is not None
-        session = subject.session(connection, "foreground")
-        assert session.checkpoint_json is not None
-        checkpoint = decode_checkpoint(session.checkpoint_json)
-        history = checkpoint.history
-        # 新增完整轮次使下一次摘要可以再次覆盖旧摘要；每代都会保留旧来源引用。
-        expanded = replace(
-            checkpoint,
-            history=replace(
-                history,
-                messages=(*history.messages, Message.user("new material " * 200)),
-                turn_index=history.turn_index + 1,
-                turn_boundaries=(*history.turn_boundaries, len(history.messages) + 1),
+    expanded = replace(
+        cp,
+        history=replace(
+            history,
+            messages=(*history.messages, *extra),
+            turn_index=history.turn_index + 2,
+            turn_boundaries=(
+                *history.turn_boundaries,
+                len(history.messages) + 2,
+                len(history.messages) + 4,
             ),
-        )
-        with connection:
-            stored, media = intern_checkpoint(connection, encode_checkpoint(expanded))
-            connection.execute(
-                "UPDATE subject_sessions SET version=version+1,checkpoint_json=? WHERE scope=?",
-                (stored, "foreground"),
-            )
-            connection.execute("DELETE FROM session_media WHERE scope='foreground'")
-            connection.executemany(
-                "INSERT INTO session_media VALUES('foreground',?)",
-                ((identity,) for identity in media),
-            )
-        frozen = freeze_summary_source(
-            expanded, owner_id="foreground", source_version=session.version + 1
-        )
-        assert frozen is not None
-        source = frozen
-    return source
-
-
-def test_shared_summary_ancestors_are_checked_once_without_reading_source_bodies(
-    connection: sqlite3.Connection,
-) -> None:
-    source = shared_ancestor_source(connection)
-    statements: list[str] = []
-
-    def authorize(
-        action: int,
-        table: str | None,
-        column: str | None,
-        database: str | None,
-        trigger: str | None,
-    ) -> int:
-        """摘要资格只依赖来源的确切版本及 valid，不能重新读取历史正文。"""
-        if (
-            action == sqlite3.SQLITE_READ
-            and table == "knowledge_evidence"
-            and column == "payload_json"
-        ):
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    connection.set_trace_callback(statements.append)
-    connection.set_authorizer(authorize)
-    try:
-        assert maintenance.reserve_summary(connection, source) == "reserved"
-    finally:
-        connection.set_authorizer(None)
-        connection.set_trace_callback(None)
-
-    # 公共祖先在同一次预留中只展开一次；多根分别遍历会重复执行此查询。
-    traversals = [
-        sql
-        for sql in statements
-        if sql.startswith("SELECT kind,id,version FROM summary_dependencies")
-    ]
-    assert len(traversals) == 2
-
-
-def test_shared_ancestor_revocation_during_model_wait_still_blocks_installation(
-    connection: sqlite3.Connection,
-) -> None:
-    source = shared_ancestor_source(connection)
-    assert maintenance.reserve_summary(connection, source) == "reserved"
-    candidate = proposal(connection, source, request_id="after-ancestors")
-    evidence.revoke_evidence(connection, "input-source", 1)
-    version = subject.session(connection, "foreground").version
-    with pytest.raises(SummaryError, match="撤销"):
-        maintenance.install_summary(connection, candidate)
-    assert subject.session(connection, "foreground").version == version
-
-
-@pytest.mark.parametrize("broken", ("missing_evidence", "missing_archive", "wrong_version"))
-def test_broken_shared_ancestor_relationship_is_not_hidden_by_deduplication(
-    connection: sqlite3.Connection, broken: str
-) -> None:
-    source = shared_ancestor_source(connection)
-    parent = connection.execute(
-        "SELECT coverage_id FROM summary_attempts ORDER BY installed_version LIMIT 1"
-    ).fetchone()[0]
-    if broken == "missing_evidence":
-        with connection:
-            connection.execute(
-                "INSERT INTO summary_dependencies VALUES('foreground',?,'evidence','missing',1)",
-                (parent,),
-            )
-    else:
-        with connection:
-            connection.execute(
-                "INSERT INTO summary_dependencies VALUES('foreground',?,'summary',?,?)",
-                (parent, "missing" if broken == "missing_archive" else parent, 999),
-            )
-    with pytest.raises(StorageError):
-        maintenance.reserve_summary(connection, source)
-    assert subject.session(connection, "foreground").checkpoint_json == encode_checkpoint(
-        source.checkpoint
+        ),
     )
+    with connection:
+        stored, media = intern_checkpoint(connection, encode_checkpoint(expanded))
+        connection.execute(
+            "UPDATE subject_sessions SET version=5, checkpoint_json=? WHERE scope='foreground'",
+            (stored,),
+        )
+        connection.execute("DELETE FROM session_media WHERE scope='foreground'")
+        connection.executemany(
+            "INSERT INTO session_media VALUES('foreground', ?)", ((m,) for m in media)
+        )
+
+    second_source = freeze_summary_source(expanded, owner_id="foreground", source_version=5)
+    assert second_source is not None
+    assert maintenance.reserve_summary(connection, second_source) == "reserved"
+    second_prop = proposal(connection, second_source, request_id="gen-2")
+    assert maintenance.install_summary(connection, second_prop) == 6
+
+    parent_row = connection.execute(
+        "SELECT parent_coverage_id FROM summary_attempts WHERE coverage_id = ?",
+        (second_source.coverage_id,),
+    ).fetchone()
+    assert parent_row == (first_coverage,)
+
+    # 第二代摘要消息 metadata['evidence'] 不再 O(N^2) 传递堆积。
+    assert second_prop.summary.metadata is not None
+    ev_list = second_prop.summary.metadata.get("evidence")
+    assert ev_list == ("summary:" + second_source.coverage_id,)
+    assert second_prop.summary.metadata.get("parent_summary") == "summary:" + first_coverage
+
+    # 若父摘要版本号倒挂（大于冻结来源版本），必须拒绝。
+    with connection:
+        connection.execute(
+            "DELETE FROM summary_attempts WHERE coverage_id = ?", (second_source.coverage_id,)
+        )
+        connection.execute(
+            "UPDATE summary_attempts SET installed_version = 99 WHERE coverage_id = ?",
+            (first_coverage,),
+        )
+        connection.execute(
+            "UPDATE subject_sessions SET version = 5, checkpoint_json = ? WHERE scope='foreground'",
+            (stored,),
+        )
+    with pytest.raises(SummaryError, match="更新"):
+        maintenance.reserve_summary(connection, second_source)

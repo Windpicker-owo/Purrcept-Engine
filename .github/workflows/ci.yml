@@ -41,7 +41,7 @@ jobs:
         run: |
           uv venv --python 3.12 build/ci-install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --python build/ci-install/Scripts/python.exe --find-links vendor 'dist/purrcept_engine-0.1.0-py3-none-any.whl[web,qq,time,browser,voice-input,live2d]'
+          uv pip install --python build/ci-install/Scripts/python.exe --find-links vendor 'dist/purrcept_engine-0.1.0-py3-none-any.whl[all]'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip check --python build/ci-install/Scripts/python.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

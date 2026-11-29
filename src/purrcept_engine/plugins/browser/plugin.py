@@ -32,10 +32,10 @@ from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserDriver,
     BrowserInputError,
+    BrowserSettings,
 )
 from purrcept_engine.plugins.browser.patchright import PatchrightDriver
 from purrcept_engine.plugins.browser.session import BrowserSession
-from purrcept_engine.plugins.browser.settings import BrowserSettings
 from purrcept_engine.values import JsonObject
 
 
@@ -214,7 +214,7 @@ def make_factory(driver_factory: Callable[[BrowserSettings], BrowserDriver]) -> 
                 return await _result(session.open(parameters.url))
 
             async def run_read(parameters: _Read, context: CallContext) -> CallOutcome:
-                """读取笔记原文，并沿已保存快照分页。"""
+                """提取并分页读取当前网页正文。"""
                 del context
                 await session.start()
                 return await _result(

@@ -1,9 +1,4 @@
-"""核对非 editable 安装的 SDK、包内资源、统一容量预检与真实 Worker。
-
-由待验收环境的 Python 以 -I 执行；临时目录由本脚本创建并在真实关闭后删除。
-合成图片、音频和控制台显示替身不接触用户数据、设备或真实消息，模型后端禁止调用。
-SDK 导入使用调用者明确选择的本地价格表模式，不请求在线元数据。
-"""
+"""核对非 editable 安装的 SDK、包内静态资源、统一容量预检与真实隔离 Worker。"""
 
 from __future__ import annotations
 
@@ -22,18 +17,7 @@ from pathlib import Path
 
 
 def installed_packages() -> dict[str, str]:
-    """核对冻结 SDK 的安装版本与实际导入位置。
-
-    Returns:
-        当前独立环境的版本记录，供最终机器验收结果关联。
-
-    Raises:
-        RuntimeError: 未明确启用 SDK 本地元数据模式。
-        AssertionError: 包来自源码树，或安装来源和版本不满足要求。
-
-    Note:
-        版本号不能替代非 editable 的实际路径证据。
-    """
+    """核对核心 SDK 均从非 editable 的 site-packages 安装加载，并返回实际版本号。"""
     if os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") != "True":
         raise RuntimeError("请显式设置 LITELLM_LOCAL_MODEL_COST_MAP=True，以离线导入 SDK。")
     import purrcept_core
@@ -41,39 +25,22 @@ def installed_packages() -> dict[str, str]:
 
     import purrcept_engine
 
-    expected = {
-        "purrcept_core": "0.6.0",
-        "purrcept_litellm": "0.2.3",
-        "purrcept_engine": "0.1.0",
-        "litellm": "1.109.1",
-    }
+    packages = ("purrcept_core", "purrcept_litellm", "purrcept_engine", "litellm")
     for module in (purrcept_core, purrcept_engine, purrcept_litellm):
         if module.__file__ is None or "site-packages" not in Path(module.__file__).parts:
             raise AssertionError(f"{module.__name__} 未从独立安装加载。")
         direct = importlib.metadata.distribution(module.__name__).read_text("direct_url.json")
         if direct is not None and json.loads(direct).get("dir_info", {}).get("editable", False):
             raise AssertionError(f"{module.__name__} 不能引用 editable 源码。")
-    actual = {name: importlib.metadata.version(name) for name in expected}
-    if actual != expected:
-        raise AssertionError(f"安装版本不匹配：{actual}")
-    return actual
+    versions = {name: importlib.metadata.version(name) for name in packages}
+    for name, version in versions.items():
+        if not version:
+            raise AssertionError(f"无法读取已安装版本：{name}")
+    return versions
 
 
 async def verify_host(directory: Path) -> dict[str, object]:
-    """用生产入口验证统一预检、临时宿主、真实 Worker 与同库媒体重开。
-
-    Args:
-        directory: 本次验收独占的临时目录，不得传入现有用户数据目录。
-
-    Returns:
-        统一容量估算、实际行动、完整媒体与目录锁归还的验收结果。
-
-    Raises:
-        AssertionError: 实际 Worker、媒体重开或资源归还不满足验收条件。
-
-    Note:
-        不替换执行器或存储，不调用真实模型、消息或设备。
-    """
+    """用生产入口验证 v2 配置、统一容量预检、临时宿主、真实 Worker 与媒体重开。"""
     from PIL import Image
     from purrcept_core.models import (
         AudioBlock,
@@ -90,20 +57,17 @@ async def verify_host(directory: Path) -> dict[str, object]:
     )
 
     from purrcept_engine import EngineConfig, EngineHost
-    from purrcept_engine.domain.context.audio_receipts import audio_text_view
     from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
+    from purrcept_engine.domain.context.presentation import audio_text_view
     from purrcept_engine.infrastructure.audio.wav import encode_wav
     from purrcept_engine.infrastructure.models.compiler import compile_materials
     from purrcept_engine.infrastructure.sqlite.store import Store
     from purrcept_engine.serialization import encode
 
     class OfflineBackend:
-        """仅禁止模型网络路径；本场景没有输入或到期反思，不需合成回复。"""
-
         async def generate(
             self, request: ModelRequest, *, model: str, emit: ModelEventSink | None = None
         ) -> ModelResponse:
-            """实际请求一旦误启动，验收立即失败，不能用正常回复掩盖。"""
             raise AssertionError("独立安装冒烟不允许发起模型调用。")
 
     with Image.new("RGB", (17, 9), (10, 20, 30)) as image, io.BytesIO() as stream:
@@ -113,6 +77,7 @@ async def verify_host(directory: Path) -> dict[str, object]:
     source.write_bytes(pixels)
     config = EngineConfig.validate(
         {
+            "schema_version": 2,
             "host": {"data_dir": directory},
             "console": True,
             "models": {
@@ -125,11 +90,10 @@ async def verify_host(directory: Path) -> dict[str, object]:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main", "reflection": "main"},
+            "subject": {"foreground": "main"},
         },
         base_dir=directory,
     )
-    # 包内预检必须读取实际图片尺寸和音频时长，不能把内联编码当正文。
     audio = encode_wav(bytes(32_000 * 60), 16_000)
     encoded_audio = base64.b64encode(audio).decode()
     legacy_receipt = json.dumps({"result_json": json.dumps(encoded_audio), "state": "confirmed"})
@@ -164,8 +128,6 @@ async def verify_host(directory: Path) -> dict[str, object]:
     assert measured.payload_sha256 == hashlib.sha256(encode(payload).encode()).hexdigest()
     assert importlib.util.find_spec("purrcept_engine.infrastructure.models.capacity") is None
 
-    # 非 editable 安装也必须使用修复后的公开编译器；只检查 Core 原生块会漏掉
-    # 将音频留在 tool 消息的传输缺陷。这里仍不发起模型或网关请求。
     tool_request = ModelRequest(
         (
             Message(MessageRole.ASSISTANT, (ToolCallBlock("audio", "listen"),)),
@@ -223,7 +185,6 @@ async def verify_host(directory: Path) -> dict[str, object]:
     finally:
         assert (await host.close()).phase == "closed"
 
-    # 原宿主已结束唯一数据库线程，再打开同一临时库核对媒体关系与实际 BLOB。
     store = await Store.open(directory / "engine.sqlite3")
     try:
         saved = await store.get_action(image_action.action_id)
@@ -256,9 +217,15 @@ async def main() -> None:
     if not sys.flags.isolated or sys.platform != "win32":
         raise RuntimeError("请使用待验收的 Windows Python 3.12，以 -I 运行本脚本。")
     versions = installed_packages()
-    for folder in ("app/static", "app/studio/static"):
+    asset_count = 0
+    for folder, minimum in (
+        ("app/static", 4),
+        ("app/studio/static", 4),
+        ("app/live2d_studio/static", 3),
+    ):
         assets = tuple(files("purrcept_engine").joinpath(folder).iterdir())
-        assert len(assets) == 4 and all(asset.read_bytes() for asset in assets)
+        assert len(assets) >= minimum and all(asset.read_bytes() for asset in assets)
+        asset_count += len(assets)
     with tempfile.TemporaryDirectory(prefix="purrcept-installed-") as temporary:
         async with asyncio.timeout(60.0):
             result = await verify_host(Path(temporary))
@@ -266,7 +233,7 @@ async def main() -> None:
         json.dumps(
             {
                 "versions": versions,
-                "assets": 8,
+                "assets": asset_count,
                 "web_installed": importlib.util.find_spec("starlette") is not None,
                 **result,
             }

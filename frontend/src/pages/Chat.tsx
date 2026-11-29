@@ -340,6 +340,13 @@ export function Chat({
             </div>
           )}
 
+          {busy ? (
+            <div className="chat-thinking-bar" role="status" aria-live="polite">
+              <StateMark state="reasoning" label={`${personaName} 正在思考与组织回复…`} live />
+              <span className="item-subtitle">完成后将自动刷新对话与伴随动作</span>
+            </div>
+          ) : null}
+
           <form className="chat-composer" onSubmit={(e) => void handleSend(e)}>
             {sendError ? (
               <Feedback state="failed" scope="object" urgency="passive" persistence="retained" title="消息还没发出去">

@@ -1,8 +1,4 @@
-"""真实临时 SQLite 的认识版本、来源覆盖、索引资格与原子复核。
-
-只连接本次生成的数据库。SQL 函数在同一连接同步执行；异步 Store 装配由
-宿主集成测试验证，本文件不打开第二份 Engine 权威连接或访问用户数据。
-"""
+"""临时 SQLite 验证 v19 原文证据版本、无状态游标、唤醒计划与规范输入透明合成。"""
 
 from __future__ import annotations
 
@@ -11,39 +7,34 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from purrcept_core.models import (
-    ImageBlock,
-    ImageBytes,
-    Message,
-    MessageRole,
-    TextBlock,
-    ToolResultBlock,
-)
 
 from purrcept_engine.domain.evidence.models import (
     EvidenceConflict,
     EvidenceInputError,
     EvidencePage,
     EvidenceSnapshot,
-    ObservationScope,
-    SupervisionNotice,
     WakeupPlan,
 )
-from purrcept_engine.domain.inputs.models import MediaReference
+from purrcept_engine.domain.inputs.models import (
+    InputSource,
+    InputSubmission,
+    MediaReference,
+)
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite import evidence as ledger
+from purrcept_engine.infrastructure.sqlite import inputs as input_storage
+from purrcept_engine.infrastructure.sqlite import media as media_storage
+from purrcept_engine.infrastructure.sqlite import schema as schema_storage
 
 
 @pytest.fixture
 def connection(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     database = sqlite3.connect(tmp_path / "evidence.sqlite3")
-    database.execute("PRAGMA foreign_keys=ON")
-    database.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY,content BLOB NOT NULL)")
-    for statement in ledger.SCHEMA:
-        database.execute(statement)
+    schema_storage.initialize(database)
     try:
         yield database
     finally:
@@ -54,13 +45,14 @@ def _snapshot(
     identity: str = "source",
     text: str = "我喜欢茶，也不喝咖啡。",
     *,
+    kind: str = "document",
     version: int = 1,
     occurred_at: float = 10.0,
 ) -> EvidenceSnapshot:
     return EvidenceSnapshot(
         evidence_id=identity,
         version=version,
-        kind="input",
+        kind=kind,
         text=text,
         source_json='{"adapter":"console","conversation":"local"}',
         occurred_at=occurred_at,
@@ -78,26 +70,11 @@ def _page(
     return ledger.read_evidence(connection, identity, max_chars=max_chars)
 
 
-def _batch(
-    connection: sqlite3.Connection,
-    page: EvidencePage,
-    identity: str = "batch",
-    *,
-    presented: bool = True,
-) -> tuple[str, int, str]:
-    assert page.slice is not None
-    batch = ledger.begin_reflection(connection, identity, (page.slice.slice_ref,))
-    if presented:
-        ledger.mark_presented(connection, batch.batch_id, batch.version, (page.slice.slice_ref,))
-    return batch.batch_id, batch.version, page.slice.slice_ref
-
-
 def test_same_source_facts_are_idempotent_and_conflicts_do_not_overwrite(
     connection: sqlite3.Connection,
 ) -> None:
     source = _snapshot()
     assert ledger.put_evidence(connection, source) == ledger.put_evidence(connection, source)
-    assert len(ledger.pending_review(connection)) == 1
     with pytest.raises(EvidenceConflict):
         ledger.put_evidence(connection, _snapshot(text="冲突正文"))
     ledger.revoke_evidence(connection, source.evidence_id, source.version)
@@ -106,8 +83,8 @@ def test_same_source_facts_are_idempotent_and_conflicts_do_not_overwrite(
     assert ledger.get_evidence(connection, source.evidence_id, include_inactive=True) is not None
 
 
-def test_same_transaction_media_and_pending_are_authoritative(
-    connection: sqlite3.Connection,
+def test_same_transaction_media_validation_and_corrupt_disk_rejection(
+    connection: sqlite3.Connection, tmp_path: Path
 ) -> None:
     content = b"original-media"
     identity = hashlib.sha256(content).hexdigest()
@@ -119,12 +96,9 @@ def test_same_transaction_media_and_pending_are_authoritative(
     assert ledger.get_evidence(connection, "source") is None
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        connection.execute("INSERT INTO media VALUES(?,?)", (identity, content))
+        media_storage.put_media(connection, content, media_type="image/png")
         ledger.put_evidence_in_transaction(connection, snapshot)
     assert ledger.get_evidence(connection, "source") == snapshot
-    assert connection.execute("SELECT media_id FROM evidence_media").fetchone() == (identity,)
-    with pytest.raises(sqlite3.IntegrityError), connection:
-        connection.execute("DELETE FROM media WHERE media_id=?", (identity,))
     with pytest.raises(RuntimeError):
         ledger.put_evidence_in_transaction(connection, _snapshot("outside"))
     broken = _snapshot("bad-length").model_copy(
@@ -132,14 +106,21 @@ def test_same_transaction_media_and_pending_are_authoritative(
     )
     with pytest.raises(StorageError):
         ledger.put_evidence(connection, broken)
-    assert len(ledger.pending_review(connection)) == 1
+
+    # 磁盘文件被篡改后，校验读取必须拒绝而不是返回坏数据。
+    media_file = tmp_path / "media" / identity[:2] / f"{identity}.png"
+    assert media_file.is_file()
+    media_file.write_bytes(b"corrupted-disk-bytes")
+    with pytest.raises(StorageError, match="摘要不符"):
+        media_storage.read_media(connection, identity)
 
 
-def test_cursor_resolves_saved_snapshot_and_can_change_page_width(
+def test_stateless_cursor_resolves_saved_snapshot_and_changes_page_width(
     connection: sqlite3.Connection,
 ) -> None:
     first = _page(connection, text="abcdefghijkl", max_chars=4)
     assert first.next_cursor is not None
+    assert first.next_cursor.startswith("cursor:")
     ledger.put_evidence(connection, _snapshot(text="changed new version", version=2))
     second = ledger.read_evidence_cursor(connection, first.next_cursor, max_chars=5)
     assert second.text == "efghi" and second.snapshot is not None and second.snapshot.version == 1
@@ -149,23 +130,22 @@ def test_cursor_resolves_saved_snapshot_and_can_change_page_width(
 
 
 @pytest.mark.parametrize("limit", (-1, 0, True))
-def test_negative_sql_limit_cannot_make_durable_mailboxes_unbounded(
+def test_negative_sql_limit_cannot_make_pending_plans_unbounded(
     connection: sqlite3.Connection, limit: int
 ) -> None:
     with pytest.raises(EvidenceInputError):
-        ledger.pending_review(connection, limit=limit)
-    with pytest.raises(EvidenceInputError):
         ledger.pending_plans(connection, limit=limit)
-    with pytest.raises(EvidenceInputError):
-        ledger.pending_supervision(connection, limit=limit)
 
 
-def test_plan_accepts_original_source_without_reflection_slice(
-    connection: sqlite3.Connection,
-) -> None:
-    ledger.put_evidence(connection, _snapshot())
-    plan = WakeupPlan(id="later", due=time.time() + 60, reason="检查实际结果", evidence="source")
+def test_wakeup_plan_lifecycle_and_revocation_guard(connection: sqlite3.Connection) -> None:
+    page = _page(connection)
+    assert page.slice is not None
+    plan = WakeupPlan(
+        id="later", due=time.time() + 60, reason="检查实际结果", evidence=page.slice.slice_ref
+    )
     assert ledger.plan_wakeup(connection, plan) == plan
+    assert ledger.pending_plans(connection, due_before=time.time()) == ()
+    assert len(ledger.pending_plans(connection)) == 1
     assert ledger.resolve_plan(connection, "later", "已有真实结果", "source").state == "completed"
     assert not ledger.pending_plans(connection)
     ledger.revoke_evidence(connection, "source", 1)
@@ -196,129 +176,49 @@ def test_structured_page_never_splits_a_json_entry(connection: sqlite3.Connectio
     assert json.loads(
         ledger.read_evidence(connection, "source", cursor=first.next_cursor, max_chars=16).text
     ) == [{"text": "二"}]
+    assert ledger.read_slice(connection, first.slice.slice_ref).text == '[{"text": "一"}]'
     with pytest.raises(EvidenceInputError, match="单个结构化条目"):
         ledger.read_evidence(connection, "source", max_chars=2)
 
 
-def test_supervision_and_wakeup_are_explicit_independent_facts(
+def test_record_document_and_canonical_input_synthesis_avoid_duplication(
     connection: sqlite3.Connection,
 ) -> None:
-    page = _page(connection)
-    batch_id, version, reference = _batch(connection, page)
-    notice = SupervisionNotice(
-        scope=ObservationScope(adapter_id="test"),
-        expected_change="依据实际事实调整",
-        id="notice",
-        issue="核对",
-        evidence=(reference,),
-        suggestion="重新思考。",
-        level="urgent",
+    """规范输入不重复写入 evidence_items，读取与撤销仍完全兼容。"""
+    now = datetime(2026, 10, 12, 8, 0, tzinfo=UTC)
+    sub = InputSubmission(
+        source=InputSource("console", "local", "room", "message", "evt-1"),
+        text="来自规范输入表的原文",
+        occurred_at=now,
+        received_at=now,
     )
-    first = ledger.supervise(connection, batch_id, version, notice)
-    duplicate = ledger.supervise(connection, batch_id, version, notice)
-    assert first.active and not first.duplicate and duplicate.duplicate
-    response = ledger.respond_supervision(connection, notice.id, "partial", "证据支持部分判断。")
-    assert response.state == "partial" and ledger.pending_supervision(connection) == ()
-    plan = WakeupPlan(id="plan", due=time.time() + 20, reason="稍后复查。", evidence=reference)
-    assert ledger.plan_wakeup(connection, plan) == plan
-    assert ledger.pending_plans(connection, due_before=time.time()) == ()
-    assert ledger.resolve_plan(connection, plan.id, "已核对。", reference).state == "completed"
-
-
-def test_persistent_delivery_restores_only_complete_original_material(
-    connection: sqlite3.Connection,
-) -> None:
-    """精确登记可跨批恢复，创建登记本身不赋予模型已读资格。"""
-    page = _page(connection)
-    batch_id, version, reference = _batch(connection, page, presented=False)
-    content = (TextBlock("真实原文"), ImageBlock(ImageBytes(b"real-pixels", "image/png")))
-    initial = Message(MessageRole.USER, content, metadata={"reflection_batch": batch_id})
-    first = ledger.record_delivery(
-        connection, batch_id, version, tool_call_id=None, material=initial, slice_refs=(reference,)
-    )
-    tool = ledger.record_delivery(
-        connection,
-        batch_id,
-        version,
-        tool_call_id="actual-read",
-        material=content,
-        slice_refs=(reference,),
-    )
-    assert (
-        ledger.record_delivery(
-            connection,
-            batch_id,
-            version,
-            tool_call_id=None,
-            material=initial,
-            slice_refs=(reference,),
-        )
-        == first
-    )
-    with pytest.raises(EvidenceConflict, match="尚未实际呈现"):
-        ledger.supervise(
-            connection,
-            batch_id,
-            version,
-            SupervisionNotice(
-                scope=ObservationScope(adapter_id="test"),
-                expected_change="依据实际事实调整",
-                id="unread",
-                issue="核对",
-                suggestion="先读原文",
-                evidence=(reference,),
-            ),
-        )
-    ledger.abandon_reflection(connection, batch_id, version, "原批次已经结束。")
-    actual = Message(
-        MessageRole.TOOL,
-        (ToolResultBlock("actual-read", content=content),),
-        name="read_evidence",
-    )
-    assert ledger.deliveries_for_history(connection, (initial, actual)) == (first, tool)
-    forged = (
-        Message.user("slice_ref=" + reference),
-        Message(MessageRole.USER, content[:-1], metadata=initial.metadata),
-        Message(MessageRole.TOOL, actual.content, name="recall"),
-        Message(
-            MessageRole.TOOL, (ToolResultBlock("other", content=content),), name="read_evidence"
-        ),
-        Message(
-            MessageRole.TOOL,
-            (ToolResultBlock("actual-read", content=content, is_error=True),),
-            name="read_evidence",
-        ),
-        Message(
-            MessageRole.TOOL,
-            (ToolResultBlock("actual-read", content=content[:-1]),),
-            name="read_evidence",
-        ),
-    )
-    assert ledger.deliveries_for_history(connection, forged) == ()
-    assert connection.execute("SELECT count(*) FROM media").fetchone() == (1,)
-    assert connection.execute("SELECT count(*) FROM reflection_delivery_media").fetchone() == (2,)
     with connection:
-        ledger.initialize(connection)
-    assert ledger.deliveries_for_history(connection, (initial, actual)) == (first, tool)
-    saved = connection.execute(
-        "SELECT payload_json FROM reflection_deliveries WHERE delivery_id=?", (first.delivery_id,)
-    ).fetchone()
-    assert saved is not None and isinstance(saved[0], str)
-    connection.execute(
-        "UPDATE reflection_deliveries SET payload_json=? WHERE delivery_id=?",
-        (
-            saved[0].replace('"type":"Message"', '"type":"Other","type":"Message"', 1),
-            first.delivery_id,
-        ),
-    )
-    connection.commit()
-    with pytest.raises(StorageError, match="重复字段"):
-        ledger.deliveries_for_history(connection, (initial,))
-    connection.execute(
-        "UPDATE reflection_deliveries SET payload_json=? WHERE delivery_id=?",
-        (saved[0], first.delivery_id),
-    )
-    connection.execute("UPDATE media SET content=?", (b"corrupt",))
-    connection.commit()
-    with pytest.raises(StorageError, match="摘要不符"):
-        ledger.deliveries_for_history(connection, (initial,))
+        connection.execute("BEGIN IMMEDIATE")
+        admission = input_storage.admit_in_transaction(
+            connection,
+            sub,
+            max_inputs=16,
+            max_input_bytes=1024 * 1024,
+            logical_bytes=input_storage.input_logical_bytes(sub),
+        )
+
+    assert connection.execute("SELECT count(*) FROM evidence_items").fetchone() == (0,)
+    synthesized = ledger.get_evidence(connection, admission.input_id)
+    assert synthesized is not None
+    assert synthesized.kind == "input" and synthesized.text == "来自规范输入表的原文"
+    page = ledger.read_evidence(connection, admission.input_id, max_chars=5)
+    assert page.text == "来自规范输" and page.slice is not None
+    assert ledger.read_slice(connection, page.slice.slice_ref).text == "来自规范输"
+
+    # 撤销规范输入后写入轻量无效标记，get_evidence 默认返回 None。
+    ledger.revoke_evidence(connection, admission.input_id, 1)
+    assert ledger.get_evidence(connection, admission.input_id) is None
+    inactive = ledger.get_evidence(connection, admission.input_id, include_inactive=True)
+    assert inactive is not None and not inactive.valid
+
+    # record_document 为稳定文档幂等分配递增版本。
+    doc_v1 = ledger.record_document(connection, _snapshot("doc:notes", "第一版"))
+    assert doc_v1.version == 1
+    assert ledger.record_document(connection, _snapshot("doc:notes", "第一版")) == doc_v1
+    doc_v2 = ledger.record_document(connection, _snapshot("doc:notes", "第二版"))
+    assert doc_v2.version == 2

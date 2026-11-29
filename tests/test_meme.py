@@ -494,7 +494,7 @@ async def test_actual_host_worker_can_search_read_and_favorite_without_computer_
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "test", "reflection": "test"},
+            "subject": {"foreground": "test"},
             "plugins": [
                 {"instance_id": "computer", "entry": "computer"},
                 {
@@ -528,3 +528,28 @@ async def test_actual_host_worker_can_search_read_and_favorite_without_computer_
         assert len(action.calls) == 4 and all(call.state == "confirmed" for call in action.calls)
     finally:
         await host.close()
+
+
+async def test_network_error_preserves_redacted_detail(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "connect failed with Authorization: Bearer sk-secret-token-123456", request=request
+        )
+
+    transport = httpx.MockTransport(fail)
+
+    def route(client: httpx.AsyncClient, url: httpx.URL) -> httpx.MockTransport:
+        del client, url
+        return transport
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", route)
+    client = MemeClient(2)
+    try:
+        with pytest.raises(MemeAPIError) as caught:
+            await client.search("测试")
+        message = str(caught.value)
+        assert "ConnectError" in message
+        assert "connect failed" in message
+        assert "sk-secret-token-123456" not in message
+    finally:
+        await client.close()

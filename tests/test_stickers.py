@@ -18,9 +18,8 @@ from test_phone import Inputs
 from test_qq_input_history import Rig
 from test_qq_input_history import rig as rig
 
-from purrcept_engine.app.assembly import prepare_plugins
+from purrcept_engine.app.assembly import EvidenceAccess, prepare_plugins
 from purrcept_engine.app.config import ExecutionSettings
-from purrcept_engine.app.evidence import EvidenceAccess
 from purrcept_engine.domain.execution.catalog import Catalog, ObjectDeclaration
 from purrcept_engine.domain.inputs.models import MediaAsset
 from purrcept_engine.domain.stickers import StickerError, StickerRecord
@@ -109,8 +108,13 @@ async def test_shared_identity_conflicts_restart_and_media_retention(tmp_path: P
         with pytest.raises(StickerError):
             await library.save_image(MediaAsset(b"not-image", "image/png"), tag="损坏")
         assert await library.list() == (renamed,)
-        # 媒体回收沿实际外键扫描，不能把仍被贴纸库引用的图片当作孤儿。
-        assert await store.collect_unused_media() == 0
+        # 媒体回收受贴纸固定引用保护，即使主动运行清理也不会误删收藏图片。
+        from purrcept_engine.infrastructure.sqlite.maintenance import StorageRetentionPolicy
+
+        report = await store.run_maintenance(
+            StorageRetentionPolicy(media_retention_days=0, media_max_mb=0)
+        )
+        assert report.deleted_media_files == 0
     finally:
         await store.close()
     store = await Store.open(path)

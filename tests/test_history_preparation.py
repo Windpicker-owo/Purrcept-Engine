@@ -32,13 +32,16 @@ from purrcept_engine.domain.context.capacity import (
     CapacityAssessment,
     CapacityError,
     GenerationCapacity,
+    UsageMeter,
     assess_capacity,
     check_capacity,
 )
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
-from purrcept_engine.domain.context.history import HistoryMaintenance
-from purrcept_engine.domain.context.history_preparation import HistoryPreparation, preview_request
-from purrcept_engine.domain.context.usage import UsageMeter
+from purrcept_engine.domain.context.history import (
+    HistoryMaintenance,
+    HistoryPreparation,
+    preview_request,
+)
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot, WakeupPlan
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
 from purrcept_engine.domain.model_requests.service import RequestBudget, RequestBudgetExceeded
@@ -180,9 +183,11 @@ async def test_history_preparation_falls_back_when_only_summary_times_out(
         )
         if failure in ("attempt_timeout", "maintenance_budget"):
             assert await prepared == original
-            assert preparation.last_failure == (
+            expected_prefix = (
                 "TimeoutError" if failure == "attempt_timeout" else "RequestBudgetExceeded"
             )
+            assert preparation.last_failure is not None
+            assert preparation.last_failure.startswith(expected_prefix)
         else:
             with pytest.raises(
                 asyncio.CancelledError if failure == "cancel" else RequestBudgetExceeded
@@ -356,7 +361,6 @@ async def test_history_preview_uses_actual_tool_tail_projection(store: Store) ->
             source_json=encode({"source": "actual_action_result", "action_id": "action"}),
             occurred_at=action.finished_at,
         ),
-        needs_reflection=False,
     )
     await store.evidence.plan_wakeup(
         WakeupPlan(id="plan", due=time.time() + 3600, reason="后续处理未完", evidence="immediate")

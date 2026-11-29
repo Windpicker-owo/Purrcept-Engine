@@ -1,9 +1,4 @@
-"""在独占临时库记录固定合成规模的启动、媒体查询和历史索引成本。
-
-不接受运行库路径，不调用模型或打开设备。相同规模和环境的输出可做提交间对比；
-完整检查与检查点恢复仅作为显式参考工作量，不能当成整机启动改善率。
-临时库始终在 Store 归还后删除，结果可由调用者重定向到验收目录。
-"""
+"""在独占临时库中测量 SQLite v19 的启动、面板投影、行动分页、检查点恢复与存储统计耗时。"""
 
 from __future__ import annotations
 
@@ -35,14 +30,7 @@ from purrcept_engine.infrastructure.sqlite.store import Store
 
 
 async def measure(directory: Path, *, actions: int, media: int, repeats: int) -> dict[str, object]:
-    """只在新临时目录种入合成记录，重复测量同一组只读路径。
-
-    Args:
-        directory: 本入口创建并独占的空临时目录。
-        actions: 历史行动条数，按固定时间和稳定身份生成。
-        media: 成功检查点内的独立1024像素 PNG 数量。
-        repeats: 同一查询的测量次数，用中位数避免偶然尖峰主导结果。
-    """
+    """在临时目录生成固定合成规模记录并测量核心只读路径中位数延迟。"""
     path = directory / "engine.sqlite3"
     store = await Store.open(path)
     try:
@@ -70,7 +58,10 @@ async def measure(directory: Path, *, actions: int, media: int, repeats: int) ->
             "VALUES(?,'synthetic','pass','completed',?,?)",
             ((f"action:{index:08d}", float(index), float(index)) for index in range(actions)),
         )
-    timings: dict[str, list[float]] = {key: [] for key in ("open", "panel", "history", "restore")}
+    timings: dict[str, list[float]] = {
+        key: [] for key in ("open", "panel", "history", "actions", "restore")
+    }
+    stats: dict[str, object] = {}
     for _ in range(repeats):
         started = time.perf_counter()
         store = await Store.open(path)
@@ -83,8 +74,12 @@ async def measure(directory: Path, *, actions: int, media: int, repeats: int) ->
             await store.human_feedback.page()
             timings["history"].append((time.perf_counter() - started) * 1000)
             started = time.perf_counter()
+            await store.list_actions(limit=20)
+            timings["actions"].append((time.perf_counter() - started) * 1000)
+            started = time.perf_counter()
             await store.get_session("foreground")
             timings["restore"].append((time.perf_counter() - started) * 1000)
+            stats = dict(await store.storage_stats())
         finally:
             await store.close()
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -109,12 +104,13 @@ async def measure(directory: Path, *, actions: int, media: int, repeats: int) ->
         "full_integrity_ms": integrity,
         "action_query_plan": plans,
         "database_bytes": path.stat().st_size,
+        "storage_stats": stats,
         "synthetic_only": True,
     }
 
 
 def main() -> None:
-    """校验有限数据规模，完成后只输出本次环境和测量事实。"""
+    """运行合成基准并输出 JSON 格式的延迟与存储统计。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--actions", type=int, default=10_000)
     parser.add_argument("--media", type=int, default=4)

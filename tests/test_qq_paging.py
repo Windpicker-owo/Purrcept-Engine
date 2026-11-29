@@ -8,7 +8,7 @@ import asyncio
 from test_qq_input_history import Rig
 from test_qq_input_history import rig as rig
 
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.execution.providers import CallContext
 from purrcept_engine.plugins.qq.parameters import Read
 from purrcept_engine.values import decode_object, encode_json

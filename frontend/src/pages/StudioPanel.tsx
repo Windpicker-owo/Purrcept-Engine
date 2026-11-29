@@ -2,12 +2,12 @@
  * 内嵌声线调音室与 Live2D 表演参数热更新工作台。
  * 直接复用统一 Web 服务的 /api/studio/* 与 /api/live2d/preferences，告别单独启动第二个终端命令。
  */
-import { useEffect, useState, type ChangeEvent, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type ReactElement } from "react";
 import { Button, Feedback, Field, Switch } from "@purrcept/cel";
 import type { PanelClient } from "../client";
 import type { Live2DPreferencesData, Live2DPreferencesView, StudioStatus, VoiceProfileData } from "../model/admin";
 import type { Route } from "../model/routes";
-import { EmptyState, Section } from "../ui/common";
+import { EmptyState, FilterPill, Section } from "../ui/common";
 
 const DEFAULT_VOICE: VoiceProfileData = {
   version: 1,
@@ -70,9 +70,40 @@ export function VoiceStudioSection({ client }: { client: PanelClient }): ReactEl
   const [durationSec, setDurationSec] = useState<number>(0);
   const [origUrl, setOrigUrl] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [abMode, setAbMode] = useState<"dry" | "wet">("wet");
+  const abAudioRef = useRef<HTMLAudioElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const switchAbMode = (next: "dry" | "wet"): void => {
+    if (next === abMode) return;
+    const player = abAudioRef.current;
+    const resumeAt = player ? player.currentTime : 0;
+    const wasPlaying = player ? !player.paused && !player.ended : false;
+    setAbMode(next);
+    window.requestAnimationFrame(() => {
+      const active = abAudioRef.current;
+      if (!active) return;
+      const restore = (): void => {
+        if (Number.isFinite(resumeAt) && resumeAt > 0) {
+          try {
+            active.currentTime = Math.min(resumeAt, Number.isFinite(active.duration) ? active.duration : resumeAt);
+          } catch {
+            // 忽略浏览器尚未完成元数据加载时的寻址异常
+          }
+        }
+        if (wasPlaying) {
+          void active.play().catch(() => {});
+        }
+      };
+      if (active.readyState >= 1) {
+        restore();
+      } else {
+        active.addEventListener("loadedmetadata", restore, { once: true });
+      }
+    });
+  };
 
   useEffect(() => {
     let active = true;
@@ -142,6 +173,7 @@ export function VoiceStudioSection({ client }: { client: PanelClient }): ReactEl
     try {
       const blob = await client.renderVoicePreviewBlob(clipId, profile);
       setPreviewUrl(URL.createObjectURL(blob));
+      setAbMode("wet");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "试听渲染失败。");
     } finally {
@@ -193,16 +225,35 @@ export function VoiceStudioSection({ client }: { client: PanelClient }): ReactEl
           <Field label="选择本地音频样本">
             {(control) => <input {...control} type="file" accept=".wav,.mp3,.flac,audio/*" onChange={(e) => void handleUpload(e)} />}
           </Field>
-          {origUrl ? (
+          {origUrl && previewUrl ? (
+            <div className="review-media ab-compare-box">
+              <div className="ab-compare-head">
+                <span className="eyebrow">A/B 干湿声同步对比（{durationSec.toFixed(1)} 秒）</span>
+                <fieldset className="toolbar" aria-label="干湿声切换">
+                  <legend className="visually-hidden">干湿声切换</legend>
+                  <FilterPill
+                    group="voice-ab-mode"
+                    value="dry"
+                    label="A · 原声（干声）"
+                    checked={abMode === "dry"}
+                    onChange={() => switchAbMode("dry")}
+                  />
+                  <FilterPill
+                    group="voice-ab-mode"
+                    value="wet"
+                    label="B · 调音后（湿声）"
+                    checked={abMode === "wet"}
+                    onChange={() => switchAbMode("wet")}
+                  />
+                </fieldset>
+              </div>
+              <audio ref={abAudioRef} controls src={abMode === "dry" ? origUrl : previewUrl} />
+              <span className="item-subtitle">播放过程中可直接点击 A/B 切换，自动保留当前进度对比前后音色差异。</span>
+            </div>
+          ) : origUrl ? (
             <div className="review-media">
               <span className="eyebrow">原声参考（{durationSec.toFixed(1)} 秒）</span>
               <audio controls src={origUrl} />
-            </div>
-          ) : null}
-          {previewUrl ? (
-            <div className="review-media">
-              <span className="eyebrow">调音后试听结果</span>
-              <audio controls src={previewUrl} />
             </div>
           ) : null}
         </div>
@@ -505,6 +556,38 @@ export function Live2DStudioSection({
             step={0.02}
             onChange={(body_x) => setPrefs({ ...prefs, body_x })}
           />
+          <SliderField
+            label="身体基准俯仰偏移 Y"
+            value={prefs.body_y}
+            min={-0.5}
+            max={0.5}
+            step={0.02}
+            onChange={(body_y) => setPrefs({ ...prefs, body_y })}
+          />
+          <SliderField
+            label="身体基准倾斜偏移 Z"
+            value={prefs.body_z}
+            min={-0.5}
+            max={0.5}
+            step={0.02}
+            onChange={(body_z) => setPrefs({ ...prefs, body_z })}
+          />
+          <SliderField
+            label="视线基准水平偏移 X"
+            value={prefs.gaze_x}
+            min={-0.5}
+            max={0.5}
+            step={0.02}
+            onChange={(gaze_x) => setPrefs({ ...prefs, gaze_x })}
+          />
+          <SliderField
+            label="视线基准垂直偏移 Y"
+            value={prefs.gaze_y}
+            min={-0.5}
+            max={0.5}
+            step={0.02}
+            onChange={(gaze_y) => setPrefs({ ...prefs, gaze_y })}
+          />
         </div>
       </Section>
 
@@ -533,6 +616,22 @@ export function Live2DStudioSection({
             max={1}
             step={0.05}
             onChange={(mouth_form) => setPrefs({ ...prefs, mouth_form })}
+          />
+          <SliderField
+            label="嘴角笑意随音量增益（Form Gain）"
+            value={prefs.mouth_form_gain}
+            min={0}
+            max={3}
+            step={0.05}
+            onChange={(mouth_form_gain) => setPrefs({ ...prefs, mouth_form_gain })}
+          />
+          <SliderField
+            label="元音嘴型形态缩放（Viseme Scale）"
+            value={prefs.mouth_viseme_form_scale}
+            min={0}
+            max={2}
+            step={0.05}
+            onChange={(mouth_viseme_form_scale) => setPrefs({ ...prefs, mouth_viseme_form_scale })}
           />
           <SliderField
             label="开嘴响应时间（Attack）"

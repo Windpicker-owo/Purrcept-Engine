@@ -1,11 +1,4 @@
-"""主体默认的 URL/本地看图能力，取得像素后交给同库原文和媒体存储。
-
-images_blueprint 只声明稳定 me.view_image 路径，不打开文件或连接网络。build
-交回一个 ImageRuntime，独占 HTTP 客户端并持有读盘、格式检查和正式接管任务。
-Worker 只收到来源与持久引用，后续主脑请求按 CallOutcome.media 展开原生像素。
-回执的 media_id 是实际接管的内容身份，可在同一行动中继续收藏到共享贴纸库。
-取消观察不能释放仍在读盘或提交的资源；关闭等待真实任务再关闭客户端。
-"""
+"""主体默认看图能力（me.view_image）：读取本地或远程图片并存入 EvidencePort。"""
 
 from __future__ import annotations
 
@@ -88,12 +81,7 @@ def _image_properties(data: bytes) -> tuple[str, int, int]:
 
 
 class ImageRuntime:
-    """宿主默认看图资源，真实 I/O 与同库接管均由本实例持有。
-
-    执行服务限定能力并发及期限。已开始读取不会因等待取消而失去所有者；
-    超时回执和迟到结果由执行服务记录。close 撤销新调用、等待全部实际任务，
-    再释放客户端；原文和像素已经归 Store，不随插件关闭删除。
-    """
+    """管理看图能力的 HTTP 客户端与在途读取任务，并在关闭时统一收回。"""
 
     def __init__(
         self,
@@ -102,13 +90,6 @@ class ImageRuntime:
         client: httpx.AsyncClient,
         media_roots: tuple[Path, ...] | None = None,
     ) -> None:
-        """接收已经明确取得的客户端和有限存储端口，不启动采集或后台轮询。
-
-        Args:
-            base_dir: 解析相对配置路径的基准目录。
-            evidence: 完整原文、媒体及不可变分页服务。
-            client: 此组件显式借用的客户端，资源寿命由创建者负责。
-        """
         self.media_roots = media_roots
         self.base_dir, self.evidence, self.client = base_dir, evidence, client
         self._tasks: set[asyncio.Task[CallOutcome]] = set()
@@ -117,20 +98,9 @@ class ImageRuntime:
         self._close_task: asyncio.Task[None] | None = None
 
     async def view_image(self, parameters: _ViewImage, context: CallContext) -> CallOutcome:
-        """读取明确图像并将完整像素接管到权威库。
+        """读取并校验目标图片，写入 EvidencePort 后返回媒体引用。
 
-        Args:
-            parameters: 已通过能力参数模型校验的调用参数。
-            context: 宿主或 Core 注入的可信调用上下文，不由模型自行填写。
-
-        Returns:
-            实际确认、失败或未知结论，以及可 JSON 化的业务值和原生媒体引用。
-
-        Raises:
-            HostStateError: 看图资源正在关闭。
-
-        Note:
-            接管一次明确读取；取消调用者等待不撤销已开始读盘或权威接管。
+        Note: 屏蔽调用方取消以免中途中断写库，由 close 统一收回。
         """
         if self._closing:
             raise HostStateError("看图资源正在关闭。")
@@ -221,41 +191,29 @@ class ImageRuntime:
         )
 
     def snapshot(self) -> JsonObject:
-        """只读资源阶段与实际在途数量，不读文件或重新下载媒体。
-
-        Returns:
-            业务对象，按实际结果提供 state、pending_reads 字段。
-        """
+        """返回当前运行阶段与在途读取数。"""
         return {
             "state": "closed" if self._closed else "closing" if self._closing else "ready",
             "pending_reads": len(self._tasks),
         }
 
     async def prepare_request(self) -> JsonObject:
-        """只交付当前可用阶段。
-
-        Returns:
-            业务对象，按实际结果提供 state 字段。
-
-        Note:
-            在途读取数属于宿主资源诊断。
-        """
+        """返回供请求上下文使用的轻量状态。"""
         return {"state": self.snapshot()["state"]}
 
     @property
     def resources_released(self) -> bool:
-        """读取客户端真实关闭明证，不用在途数量推断连接池已经归还。"""
+        """返回 HTTP 客户端是否已关闭。"""
         return self._closed
 
     async def close(self) -> None:
-        """等待同一次真实收尾，调用者取消不能提前关闭客户端。"""
+        """拒绝新读取、等待在途任务完成后关闭 HTTP 客户端。"""
         self._closing = True
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._close(), name="image-close")
         await asyncio.shield(self._close_task)
 
     async def _close(self) -> None:
-        """已知读取拒绝已经属于逐次回执，仍须保留内部或权威提交故障。"""
         pending = tuple(self._tasks)
         results = await asyncio.gather(*pending, return_exceptions=True)
         failures = [
@@ -279,23 +237,7 @@ def images_blueprint(
     media_roots: tuple[Path, ...] | None = None,
     client_factory: Callable[[], httpx.AsyncClient] | None = None,
 ) -> PluginBlueprint:
-    """声明宿主默认 me.view_image，不要求通过 TOML 另启一个图像插件。
-
-    Args:
-        base_dir: 解析相对配置路径的基准目录。
-        client_factory: 为本次图像捕获创建独立 HTTP 客户端的工厂。 None 使用内置 HTTP
-            客户端工厂。
-
-    Returns:
-        对象、能力、依赖与延后构造入口组成的纯声明。
-
-    Raises:
-        ConfigError: 看图能力必须提供绝对的主配置基准目录。
-
-    Note:
-        app 将此 Blueprint 与 subject 对象同时装配，并借出同库 EvidencePort。
-        client_factory 只用于明确的传输替换；生产客户端不开隐式重试或自动重定向。
-    """
+    """构造宿主默认 me.view_image 能力蓝图。"""
     if not base_dir.is_absolute():
         raise ConfigError("看图能力必须提供绝对的主配置基准目录。")
     declaration = CapabilityDeclaration(

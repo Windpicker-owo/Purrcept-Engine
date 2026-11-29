@@ -15,7 +15,7 @@ import type {
   ModelUsagePeriod,
 } from "../contracts";
 import type { Route } from "../model/routes";
-import { EmptyNote, FilterPill, PageHeading, relative, StateMark, time } from "../ui/common";
+import { EmptyState, FilterPill, PageHeading, relative, StateMark, time } from "../ui/common";
 
 type ChartMode = "tokens" | "latency" | "calls";
 type DetailTab = "models" | "scopes" | "recent";
@@ -35,11 +35,11 @@ const CHART_MODES: readonly { value: ChartMode; label: string }[] = [
 
 const SCOPE_LABELS: Readonly<Record<string, string>> = {
   foreground: "主脑前台对话",
-  attention: "注意门控判断",
-  reflection: "记忆回顾整理",
-  behavior_review: "行为复盘评审",
-  behavior_analysis: "行为归纳分析",
+  attention: "快速注意判断",
+  summary: "历史摘要压缩",
   proactive: "主动空闲思考",
+  subagent: "后台子代理",
+  notebook: "手账记忆整理",
   other: "其他系统调用",
 };
 
@@ -98,12 +98,12 @@ function scopeLabel(scope: string): string {
   return SCOPE_LABELS[scope] ?? scope;
 }
 
-function outcomeState(outcome: string): { state: "completed" | "failed" | "warning" | "running"; label: string } {
+function outcomeState(outcome: string): { state: "completed" | "failed" | "warning" | "acting"; label: string } {
   switch (outcome) {
     case "succeeded":
       return { state: "completed", label: "成功" };
     case "running":
-      return { state: "running", label: "进行中" };
+      return { state: "acting", label: "进行中" };
     case "timed_out":
       return { state: "warning", label: "超时" };
     case "cancelled":
@@ -499,7 +499,7 @@ function RecentAttemptsTable({ attempts }: { attempts: readonly ModelRecentAttem
                 <td>{att.has_usage ? count(att.total_tokens) : "—"}</td>
                 <td>{formatLatency(att.latency_ms)}</td>
                 <td className="usage-col-status">
-                  <StateMark state={status.state} label={status.label} live={status.state === "running"} />
+                  <StateMark state={status.state} label={status.label} live={status.state === "acting"} />
                 </td>
               </tr>
             );
@@ -580,7 +580,7 @@ export function ModelUsagePage({
                 />
               ))}
             </fieldset>
-            <Button variant="secondary" disabled={loading} onClick={() => loadUsage(period)}>
+            <Button variant="secondary" loading={loading} onClick={() => loadUsage(period)}>
               刷新
             </Button>
           </div>
@@ -595,7 +595,7 @@ export function ModelUsagePage({
       </PageHeading>
 
       {error !== null ? (
-        <Feedback state="failed" scope="region" urgency="polite" persistence="until-resolved" title="无法读取统计数据">
+        <Feedback state="failed" scope="region" urgency="passive" persistence="until-resolved" title="无法读取统计数据">
           {error}
         </Feedback>
       ) : null}
@@ -676,7 +676,7 @@ export function ModelUsagePage({
       ) : null}
 
       {usage !== null && usage.total.attempts === 0 ? (
-        <EmptyNote
+        <EmptyState
           icon="activity"
           title="所选时间范围内暂无调用记录"
           action={
@@ -690,7 +690,7 @@ export function ModelUsagePage({
           }
         >
           发起模型请求后，这里会展示按时段聚合的用量趋势、平均与 P95 延迟以及各模型明细。
-        </EmptyNote>
+        </EmptyState>
       ) : null}
 
       {usage !== null && usage.total.attempts > 0 ? (

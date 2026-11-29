@@ -46,7 +46,10 @@ export function Navigation({ page, attentionCount }: { page: Page; attentionCoun
           <BrandMark />
         </a>
         {items.map((item) => {
-          const active = page === item.id || (item.id === "home" && page === "attention");
+          const active =
+            page === item.id ||
+            (item.id === "home" && page === "attention") ||
+            (item.id === "timeline" && page === "activities");
           return (
             <a
               key={item.id}
@@ -57,7 +60,7 @@ export function Navigation({ page, attentionCount }: { page: Page; attentionCoun
             >
               {active ? <motion.span layoutId="nav-current" className="nav-indicator" transition={transitions.move} aria-hidden="true" /> : null}
               <PageIcon name={item.icon} />
-              <span>{compact && item.id === "timeline" ? "记录" : item.label}</span>
+              <span>{item.label}</span>
               {item.id === "home" && attentionCount > 0 ? (
                 <span className="nav-count" aria-label={`${attentionCount} 项待处理`}>
                   {attentionCount}

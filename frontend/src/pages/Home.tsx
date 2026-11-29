@@ -7,8 +7,9 @@
  */
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { AnimatePresence, motion, MotionConfig, useReducedMotionConfig, type Transition } from "motion/react";
-import { ActionPath, Button, Icon, Mascot, STATES, transitions } from "@purrcept/cel";
+import { ActionPath, Button, Feedback, Icon, Mascot, STATES, transitions } from "@purrcept/cel";
 import type { ActionPathNode, AgentState } from "@purrcept/cel";
+import type { ConfigAlert } from "../App";
 import type { PanelClient, PanelState } from "../client";
 import type { Action, Snapshot } from "../contracts";
 import type { NotebookFileSummary } from "../model/admin";
@@ -153,6 +154,7 @@ export function Home({
   agent,
   attention,
   botName,
+  configAlert = null,
   go,
 }: {
   client: PanelClient;
@@ -160,6 +162,7 @@ export function Home({
   agent: AgentView;
   attention: readonly AttentionItem[];
   botName: string;
+  configAlert?: ConfigAlert | null;
   go: (route: Route) => void;
 }): ReactElement {
   const pathRef = useRef<HTMLDivElement>(null);
@@ -235,8 +238,31 @@ export function Home({
 
   const activeTabMeta = DESK_TABS.find((item) => item.key === deskTab) ?? DESK_TABS[0]!;
 
+  const hasSetupAlert = Boolean(configAlert && (configAlert.validationError || configAlert.placeholderWarnings.length > 0));
+
   return (
     <>
+      {hasSetupAlert && configAlert ? (
+        <Feedback
+          state={configAlert.validationError ? "failed" : "warning"}
+          scope="region"
+          urgency="actionable"
+          persistence="until-resolved"
+          title={
+            configAlert.validationError
+              ? "配置文件存在校验错误，请前往「设置」修正"
+              : `配置中仍有 ${configAlert.placeholderWarnings.length} 处模板占位值尚未填写`
+          }
+          actions={
+            <Button variant="secondary" onClick={() => go({ page: "system", id: null })}>
+              前往设置完善配置
+            </Button>
+          }
+        >
+          {configAlert.validationError ?? configAlert.placeholderWarnings[0]}
+        </Feedback>
+      ) : null}
+
       <section className="home-stage" aria-label="主体状态" data-state={agent.state}>
         <div className="home-stage-backdrop" aria-hidden="true">
           <span className="home-watermark">01 // COMPANION DESK</span>
@@ -573,10 +599,10 @@ export function Home({
           <section className="inline-strip" aria-labelledby="home-links-heading">
             <div className="strip-head">
               <span className="eyebrow" id="home-links-heading">
-                VOICE &amp; LINK // 在场感官与连接插槽
+                DEVICES &amp; LINKS // 在线设备与连接
               </span>
               <Button variant="ghost" onClick={() => go({ page: "devices", id: null })}>
-                {snapshot ? `全部 ${snapshot.devices.length} 个插槽` : "设备与声线"}
+                {snapshot ? `全部 ${snapshot.devices.length} 个设备` : "设备与声线"}
               </Button>
             </div>
             {!snapshot ? (
@@ -609,7 +635,7 @@ export function Home({
                     className="status-pill pc-focusable"
                     onClick={() => go({ page: "devices", id: null })}
                   >
-                    <span className="status-pill-name">+{snapshot.devices.length - 6} 项器官</span>
+                    <span className="status-pill-name">+{snapshot.devices.length - 6} 项能力</span>
                   </button>
                 ) : null}
               </div>

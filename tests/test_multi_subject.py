@@ -29,7 +29,7 @@ from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.audio.wav import encode_wav
 from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.infrastructure.logging import CliLogging, subject_logging
-from purrcept_engine.infrastructure.sqlite import store_inputs
+from purrcept_engine.infrastructure.sqlite import inputs as store_inputs
 from purrcept_engine.plugins.qq.plugin import factory_with_connector
 from purrcept_engine.values import JsonObject, decode_object
 
@@ -249,9 +249,11 @@ async def test_admin_routes_and_config_transaction(manifest: Path) -> None:
         def query_health(self) -> JsonObject:
             return {**super().query_health(), "phase": "running"}
 
+    from typing import cast
+
     transport = httpx.ASGITransport(
         create_app(
-            {key: RunningHost() for key in process.subjects},
+            {key: cast(EngineHost, RunningHost()) for key in process.subjects},
             process=process,
             port=8765,
             token="local",
@@ -645,13 +647,12 @@ async def test_qq_peer_observation_survives_mentions_and_private_messages(manife
                 assert db.execute(
                     "SELECT sender,disposition FROM peer_inputs WHERE input_id=?", (identity,)
                 ).fetchone() == ("kuri", "observe")
-                evidence = db.execute(
-                    "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=?", (identity,)
-                ).fetchone()
-                assert evidence
-                snapshot = json.loads(evidence[0])
-                assert "一起看雨" in snapshot["text"]
-                assert json.loads(snapshot["source_json"])["peer"] == {
+                from purrcept_engine.infrastructure.sqlite import evidence as evidence_sql
+
+                snapshot = evidence_sql.get_evidence(db, identity)
+                assert snapshot is not None
+                assert "一起看雨" in snapshot.text
+                assert json.loads(snapshot.source_json)["peer"] == {
                     "sender": "kuri",
                     "disposition": "observe",
                 }

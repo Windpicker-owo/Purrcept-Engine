@@ -1,36 +1,42 @@
-"""在目标会话自身上下文历史中计算一次历史摘要并在目标空闲事务中安装，不推进连续会话。
-
-HistoryMaintenance 借用目标会话模型及权威账本。先按容量选择旧完整轮次区间，保留
-原会话的 system 指令、工具声明与区间内原生消息，并在末尾追加专用
-user 压缩提示词提交一个逻辑请求；唯一传输重试仍由 ModelGenerationBackend 提供。
-完整候选用目标会话同一请求布局/计量分母复查，事务确认后才返回新版本。仅服务端
-明确超窗时缩小完整区间，失败归还占位；所有原历史及实际响应证据继续保留，不切换
-模型或裁剪轮内正文。摘要实际读取的材料遵守与前台相同的媒体大小清理规则；来源冻结与归档
-仍保留原检查点。
-"""
+"""历史媒体批量清理、会话上下文摘要计算与请求前自动历史准备。"""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import TYPE_CHECKING, Protocol
 
 from purrcept_core.models import (
+    AudioBlock,
+    ContentBlock,
     ConversationCheckpoint,
     FinishReason,
+    ImageBlock,
+    Message,
     MessageRole,
+    Model,
     ModelBackend,
     ModelContextWindowError,
+    ModelError,
     ModelRequest,
     ModelSettings,
+    PromptTemplate,
     SystemInstruction,
+    TextBlock,
+    ToolResultBlock,
     ToolSet,
     ToolSpec,
 )
+from purrcept_core.models.effects import Generate
 
-from purrcept_engine.domain.context.capacity import CapacityAssessment, CapacityError
+from purrcept_engine.domain.context.capacity import CapacityAssessment, CapacityError, UsageMeter
+from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+from purrcept_engine.domain.context.delivery import CapacityCheck, ToolDeliveryGate
 from purrcept_engine.domain.context.maintenance import (
+    SUMMARY_PROMPT,
     MaintenanceStore,
     Reservation,
     SummaryError,
@@ -38,14 +44,15 @@ from purrcept_engine.domain.context.maintenance import (
     SummarySource,
     build_summary_proposal,
     candidate_checkpoint,
+    freeze_summary_source,
     shorten_summary_source,
+    summary_message,
 )
-from purrcept_engine.domain.context.media_history import (
-    DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
-    HistoryMedia,
+from purrcept_engine.domain.context.presentation import (
+    DynamicReminder,
+    DynamicState,
+    receipt_messages_view,
 )
-from purrcept_engine.domain.context.summary_materials import summary_message
-from purrcept_engine.domain.context.templates import SUMMARY_PROMPT
 from purrcept_engine.domain.model_requests.models import (
     AttemptEvidence,
     AttemptStart,
@@ -66,27 +73,149 @@ from purrcept_engine.domain.model_requests.service import (
 )
 from purrcept_engine.errors import HostStateError
 from purrcept_engine.serialization import encode
-from purrcept_engine.values import JsonObject, decode_object
+from purrcept_engine.values import decode_object
 
-type CapacityCheck = Callable[[JsonObject], CapacityAssessment]
+if TYPE_CHECKING:
+    from purrcept_engine.domain.subject.models import SessionRecord, SessionScope
+
+_logger = logging.getLogger(__name__)
+
+DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES = 30_000_000
+
+EXPIRED_AUDIO_PROMPT = PromptTemplate("context.expired_audio", "历史语音输入已过期")
+EXPIRED_IMAGE_PROMPT = PromptTemplate("context.expired_image", "历史图片已过期")
+
 type SourceLayout = Callable[[ConversationCheckpoint], ModelRequest]
+
+
+class HistoryContext(Protocol):
+    """历史压缩触发与保护轮次的只读配置视图。"""
+
+    @property
+    def protected_turns(self) -> int: ...
+
+    @property
+    def summary_trigger(self) -> float: ...
+
+    @property
+    def media_cleanup_threshold_bytes(self) -> int: ...
+
+
+class HistoryStore(Protocol):
+    """请求前历史准备所需的会话读取与未决保护查询端口。"""
+
+    async def get_session(self, scope: SessionScope) -> SessionRecord: ...
+
+    async def protected_input_ids(self, input_ids: tuple[str, ...]) -> frozenset[str]: ...
+
+
+# ---------------------------------------------------------------------------
+# 历史媒体批量清理
+# ---------------------------------------------------------------------------
+
+
+def _expire_block(block: ContentBlock) -> ContentBlock:
+    if isinstance(block, AudioBlock):
+        return TextBlock(EXPIRED_AUDIO_PROMPT.render())
+    if isinstance(block, ImageBlock):
+        return TextBlock(EXPIRED_IMAGE_PROMPT.render())
+    if isinstance(block, ToolResultBlock):
+        content = tuple(_expire_block(item) for item in block.content)
+        if any(item is not original for item, original in zip(content, block.content, strict=True)):
+            return replace(block, content=content)
+    return block
+
+
+def _expire_message(message: Message) -> Message:
+    content = tuple(_expire_block(block) for block in message.content)
+    if any(item is not original for item, original in zip(content, message.content, strict=True)):
+        return replace(message, content=content)
+    return message
+
+
+def _expire_messages(messages: tuple[Message, ...]) -> tuple[Message, ...]:
+    return tuple(_expire_message(message) for message in receipt_messages_view(messages))
+
+
+def expire_history_media(checkpoint: ConversationCheckpoint) -> ConversationCheckpoint:
+    """将检查点中已完成轮次的历史图片、音频和回执音频编码替换为过期占位文本。"""
+    history = checkpoint.history
+    if not history.turn_boundaries:
+        return checkpoint
+    end = history.turn_boundaries[-1]
+    older = history.messages[:end]
+    projected = _expire_messages(older)
+    if projected == older:
+        return checkpoint
+    return replace(
+        checkpoint,
+        history=replace(history, messages=(*projected, *history.messages[end:])),
+    )
+
+
+class HistoryMedia:
+    """单轮处理内冻结的历史媒体批量清理控制器，当前轮次的新媒体始终保留。"""
+
+    def __init__(
+        self,
+        completed_messages: int,
+        *,
+        compiler: MaterialCompiler,
+        threshold_bytes: int = DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
+    ) -> None:
+        if completed_messages < 0 or threshold_bytes <= 0:
+            raise ValueError("历史媒体边界必须非负，清理阈值必须为正。")
+        self.completed_messages = completed_messages
+        self.compiler = compiler
+        self.threshold_bytes = threshold_bytes
+        self._original_prefix: tuple[Message, ...] = ()
+        self._expired_prefix: tuple[Message, ...] | None = None
+
+    def project(self, messages: tuple[Message, ...]) -> tuple[Message, ...]:
+        if self._expired_prefix is None:
+            return messages
+        if len(messages) < self.completed_messages:
+            raise RuntimeError("媒体清理边界超出实际历史。")
+        older = messages[: self.completed_messages]
+        if older == self._expired_prefix:
+            return messages
+        if older != self._original_prefix:
+            raise RuntimeError("已清理的历史媒体前缀在轮次中发生变化。")
+        return (*self._expired_prefix, *messages[self.completed_messages :])
+
+    def prepare(
+        self,
+        request: ModelRequest,
+        *,
+        model: str,
+        measured_request: ModelRequest | None = None,
+    ) -> ModelRequest:
+        if self._expired_prefix is None and self.completed_messages:
+            materials, _ = self.compiler(measured_request or request, model=model)
+            payload = decode_object(materials.encode("utf-8"))["payload"]
+            if not isinstance(payload, dict):
+                raise TypeError("SDK 编译材料必须包含 payload 对象。")
+            request_bytes = len(encode(payload).encode("utf-8"))
+            if request_bytes > self.threshold_bytes:
+                self._original_prefix = request.messages[: self.completed_messages]
+                self._expired_prefix = _expire_messages(self._original_prefix)
+                _logger.info(
+                    "[历史媒体清理] 请求 %d 字节超过阈值 %d，批量清理已完成历史的媒体。",
+                    request_bytes,
+                    self.threshold_bytes,
+                )
+        messages = self.project(request.messages)
+        return request if messages is request.messages else replace(request, messages=messages)
+
+
+# ---------------------------------------------------------------------------
+# 历史摘要计算与安装（HistoryMaintenance）
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True, slots=True)
 class HistoryResult:
-    """一次维护结果，只有installed_version存在时宿主才可采用candidate。
-
-    Attributes:
-        reservation: 当前所有者持有的工作名额，实际结束后才可归还。
-        proposal: 已冻结来源和内容的候选提案，提交前仍须验证。
-        installed_version: 本次摘要实际安装后的会话版本；None 表示没有安装。
-
-    Note:
-        实例字段在构造后不可重新赋值；嵌套值的冻结范围由字段所属契约决定。
-
-        reserved且版本为None表示提案已因目标状态变化失效，不是摘要安装成功；
-        already_attempted/stale/busy 不创建模型请求；已安装归档保留，未安装占位归还。
-    """
+    """一次历史摘要维护的执行结果，仅当 installed_version 非 None 时代表已安装。"""
 
     reservation: Reservation
     proposal: SummaryProposal | None = None
@@ -94,54 +223,23 @@ class HistoryResult:
 
 
 class _RequestCapture:
-    """确认begin_request后取得真实身份，其余提交完整委托原权威sink。"""
-
     def __init__(self, sink: RequestEvidenceSink) -> None:
-        """借用原证据端口，并为当前摘要记录真实逻辑请求身份。
-
-        Args:
-            sink: 接收逻辑请求及各次尝试事实的权威提交端口。
-        """
         self.sink = sink
         self.request_id: str | None = None
 
     async def begin_request(self, request: RequestEvidence) -> None:
-        """保存本次摘要的真实逻辑请求身份，并委托原证据端口提交。
-
-        Args:
-            request: 本次逻辑请求冻结的完整公开材料与因果身份。
-
-        Raises:
-            RuntimeError: 摘要只能提交一个逻辑请求。
-        """
         if self.request_id is not None:
             raise RuntimeError("摘要只能提交一个逻辑请求。")
         await self.sink.begin_request(request)
         self.request_id = request.request_id
 
     async def begin_attempt(self, start: AttemptStart) -> None:
-        """将实际尝试开始事实交给原权威证据端口。
-
-        Args:
-            start: 真实尝试开始前须持久化的编号、身份和截止事实。
-        """
         await self.sink.begin_attempt(start)
 
     async def finish_attempt(self, result: AttemptEvidence) -> None:
-        """将本次实际响应或失败证据提交到原证据端口。
-
-        Args:
-            result: 本次尝试的实际响应、失败分类与有限诊断。
-        """
         await self.sink.finish_attempt(result)
 
     async def finish_request(self, request_id: str, state: RequestOutcome) -> None:
-        """将逻辑请求终态提交到原证据端口。
-
-        Args:
-            request_id: 逻辑请求的稳定身份，用于查询或关联同一次受理。
-            state: 逻辑请求最终状态，独立于各次传输尝试。
-        """
         await self.sink.finish_request(request_id, state)
 
 
@@ -152,30 +250,13 @@ def summary_request(
     instructions: tuple[SystemInstruction, ...] = (),
     tools: ToolSet | tuple[ToolSpec, ...] = (),
 ) -> ModelRequest:
-    """在目标会话的原生可压缩历史区间后追加专用压缩提示，复用静态与历史缓存。
-
-    Args:
-        source: 已冻结的历史范围及所属会话版本。
-        output_tokens: 摘要模型配置声明的最大输出 token 数，包含提供方计入输出的推理。
-        instructions: 目标会话的稳定 system 指令序列，保持与原会话一致以复用缓存。
-        tools: 目标会话声明的工具集合或规格，保持静态前缀一致；提示词中严禁实际调用。
-
-    Returns:
-        按原会话消息顺序追加压缩指令的完整 Core 请求。
-
-    Note:
-        直接沿用原会话的多轮消息结构、工具调用记录与媒体，不把历史二次转码为
-        JSON 文本档案，避免结构转换导致信息丢失。静态材料仍可复用前缀缓存；调用方先选择
-        能容纳的完整区间，仍只派发一次逻辑请求，不重置预算。
-    """
+    """复用原会话静态前缀与原生可压缩历史，并在末尾追加压缩指令构造摘要请求。"""
     visible = source.checkpoint.history.messages[source.start_message : source.end_message]
     specs = tools.specs if isinstance(tools, ToolSet) else tuple(tools)
     return ModelRequest(
         (*visible, SUMMARY_PROMPT.message(MessageRole.USER)),
         instructions=instructions,
         tools=specs,
-        # 输出预算由模型配置拥有。推理模型可能先消耗大量输出 token，不能在
-        # 摘要路径另设隐藏上限，否则配置与容量预检都无法表达真实生成预算。
         settings=ModelSettings(max_output_tokens=output_tokens),
         metadata={"purpose": "context_maintenance", "target": source.owner_id},
     )
@@ -184,7 +265,6 @@ def summary_request(
 def _assessment(
     request: ModelRequest, model: str, capacity: CapacityCheck, compiler: MaterialCompiler
 ) -> CapacityAssessment:
-    """借用同一冻结SDK纯编译器，计量完整真实payload而不是摘要文字长度。"""
     materials, _ = compiler(request, model=model)
     envelope = decode_object(materials.encode())
     payload = envelope.get("payload")
@@ -205,30 +285,7 @@ async def prepare_summary_request(
     tools: ToolSet | tuple[ToolSpec, ...] = (),
     media_cleanup_threshold_bytes: int = DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
 ) -> tuple[SummarySource, ModelRequest]:
-    """派发前有界选择可容纳的旧完整区间，不消费模型请求或修改存储。
-
-    Args:
-        source: 已冻结的历史范围及所属会话版本。
-        output_tokens: 为本次生成预留的最大输出 token 数。
-        model: 本次调用使用的显式模型名，不在领域层推断替代模型。
-        capacity: 对完整实际请求执行容量核验的函数。
-        check_budget: 在准备和等待边界复核原批次预算的函数。
-        compiler: 按实际 SDK 布局冻结完整请求材料的纯编译器。
-        instructions: 目标会话的稳定 system 指令序列。
-        tools: 目标会话声明的工具集合或规格。
-        media_cleanup_threshold_bytes: 完整摘要请求的历史媒体批量清理阈值。
-
-    Returns:
-        冻结的摘要来源及按目标会话实际布局构造的完整请求。
-
-    Raises:
-        SummaryError: 最早一个完整历史轮次超过摘要输入预算，原文保持不变。
-
-    Note:
-        全部旧历史装不下时逐次减半轮数，最多检查对数次，不逐条删除正文。
-        保留检查点的其余历史供候选拼接；候选仍超额时不安装、不继续循环摘要。
-        输出声明或 JSON 编码错误不能被当成长度问题；最早一轮也装不下则明确失败。
-    """
+    """按模型预算二分缩短覆盖区间，选出可装下的最长旧历史片段。"""
     while True:
         check_budget()
         request = await prepare_off_loop(
@@ -240,7 +297,6 @@ async def prepare_summary_request(
                 tools=tools,
             )
         )
-        # 摘要同样先形成包含静态目录的真实请求，再按大小一次清理所读旧区间。
         media = HistoryMedia(
             len(request.messages) - 1,
             compiler=compiler,
@@ -270,13 +326,7 @@ async def prepare_summary_request(
 
 
 class HistoryMaintenance:
-    """主体创建的串行摘要计算所有者，宿主负责目标会话idle与内存采用。
-
-    run的deadline由调用方从本次维护接管时冻结，通常受600秒主动上限约束；
-    准备、数据库等待和重试共用此截止。source_layout必须是同一冻结目录、
-    工具和动态状态的完整下一请求回放，源与候选只改变历史。close撤销新调用
-    并收回本对象的模型包装借用，不关闭app持有的SDK资源或Store。
-    """
+    """串行执行历史压缩请求、核验净缩容并原子安装到会话存储。"""
 
     def __init__(
         self,
@@ -294,33 +344,13 @@ class HistoryMaintenance:
         observe_usage: UsageObserver | None = None,
         media_cleanup_threshold_bytes: int = DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
     ) -> None:
-        """固定命名资源与内置计量入口，失败不寻找另一模型。
-
-        Args:
-            store: 应用借出的领域存储端口，实际连接和关闭归资源所有者。
-            evidence: 接收逻辑请求及各次真实尝试的权威提交口。
-            backend: 显式注入的模型后端，资源取得和关闭归装配层。
-            compiler: 按实际 SDK 布局冻结完整请求材料的纯编译器。
-            model: 本次调用使用的显式模型名，不在领域层推断替代模型。
-            summary_capacity: 摘要模型自身的完整请求容量检查。
-            retry: 唯一传输重试策略，不额外叠加 SDK 隐式重试。
-            output_tokens: 为本次生成预留的最大输出 token 数。
-            diagnostic_bytes: 单次尝试允许保留的流诊断字节数，不裁剪原参数或完整响应。
-            observe_usage: 成功证据提交后的摘要输入用量保存入口；None 不保存锚点。
-            media_cleanup_threshold_bytes: 摘要请求的历史媒体批量清理阈值。
-            can_start: 实际派发前重新检查的资格回调，等待后仍须复核。 None
-                表示不附加调用方资格条件，宿主固定门槛仍生效。
-
-        Raises:
-            ValueError: 摘要输出上限必须是正整数。
-        """
-        self.compiler = compiler
         if (
             isinstance(output_tokens, bool)
             or not isinstance(output_tokens, int)
             or output_tokens < 1
         ):
             raise ValueError("摘要输出上限必须是正整数。")
+        self.compiler = compiler
         self.store, self.evidence, self.backend = store, evidence, backend
         self.model, self.summary_capacity, self.retry = model, summary_capacity, retry
         self.output_tokens, self.diagnostic_bytes, self.can_start = (
@@ -354,34 +384,12 @@ class HistoryMaintenance:
         source_capacity: CapacityCheck,
         deadline: float,
     ) -> HistoryResult:
-        """在原截止内维护完整旧区间，服务端超窗时减半重试。
-
-        Args:
-            source: 已冻结的历史范围及所属会话版本。
-            source_layout: 用原会话布局重建完整候选请求的函数。
-            source_model: 需要安装摘要的原会话模型名。
-            source_capacity: 原会话模型的候选历史容量检查。
-            deadline: 所属事件循环的绝对单调截止时间，不是 Unix 时间戳。
-
-        Returns:
-            本次维护结果；只有存在 installed_version 时才可采用候选历史。
-
-        Raises:
-            HostStateError: 同一历史维护所有者已有计算在途。
-            SummaryError: 典型拒绝原因：摘要需要完整无工具的STOP响应；摘要响应不是完整JSON对象；
-                摘要响应缺少非空summary正文。
-            RuntimeError: 摘要响应缺少真实请求提交身份。
-
-        Note:
-            有效响应及完整候选通过后委托目标idle/CAS事务。
-        """
+        """对冻结历史区间生成摘要并安装；若远端报超窗则减半区间重试。"""
         self._check()
         if self._active:
             raise HostStateError("同一历史维护所有者已有计算在途。")
         self._active = True
         try:
-            # 每次超窗只把完整区间减半；逻辑请求总数由可缩小次数约束，所有
-            # 传输重试、准备和候选校验仍共用调用方已经冻结的绝对截止。
             budget = RequestBudget(max_requests=source.turn_count.bit_length(), deadline=deadline)
             base = await prepare_off_loop(partial(source_layout, source.checkpoint))
             while True:
@@ -429,11 +437,6 @@ class HistoryMaintenance:
         source_model: str,
         source_capacity: CapacityCheck,
     ) -> HistoryResult:
-        """独占一份冻结覆盖的占位和模型借用；任何未安装结果都归还占位。
-
-        真实尝试留在模型请求账本，不把失败占位当成永久去重资格。
-        先关闭真实模型借用再归还占位，避免取消后仍在运行的模型与新计算重叠。
-        """
         reservation = await self._reserve(source)
         if reservation != "reserved":
             return HistoryResult(reservation)
@@ -498,14 +501,12 @@ class HistoryMaintenance:
                 await self.store.release_summary(source)
 
     async def _reserve(self, source: SummarySource) -> Reservation:
-        """取消等待不能遗失已接管占位；归还任务一直归本维护所有者持有。"""
         claim = asyncio.create_task(self.store.reserve_summary(source))
         try:
             return await asyncio.shield(claim)
         except asyncio.CancelledError:
 
             async def settle() -> None:
-                """只归还本任务实际取得的占位，不碰并发维护已持有的覆盖。"""
                 if await claim == "reserved":
                     await self.store.release_summary(source)
 
@@ -516,7 +517,6 @@ class HistoryMaintenance:
             raise
 
     def _cleanup_done(self, task: asyncio.Task[None]) -> None:
-        """收取再次取消后仍由本对象持有的归还结果，权威失败阻止后续维护。"""
         self._cleanups.discard(task)
         if not task.cancelled():
             error = task.exception()
@@ -524,17 +524,215 @@ class HistoryMaintenance:
                 self._cleanup_failure = error
 
     async def close(self) -> None:
-        """撤销新计算并收回包装，取消等待不会取消同一个后台清理任务。"""
+        """停止新压缩任务并收回在途模型包装与占位清理任务。"""
         self._closed = True
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._drain(), name="history-maintenance-close")
         await asyncio.shield(self._close_task)
 
     async def _drain(self) -> None:
-        """宿主总关闭期限由外层拥有，本清理不另起600秒或重置任何请求截止。"""
         if self._wrappers:
             await asyncio.gather(*(wrapper.close() for wrapper in tuple(self._wrappers)))
         while self._cleanups:
-            await asyncio.gather(*tuple(self._cleanups))
+            pending = [task for task in self._cleanups if not task.done()]
+            if pending:
+                await asyncio.gather(*pending)
+            elif self._cleanups:
+                await asyncio.sleep(0)
         if self._cleanup_failure is not None:
             raise self._cleanup_failure
+
+
+# ---------------------------------------------------------------------------
+# 请求前自动历史准备（HistoryPreparation）
+# ---------------------------------------------------------------------------
+
+
+def preview_request(
+    backend: ModelBackend,
+    model: str,
+    checkpoint: ConversationCheckpoint | None,
+    message: Message,
+    *,
+    instructions: tuple[SystemInstruction, ...],
+    tools: ToolSet,
+    settings: ModelSettings,
+    dynamic: DynamicState,
+    max_requests: int,
+) -> ModelRequest:
+    """借用 Core 对话状态机预览下一条将发出的完整 ModelRequest，不触发模型调用。"""
+    reminder = DynamicReminder(dynamic)
+    conversation = Model(backend, model).conversation(
+        instructions=instructions,
+        tools=tools,
+        settings=settings,
+        reminder_sources=(reminder,),
+        max_model_rounds=max_requests,
+        continuation_policy="client_managed",
+        request_budget=None,
+    )
+    if checkpoint is not None:
+        conversation.restore(checkpoint)
+    flow = conversation.ask(message)
+    try:
+        effect = next(flow)
+        if not isinstance(effect, Generate):
+            raise TypeError("Core 首个公开请求预览没有返回 Generate。")
+        return effect.request
+    finally:
+        flow.close()
+
+
+class HistoryPreparation:
+    """在会话空闲边界检查上下文占用并在达到阈值或显式睡眠时触发一次摘要压缩。"""
+
+    def __init__(
+        self,
+        store: HistoryStore,
+        maintenance: HistoryMaintenance,
+        *,
+        compiler: MaterialCompiler,
+        backend: ModelBackend,
+        model: str,
+        assess: CapacityCheck,
+        context: HistoryContext,
+        usage: UsageMeter | None = None,
+    ) -> None:
+        self.compiler = compiler
+        self.store, self.maintenance = store, maintenance
+        self.backend, self.model, self.assess, self.context = backend, model, assess, context
+        self.last_failure: str | None = None
+        self.usage = usage
+
+    async def __call__(
+        self,
+        session: SessionRecord,
+        message: Message,
+        *,
+        instructions: tuple[SystemInstruction, ...],
+        tools: ToolSet,
+        settings: ModelSettings,
+        dynamic: DynamicState,
+        budget: RequestBudget,
+        force: bool = False,
+    ) -> SessionRecord:
+        budget.check()
+        checkpoint = None
+        checkpoint_json = session.checkpoint_json
+        if checkpoint_json is not None:
+            checkpoint = await prepare_off_loop(lambda: decode_checkpoint(checkpoint_json))
+
+        def layout(candidate: ConversationCheckpoint | None) -> ModelRequest:
+            preview = preview_request(
+                self.backend,
+                self.model,
+                candidate,
+                message,
+                instructions=instructions,
+                tools=tools,
+                settings=settings,
+                dynamic=dynamic,
+                max_requests=budget.max_requests,
+            )
+            return ToolDeliveryGate(compiler=self.compiler).prepare(
+                preview,
+                model=self.model,
+                capacity=self.assess,
+                host_state=dynamic.host_payload,
+                reminder_key=DynamicReminder.source_id,
+                history_media=HistoryMedia(
+                    candidate.history.turn_boundaries[-1]
+                    if candidate is not None and candidate.history.turn_boundaries
+                    else 0,
+                    compiler=self.compiler,
+                    threshold_bytes=self.context.media_cleanup_threshold_bytes,
+                ),
+            )
+
+        def measure() -> tuple[CapacityAssessment, int | None]:
+            request = layout(checkpoint)
+            materials, _ = self.compiler(request, model=self.model)
+            payload = decode_object(materials.encode("utf-8")).get("payload")
+            if not isinstance(payload, dict):
+                raise TypeError("Core 实际布局缺少 SDK payload。")
+            history_unchanged = (
+                checkpoint is None
+                or request.messages[: len(checkpoint.history.messages)]
+                == checkpoint.history.messages
+            )
+            observed = (
+                self.usage.history_input_tokens(payload, checkpoint_json)
+                if self.usage and history_unchanged
+                else None
+            )
+            return self.assess(payload), observed
+
+        before, observed = await prepare_off_loop(measure)
+        budget.check()
+        observed_due = (
+            observed is not None and observed / before.input_budget >= self.context.summary_trigger
+        )
+        if (not force and not before.maintenance_due and not observed_due) or checkpoint is None:
+            return session
+
+        identities: list[str] = []
+        sources: list[tuple[str, ...]] = []
+        for item in checkpoint.history.messages:
+            evidence = item.metadata.get("evidence", ())
+            if not isinstance(evidence, (tuple, list)):
+                raise TypeError("Engine 历史来源元数据格式无效。")
+            selected: list[str] = []
+            for value in evidence:
+                if not isinstance(value, str):
+                    raise TypeError("Engine 历史来源元数据格式无效。")
+                selected.append(value)
+            sources.append(tuple(selected))
+            identities.extend(selected)
+        protected = await self.store.protected_input_ids(tuple(identities))
+        positions = tuple(
+            index
+            for index, source_ids in enumerate(sources)
+            if any(identity in protected for identity in source_ids)
+        )
+        source = freeze_summary_source(
+            checkpoint,
+            owner_id=session.scope,
+            source_version=session.version,
+            protected_turns=self.context.protected_turns,
+            protected_message_indices=positions,
+        )
+        if source is None and (observed_due or not before.within_budget):
+            source = freeze_summary_source(
+                checkpoint,
+                owner_id=session.scope,
+                source_version=session.version,
+                protected_turns=0,
+                protected_message_indices=positions,
+            )
+        if source is None:
+            return session
+        budget.check()
+        try:
+            await self.maintenance.run(
+                source,
+                source_layout=layout,
+                source_model=self.model,
+                source_capacity=self.assess,
+                deadline=budget.deadline,
+            )
+        except (SummaryError, CapacityError, ModelError, TimeoutError) as error:
+            budget.check()
+            self.last_failure = f"{type(error).__name__}: {error}"
+            _logger.warning(
+                "历史维护失败，保留原版本继续运行：%s",
+                self.last_failure,
+                extra={"error_type": type(error).__name__},
+                exc_info=True,
+            )
+        else:
+            self.last_failure = None
+        budget.check()
+        return await self.store.get_session(session.scope)
+
+    async def close(self) -> None:
+        await self.maintenance.close()

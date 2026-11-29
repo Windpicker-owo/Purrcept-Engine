@@ -46,10 +46,14 @@ from purrcept_engine.app.config import RetrySettings
 from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
 from purrcept_engine.domain.context.delivery import ToolDeliveryGate
-from purrcept_engine.domain.context.history import prepare_summary_request, summary_request
-from purrcept_engine.domain.context.history_preparation import preview_request
+from purrcept_engine.domain.context.history import (
+    HistoryMedia,
+    expire_history_media,
+    prepare_summary_request,
+    preview_request,
+    summary_request,
+)
 from purrcept_engine.domain.context.maintenance import freeze_summary_source
-from purrcept_engine.domain.context.media_history import HistoryMedia, expire_history_media
 from purrcept_engine.domain.inputs.models import (
     InputContext,
     InputSource,
@@ -381,7 +385,7 @@ def _capacity(payload: JsonObject):
     )
 
 
-@pytest.mark.parametrize("scope", ["foreground", "behavior_review"])
+@pytest.mark.parametrize("scope", ["foreground"])
 async def test_under_threshold_history_survives_tool_rounds_retry_failure_and_reopen(
     tmp_path: Path,
     scope: SessionScope,

@@ -1,4 +1,59 @@
-"""提供模型请求证据、整轮预算与唯一重试规则的领域命名空间。
+"""模型请求、重试与证据记录领域模块导出。"""
 
-具体值、端口与服务从所属模块导入；导入此包不取得资源或启动工作任务。
-"""
+from purrcept_engine.domain.model_requests.models import (
+    AttemptEvidence,
+    AttemptOutcome,
+    AttemptRecord,
+    AttemptStart,
+    BodyStatus,
+    ContentKind,
+    FailureEvidence,
+    RequestEvidence,
+    RequestKind,
+    RequestOutcome,
+    RequestRecord,
+    RequestScope,
+    validate_supported_contents,
+)
+from purrcept_engine.domain.model_requests.ports import (
+    MaterialCompiler,
+    RequestEvidenceSink,
+    RetryPolicy,
+    UsageObserver,
+)
+from purrcept_engine.domain.model_requests.service import (
+    ModelDecisionBackend,
+    ModelGenerationBackend,
+    RequestBudget,
+    RequestBudgetExceeded,
+    classify_failure,
+    prepare_off_loop,
+    redact_error_text,
+)
+
+__all__ = [
+    "AttemptEvidence",
+    "AttemptOutcome",
+    "AttemptRecord",
+    "AttemptStart",
+    "BodyStatus",
+    "ContentKind",
+    "FailureEvidence",
+    "MaterialCompiler",
+    "ModelDecisionBackend",
+    "ModelGenerationBackend",
+    "RequestBudget",
+    "RequestBudgetExceeded",
+    "RequestEvidence",
+    "RequestEvidenceSink",
+    "RequestKind",
+    "RequestOutcome",
+    "RequestRecord",
+    "RequestScope",
+    "RetryPolicy",
+    "UsageObserver",
+    "classify_failure",
+    "prepare_off_loop",
+    "redact_error_text",
+    "validate_supported_contents",
+]

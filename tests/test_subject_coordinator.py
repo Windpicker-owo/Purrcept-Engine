@@ -15,12 +15,10 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
 
 import pytest
 from purrcept_core.models import (
     AudioBlock,
-    AudioBytes,
     ChoiceAnswer,
     ChoiceProbability,
     ChoiceQuestion,
@@ -50,7 +48,6 @@ from purrcept_engine.domain.context.capacity import (
     check_capacity,
 )
 from purrcept_engine.domain.context.materials import media_blocks
-from purrcept_engine.domain.evidence.service import EvidenceService
 from purrcept_engine.domain.execution.catalog import (
     CapabilityDeclaration,
     Catalog,
@@ -70,7 +67,6 @@ from purrcept_engine.domain.subject.attention import ATTENTION_QUESTION, Attenti
 from purrcept_engine.domain.subject.attention_service import AttentionResult
 from purrcept_engine.domain.subject.expression import ExpressionAssessment
 from purrcept_engine.domain.subject.foreground_tools import format_character_card
-from purrcept_engine.domain.subject.prompts import ATTENTION_IDENTITY_PROMPT
 from purrcept_engine.domain.subject.service import SubjectService
 from purrcept_engine.domain.subject.session import DynamicState
 from purrcept_engine.domain.subject.settings import CoordinatorSettings, SubjectModel
@@ -173,7 +169,6 @@ class _Rig:
     execution: ExecutionService
     generation: _Generation
     decision: _Decision
-    chat_attention: _Generation
     effects: list[str]
     refreshes: list[int]
     tails: list[str]
@@ -184,7 +179,6 @@ async def _rig(
     directory: Path,
     *,
     attention: bool = True,
-    attention_kind: Literal["decision", "generation"] = "decision",
     settings: CoordinatorSettings | None = None,
     decision_limit: int = 100_000,
 ) -> _Rig:
@@ -224,7 +218,6 @@ async def _rig(
         generation = _Generation()
         decision = _Decision()
         decision.release.set()
-        chat_attention = _Generation()
         refreshes: list[int] = []
         tails: list[str] = []
 
@@ -253,7 +246,6 @@ async def _rig(
 
         coordinator = SubjectService(
             store,
-            EvidenceService(store.evidence),
             store.evidence,
             catalog,
             subject=SubjectModel(
@@ -266,22 +258,13 @@ async def _rig(
                 supports_contents=("text", "image", "audio"),
             ),
             attention=AttentionModel(
-                decision if attention_kind == "decision" else chat_attention,
-                "typed/test" if attention_kind == "decision" else "openai/attention",
-                (lambda payload: check_capacity(payload, DecisionCapacity(decision_limit)))
-                if attention_kind == "decision"
-                else (
-                    lambda payload: check_capacity(
-                        payload,
-                        GenerationCapacity(decision_limit + 256, 256),
-                    )
-                ),
+                decision,
+                "typed/test",
+                lambda payload: check_capacity(payload, DecisionCapacity(decision_limit)),
                 _Retry(),
-                kind=attention_kind,
                 profile=format_character_card({"name": "小绒", "notes": "别称绒绒 {profile}"}),
-                output_tokens=None if attention_kind == "decision" else 256,
                 compiler=compile_materials,
-                supports_contents=("text", "image", "audio"),
+                supports_contents=("text", "image"),
             )
             if attention
             else None,
@@ -306,7 +289,6 @@ async def _rig(
             execution,
             generation,
             decision,
-            chat_attention,
             effects,
             refreshes,
             tails,
@@ -401,31 +383,11 @@ class _ExpressionDecision:
         return DecisionResponse(tuple(answers))
 
 
-@pytest.mark.parametrize("kind", ["decision", "generation"])
-async def test_expression_is_delivered_only_after_batch_adoption(rig: _Rig, kind: str) -> None:
-    """两类实际请求经过临时库提交；重复/旧版本采用不能再次驱动身体。"""
+async def test_expression_is_delivered_only_after_batch_adoption(rig: _Rig) -> None:
+    """专用判断请求经过临时库提交；重复/旧版本采用不能再次驱动身体。"""
     attention = rig.coordinator.attention
     assert attention is not None
-    if kind == "decision":
-        attention = replace(attention, backend=_ExpressionDecision(), expression=True)
-    else:
-        rig.chat_attention.responses.append(
-            ModelResponse(
-                Message.assistant(
-                    '{"attention":"observe","reason":"阅读工作", "expression": {'
-                    '"emotion":"curious","emotion_confidence":0.72,'
-                    '"focus":"work","focus_confidence":0.83}}'
-                )
-            )
-        )
-        attention = replace(
-            attention,
-            backend=rig.chat_attention,
-            kind="generation",
-            output_tokens=500,
-            expression=True,
-        )
-    rig.coordinator.attention = attention
+    rig.coordinator.attention = replace(attention, backend=_ExpressionDecision(), expression=True)
     delivered: list[ExpressionAssessment] = []
 
     def receive(assessment: ExpressionAssessment, *, deadline: float, urgent: bool) -> None:
@@ -445,7 +407,7 @@ async def test_expression_is_delivered_only_after_batch_adoption(rig: _Rig, kind
     result = await rig.coordinator.attention_service.evaluate((record,), background={})
     assert result.expression is not None and delivered == []
     assert result.expression.focus == "work" and result.expression.focus_confidence == 0.83
-    assert result.expression.emotion == ("unchanged" if kind == "decision" else "curious")
+    assert result.expression.emotion == "unchanged"
     rig.coordinator.coordinator.expected = (submitted,)
     await rig.coordinator.coordinator.adopt(result)
     assert delivered == [result.expression]
@@ -462,37 +424,7 @@ async def test_expression_is_delivered_only_after_batch_adoption(rig: _Rig, kind
     assert delivered == [result.expression]
 
 
-@pytest.mark.parametrize(
-    "expression",
-    [
-        "null",
-        '{"emotion":"warm"}',
-        '{"emotion":"warm","emotion_confidence":1.1,"focus":"chat","focus_confidence":0.9}',
-    ],
-)
-async def test_invalid_generated_expression_cannot_reach_body(rig: _Rig, expression: str) -> None:
-    """附加字段错误保留原紧急级别和明确失败说明，不能作为有效姿态泄漏。"""
-    attention = rig.coordinator.attention
-    assert attention is not None
-    rig.coordinator.attention = replace(
-        attention, backend=rig.chat_attention, kind="generation", output_tokens=500, expression=True
-    )
-    rig.chat_attention.responses.append(
-        ModelResponse(
-            Message.assistant(
-                '{"attention":"urgent","reason":"test","expression":' + expression + "}"
-            )
-        )
-    )
-    identity = await _admit(rig, "invalid-expression", "测试刺激")
-    record = await rig.store.get_input(identity)
-    assert record is not None
-    result = await rig.coordinator.attention_service.evaluate((record,), background={})
-    assert result.expression is None and result.level == "urgent"
-    assert '"state":"invalid"' in result.reason and result.request_id is not None
-
-
-async def test_real_core_uses_fixed_directory_five_tools_and_internal_final(rig: _Rig) -> None:
+async def test_real_core_uses_fixed_directory_four_tools_and_internal_final(rig: _Rig) -> None:
     identity = await _admit(rig, "current", "正文的后段不会被注意预览删除。")
     await rig.coordinator.start()
     await _stage(rig, identity, "processed")
@@ -519,7 +451,6 @@ async def test_real_core_uses_fixed_directory_five_tools_and_internal_final(rig:
         "read_evidence",
         "plan_wakeup",
         "resolve_plan",
-        "respond_supervision",
     ]
     assert rig.effects == []
     state = await rig.store.input_processing(identity)
@@ -883,12 +814,11 @@ async def test_attention_capacity_failure_preserves_whole_batch_for_foreground(
         await value.store.close()
 
 
-@pytest.mark.parametrize("kind", ["decision", "generation"])
 async def test_attention_counts_complete_profile_in_capacity_without_silently_dropping_it(
-    tmp_path: Path, kind: Literal["decision", "generation"]
+    tmp_path: Path,
 ) -> None:
     """短刺激也可能因角色卡超窗；保留未完成判断并唤醒，不裁角色或误判 observe。"""
-    value = await _rig(tmp_path, attention_kind=kind, decision_limit=10_000)
+    value = await _rig(tmp_path, decision_limit=10_000)
     assert value.coordinator.attention is not None
     value.coordinator.attention = replace(
         value.coordinator.attention, profile="固定角色卡的完整生活背景。" * 2000
@@ -897,7 +827,7 @@ async def test_attention_counts_complete_profile_in_capacity_without_silently_dr
         identity = await _admit(value, "profile-capacity", "小绒，在吗？")
         await value.coordinator.start()
         await _stage(value, identity, "processed")
-        assert not value.decision.requests and not value.chat_attention.requests
+        assert not value.decision.requests
         assert len(value.generation.requests) == 1
         assert "over_capacity" in value.generation.requests[0].messages[-1].text
     finally:
@@ -1318,7 +1248,12 @@ async def test_corrupt_admitted_blob_is_authority_failure_not_wake(
             value, "corrupt", "媒体", media=(MediaAsset(b"pixels", "image/png"),)
         )
         with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
-            connection.execute("UPDATE media SET content=?", (b"corrupt",))
+            rel_row = connection.execute("SELECT rel_path FROM media").fetchone()
+            if rel_row is not None and isinstance(rel_row[0], str) and rel_row[0]:
+                (tmp_path / "media" / rel_row[0]).write_bytes(b"corrupt")
+            else:
+                connection.execute("UPDATE media SET content=?", (b"corrupt",))
+        connection.close()
         await value.coordinator.start()
         await observed.wait()
         with pytest.raises(StorageError):
@@ -1383,16 +1318,13 @@ async def test_explicit_decision_refusal_is_uncompleted_attention_once(rig: _Rig
     assert "DecisionResponseError" in rig.generation.requests[0].messages[-1].text
 
 
-@pytest.mark.parametrize("declares_audio", [False, True])
 async def test_text_only_models_receive_media_placeholders_and_keep_original_evidence(
     rig: _Rig,
-    declares_audio: bool,
 ) -> None:
     assert rig.coordinator.attention is not None
-    rig.coordinator.attention = replace(
-        rig.coordinator.attention,
-        supports_contents=("text", "audio") if declares_audio else ("text",),
-    )
+    with pytest.raises(ValueError, match="仅支持 text 与 image"):
+        replace(rig.coordinator.attention, supports_contents=("text", "audio"))
+    rig.coordinator.attention = replace(rig.coordinator.attention, supports_contents=("text",))
     rig.coordinator.subject = replace(rig.coordinator.subject, supports_contents=("text",))
     identity = await _admit(
         rig,
@@ -1561,123 +1493,6 @@ async def test_large_failed_inputs_do_not_replay_into_later_requests(rig: _Rig) 
         assert processing is not None and processing.stage == "failed"
 
 
-async def test_generation_attention_uses_configured_model_original_rules_and_no_tools(
-    tmp_path: Path,
-) -> None:
-    value = await _rig(tmp_path, attention_kind="generation")
-    value.chat_attention.responses.append(
-        ModelResponse(Message.assistant('{"attention":"observe","reason":"整批只记录"}'))
-    )
-    try:
-        identity = await _admit(value, "chat", "完整当前正文" + "尾部否定" * 300)
-        await value.coordinator.start()
-        await _stage(value, identity, "submitted")
-        assert not value.decision.requests and not value.generation.requests
-        assert value.chat_attention.models == ["openai/attention"]
-        request = value.chat_attention.requests[0]
-        assert request.tools == () and request.settings.max_output_tokens == 256
-        assert request.instructions == (
-            SystemInstruction.from_text(
-                ATTENTION_IDENTITY_PROMPT.render(
-                    {
-                        "profile": format_character_card(
-                            {"name": "小绒", "notes": "别称绒绒 {profile}"}
-                        ),
-                        "rules": ATTENTION_QUESTION.instructions,
-                    }
-                )
-                + '只返回 JSON {"attention":"observe|wake|urgent","reason":"理由"}。'
-            ),
-        )
-        assert request.messages[-1].text.count("尾部否定") == 300
-        instruction = request.instructions[0].content[0]
-        assert isinstance(instruction, TextBlock)
-        assert value.coordinator.catalog.instructions not in instruction.text
-        processing = await value.store.input_processing(identity)
-        assert processing is not None and processing.attention_request_id is not None
-        evidence = await value.store.get_request(processing.attention_request_id)
-        assert evidence is not None and evidence.request.kind == "generation"
-        assert evidence.request.scope.owner_id == "attention"
-    finally:
-        await value.coordinator.close()
-        await value.execution.close()
-        await value.store.close()
-
-
-@pytest.mark.parametrize(
-    "reply",
-    ["not JSON", "[]", '{"attention":"unlisted"}', '{"attention":"observe","attention":"urgent"}'],
-)
-async def test_bad_generation_attention_is_uncompleted_once_without_other_model(
-    tmp_path: Path, reply: str
-) -> None:
-    value = await _rig(tmp_path, attention_kind="generation")
-    value.chat_attention.responses.append(ModelResponse(Message.assistant(reply)))
-    try:
-        identity = await _admit(value, "bad", "不能用残缺判断丢输入")
-        await value.coordinator.start()
-        await _stage(value, identity, "processed")
-        assert len(value.chat_attention.requests) == 1 and not value.decision.requests
-        assert len(value.generation.requests) == 1
-        assert "DecisionResponseError" in value.generation.requests[0].messages[-1].text
-    finally:
-        await value.coordinator.close()
-        await value.execution.close()
-        await value.store.close()
-
-
-async def test_generation_attention_retry_keeps_same_input_and_configured_model(
-    tmp_path: Path,
-) -> None:
-    value = await _rig(tmp_path, attention_kind="generation")
-    value.chat_attention.responses.extend(
-        (
-            ModelUnavailableError("temporarily unavailable"),
-            ModelResponse(Message.assistant('{"attention":"wake"}')),
-        )
-    )
-    try:
-        identity = await _admit(value, "retry", "相同逻辑请求")
-        await value.coordinator.start()
-        await _stage(value, identity, "processed")
-        assert value.chat_attention.models == ["openai/attention", "openai/attention"]
-        assert value.chat_attention.requests[0] is value.chat_attention.requests[1]
-        assert not value.decision.requests and len(value.generation.requests) == 1
-        assert "model.batch_judgment" in value.generation.requests[0].messages[-1].text
-    finally:
-        await value.coordinator.close()
-        await value.execution.close()
-        await value.store.close()
-
-
-async def test_generation_attention_cannot_run_returned_tool_proposals(tmp_path: Path) -> None:
-    value = await _rig(tmp_path, attention_kind="generation")
-    value.chat_attention.responses.append(
-        ModelResponse(
-            Message(
-                MessageRole.ASSISTANT,
-                (
-                    TextBlock('{"attention":"observe"}'),
-                    ToolCallBlock(
-                        "forbidden", "play_action", arguments={"action_code": "return 1"}
-                    ),
-                ),
-            )
-        )
-    )
-    try:
-        identity = await _admit(value, "tool", "注意不得执行行动")
-        await value.coordinator.start()
-        await _stage(value, identity, "processed")
-        assert value.effects == [] and len(value.chat_attention.requests) == 1
-        assert len(value.generation.requests) == 1
-        assert "DecisionResponseError" in value.generation.requests[0].messages[-1].text
-    finally:
-        await value.coordinator.close()
-        await value.execution.close()
-        await value.store.close()
-
-
 def test_attention_has_no_defer_option() -> None:
     assert "defer" not in {option.value for option in ATTENTION_QUESTION.choices}
 
@@ -1703,57 +1518,6 @@ async def test_constructor_failure_closes_already_opened_store(
     assert len(closed) == 1
 
 
-@pytest.mark.parametrize("attention_audio", [True, False])
-async def test_generation_attention_preserves_native_audio_with_builtin_estimate(
-    tmp_path: Path,
-    attention_audio: bool,
-) -> None:
-    value = await _rig(tmp_path, attention_kind="generation")
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as writer:
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(16_000)
-        writer.writeframes(b"\0\0" * 160)
-    audio = buffer.getvalue()
-    encoded_audio = base64.b64encode(audio).decode("ascii").encode("ascii")
-
-    def fixture_capacity(payload: JsonObject) -> CapacityAssessment:
-        """真实统一估算须计入同一原声的完整 base64 表示。"""
-        assert encoded_audio in encode_json(payload)
-        return check_capacity(payload, GenerationCapacity(300_000, 4096))
-
-    assert value.coordinator.attention is not None
-    value.coordinator.attention = replace(
-        value.coordinator.attention,
-        capacity=fixture_capacity if attention_audio else value.coordinator.attention.capacity,
-        supports_contents=("text", "audio") if attention_audio else ("text",),
-    )
-    value.coordinator.subject = replace(value.coordinator.subject, capacity=fixture_capacity)
-    value.chat_attention.responses.append(ModelResponse(Message.assistant('{"attention":"wake"}')))
-    try:
-        identity = await _admit(
-            value, "native", "原音随输入", media=(MediaAsset(audio, "audio/wav"),)
-        )
-        await value.coordinator.start()
-        await _stage(value, identity, "processed")
-        assert not value.decision.requests and len(value.chat_attention.requests) == 1
-        request = value.chat_attention.requests[0]
-        blocks = request.messages[0].content
-        if attention_audio:
-            block = next(block for block in blocks if isinstance(block, AudioBlock))
-            assert isinstance(block.source, AudioBytes) and block.source.data == audio
-        else:
-            assert all(isinstance(block, TextBlock) for block in blocks)
-            assert "未交付原件" in request.messages[0].text
-        foreground = value.generation.requests[0]
-        assert any(isinstance(block, AudioBlock) for block in foreground.messages[-1].content)
-    finally:
-        await value.coordinator.close()
-        await value.execution.close()
-        await value.store.close()
-
-
 async def test_close_waits_for_already_finished_commit_callback(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1771,3 +1535,196 @@ async def test_close_waits_for_already_finished_commit_callback(
     monkeypatch.setattr(service.session, "close", finish_session)
     await service.close()
     assert not service.commits and service.failure is None
+
+
+@pytest.mark.asyncio
+async def test_foreground_accepts_failed_turn_across_multi_turn_and_mid_turn_intake(
+    rig: _Rig,
+) -> None:
+    """真实 Store+ContinuousSession+ForegroundService：多轮失败承接与中途并入不破坏边界校验。"""
+    from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+
+    # Turn 1 成功；Turn 2 两次尝试均失败；Turn 3 首轮调用工具触发中途并入，随后完成；Turn 4 成功。
+    rig.generation.blocks[4] = asyncio.Event()
+    rig.generation.responses.extend(
+        (
+            ModelResponse(Message.assistant("第一轮完成")),
+            ModelUnavailableError("turn2-attempt1"),
+            ModelUnavailableError("turn2-attempt2"),
+            ModelResponse(
+                Message(
+                    MessageRole.ASSISTANT,
+                    (
+                        ToolCallBlock(
+                            "echo-t3",
+                            "play_action",
+                            arguments={
+                                "action_code": "from world import me\n"
+                                'return await me.console.echo(text="turn3-tool")'
+                            },
+                        ),
+                    ),
+                )
+            ),
+            ModelResponse(Message.assistant("第三轮承接并融合中途输入后完成")),
+            ModelResponse(Message.assistant("第四轮正常继续")),
+        )
+    )
+    await rig.coordinator.start()
+
+    in1 = await _admit(rig, "multi-1", "第一轮输入", context=InputContext(minimum_wake=True))
+    await _stage(rig, in1, "processed")
+    assert (await rig.store.get_session("foreground")).version == 1
+
+    in2 = await _admit(rig, "multi-2", "第二轮会失败", context=InputContext(minimum_wake=True))
+    await _stage(rig, in2, "failed")
+    failures = await rig.store.failed_turns("foreground")
+    assert len(failures) == 1
+    failed_turn_id = failures[0].turn_id
+    assert (await rig.store.get_session("foreground")).version == 1
+
+    # Turn 3 承接 Turn 2，并在工具返回前中途并入新刺激。
+    in3 = await _admit(rig, "multi-3", "第三轮初始输入", context=InputContext(minimum_wake=True))
+    for _ in range(4):
+        await asyncio.wait_for(rig.generation.arrivals.get(), 5)
+    intake_id = await _admit(
+        rig, "multi-3-intake", "第三轮中途补充", context=InputContext(minimum_wake=True)
+    )
+    await _stage(rig, intake_id, "foreground")
+    rig.generation.blocks[4].set()
+    await _stage(rig, in3, "processed")
+    await _stage(rig, intake_id, "processed")
+
+    assert rig.store.authority_failure is None
+    assert rig.coordinator.failure is None
+    assert await rig.store.failed_turns("foreground") == ()
+    session_after_t3 = await rig.store.get_session("foreground")
+    assert session_after_t3.version == 2 and session_after_t3.checkpoint_json is not None
+    cp3 = decode_checkpoint(session_after_t3.checkpoint_json)
+    assert len(cp3.history.turn_boundaries) == 2
+    t3_start = cp3.history.turn_boundaries[0]
+    assert cp3.history.messages[t3_start].metadata.get("accepted_failures") == (failed_turn_id,)
+    assert any("第三轮中途补充" in message.text for message in cp3.history.messages[t3_start + 1 :])
+    with sqlite3.connect(rig.directory / "state.sqlite3") as connection:
+        row = connection.execute(
+            "SELECT presented_in FROM failed_turns WHERE turn_id = ?", (failed_turn_id,)
+        ).fetchone()
+    assert row is not None and isinstance(row[0], str) and row[0] != failed_turn_id
+
+    # Turn 4 继续正常运行。
+    in4 = await _admit(rig, "multi-4", "第四轮输入", context=InputContext(minimum_wake=True))
+    await _stage(rig, in4, "processed")
+    assert (await rig.store.get_session("foreground")).version == 3
+    assert rig.store.authority_failure is None
+    assert rig.coordinator.failure is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_foreground_accepts_failed_turn_after_full_or_tail_history_compaction(
+    rig: _Rig, pinned: bool
+) -> None:
+    """复现真实线上崩溃：历史压缩将旧轮次压到尾部（全量或钉选后尾部摘要）后承接失败轮次。"""
+    from purrcept_engine.app.config import ContextSettings, RetrySettings
+    from purrcept_engine.domain.context.capacity import assess_capacity
+    from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+    from purrcept_engine.domain.context.history import HistoryMaintenance, HistoryPreparation
+    from purrcept_engine.domain.evidence.models import WakeupPlan
+
+    summary_backend = _Generation(
+        responses=deque((ModelResponse(Message.assistant('{"summary":"已压缩早期完整对话。"}')),))
+    )
+    maintenance = HistoryMaintenance(
+        rig.store,
+        rig.store,
+        summary_backend,
+        model="openai/summary",
+        retry=RetrySettings(attempts=1),
+        summary_capacity=lambda payload: check_capacity(payload, GenerationCapacity(300_000, 256)),
+        output_tokens=256,
+        diagnostic_bytes=1024,
+        compiler=compile_materials,
+    )
+    # 先装配紧凑容量评估器，在 2 轮长文本后触发 protected_turns=0 回退压缩。
+    preparation = HistoryPreparation(
+        rig.store,
+        maintenance,
+        backend=rig.generation,
+        model="openai/test",
+        assess=lambda payload: assess_capacity(payload, GenerationCapacity(8_000, 1000)),
+        context=ContextSettings(protected_turns=2),
+        compiler=compile_materials,
+    )
+    try:
+        await rig.coordinator.start()
+        # 前 2 轮正常完成（暂不开启历史压缩，积累足量旧消息）。
+        first_id = await _admit(
+            rig,
+            "compact-1",
+            "第一轮长对话：" + "甲" * 3500,
+            context=InputContext(minimum_wake=True),
+        )
+        await _stage(rig, first_id, "processed")
+        second_id = await _admit(
+            rig,
+            "compact-2",
+            "第二轮长对话：" + "乙" * 3500,
+            context=InputContext(minimum_wake=True),
+        )
+        await _stage(rig, second_id, "processed")
+        if pinned:
+            await rig.store.evidence.plan_wakeup(
+                WakeupPlan(
+                    id="pin-turn-0", due=time.time() + 3600, reason="钉选首轮", evidence=first_id
+                )
+            )
+
+        # Turn 3 失败并记入 failed_turns。
+        rig.generation.responses.extend(
+            (ModelUnavailableError("turn3-offline-1"), ModelUnavailableError("turn3-offline-2"))
+        )
+        third_id = await _admit(
+            rig, "compact-3", "第三轮失败输入", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, third_id, "failed")
+        failures = await rig.store.failed_turns("foreground")
+        assert len(failures) == 1
+        failed_turn_id = failures[0].turn_id
+
+        # Turn 4 前启用 HistoryPreparation：因只有 2 轮且超预算，触发 protected_turns=0 压缩！
+        # pinned=False -> messages=(summary,), turn_boundaries=()
+        # pinned=True  -> messages=(u0, a0, summary), turn_boundaries=(2,)
+        rig.coordinator.prepare_history = preparation
+        fourth_id = await _admit(
+            rig, "compact-4", "第四轮承接失败", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, fourth_id, "processed")
+
+        assert len(summary_backend.requests) == 1
+        assert rig.store.authority_failure is None
+        assert rig.coordinator.failure is None
+        assert await rig.store.failed_turns("foreground") == ()
+        saved = await rig.store.get_session("foreground")
+        assert saved.checkpoint_json is not None
+        cp = decode_checkpoint(saved.checkpoint_json)
+        expected_initial_index = 3 if pinned else 1
+        assert "已压缩早期完整对话" in cp.history.messages[expected_initial_index - 1].text
+        assert cp.history.messages[expected_initial_index].metadata.get("accepted_failures") == (
+            failed_turn_id,
+        )
+        with sqlite3.connect(rig.directory / "state.sqlite3") as connection:
+            row = connection.execute(
+                "SELECT presented_in FROM failed_turns WHERE turn_id = ?", (failed_turn_id,)
+            ).fetchone()
+        assert row is not None and isinstance(row[0], str) and row[0] != failed_turn_id
+
+        # 后续轮次继续正常提交。
+        rig.coordinator.prepare_history = None
+        fifth_id = await _admit(
+            rig, "compact-5", "第五轮继续", context=InputContext(minimum_wake=True)
+        )
+        await _stage(rig, fifth_id, "processed")
+        assert rig.store.authority_failure is None
+        assert rig.coordinator.failure is None
+    finally:
+        await preparation.close()

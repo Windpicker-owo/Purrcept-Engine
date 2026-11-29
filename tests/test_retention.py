@@ -1,183 +1,190 @@
-"""用临时 SQLite 核验诊断时间边界、有限批次和权威事实保留。
-
-每个场景只有一条测试拥有的连接。诊断正文独立淘汰；真实 SQL 表中的请求、
-完整参数、响应、媒体和业务事实快照不得随诊断过期改变。
-"""
+"""验证 v19 模型调试环形缓冲（model_debug_traces）硬删除淘汰与结构化遥测保留。"""
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from pathlib import Path
 
-import pytest
+from purrcept_core.models import Message, ModelResponse, TokenUsage
 
-from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite import model_requests
-from purrcept_engine.infrastructure.sqlite.retention import (
-    diagnostic_events_digest,
-    expire_diagnostics,
+from purrcept_engine.domain.model_requests.models import (
+    AttemptEvidence,
+    AttemptStart,
+    FailureEvidence,
+    RequestEvidence,
+    RequestScope,
 )
+from purrcept_engine.infrastructure.sqlite import maintenance, model_requests, schema
+from purrcept_engine.serialization import encode
 
 
 def _open_database(path: Path) -> sqlite3.Connection:
-    """创建只有此测试持有的新库，真实外键关系和诊断索引均启用。"""
     connection = sqlite3.connect(path)
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("CREATE TABLE media (media_id TEXT PRIMARY KEY,content BLOB NOT NULL)")
-    for statement in model_requests.SCHEMA:
-        connection.execute(statement)
-    connection.execute("CREATE TABLE authority (kind TEXT PRIMARY KEY,evidence TEXT NOT NULL)")
-    connection.executemany(
-        "INSERT INTO authority VALUES (?,?)",
-        ((name, f"original-{name}") for name in ("input", "receipt", "evidence", "activity")),
-    )
-    connection.execute("INSERT INTO media VALUES ('media',?)", (b"original-owned-media",))
-    connection.execute(
-        "INSERT INTO model_requests VALUES ('request',?,'succeeded',0,10)",
-        ('{"materials_json":"original-model-input","scope":{}}',),
-    )
-    connection.commit()
+    schema.initialize(connection)
     return connection
 
 
-def _diagnostics(
+def _record_request(
     connection: sqlite3.Connection,
-    attempt_id: str,
+    request_id: str,
     created_at: float,
     *,
-    events: str = '[{"type":"TextDelta","text":"fragment"}]',
-    complete: bool = True,
-    omitted: int = 0,
-) -> str:
-    """放入独立完整参数/响应事实，诊断覆盖与原正文摘要另表保存。"""
-    row: tuple[object, ...] = connection.execute("SELECT count(*) FROM model_attempts").fetchone()
-    count = row[0]
-    assert isinstance(count, int)
-    sequence = count + 1
-    connection.execute(
-        "INSERT INTO model_attempts VALUES (?, 'request',?, ?, ?, ?, ?)",
-        (
-            attempt_id,
-            sequence,
-            f"original-start-{attempt_id}",
-            f"original-full-arguments-and-response-{attempt_id}",
-            created_at - 1,
-            created_at,
-        ),
+    payload_text: str = "hello",
+    input_tokens: int = 120,
+    output_tokens: int = 30,
+    failure: FailureEvidence | None = None,
+) -> None:
+    request = RequestEvidence(
+        request_id,
+        RequestScope("foreground", f"turn-{request_id}"),
+        "generation",
+        "openai/demo",
+        encode({"payload": {"messages": [{"role": "user", "content": payload_text}]}}),
+        "test-compiler",
+        1,
+        30.0,
+        60.0,
     )
-    connection.execute("INSERT INTO model_attempt_media VALUES (?, 'media')", (attempt_id,))
-    digest = diagnostic_events_digest(events)
-    connection.execute(
-        "INSERT INTO model_attempt_diagnostics VALUES (?, ?, ?, ?, ?, ?, NULL)",
-        (attempt_id, events, digest, int(complete), omitted, created_at),
-    )
-    connection.commit()
-    return digest
+    model_requests.begin_request(connection, request)
+    start = AttemptStart(request_id, f"{request_id}:1", 1, created_at + 30.0)
+    model_requests.begin_attempt(connection, start)
+    if failure is None:
+        response = ModelResponse(
+            Message.assistant("回复：" + payload_text),
+            usage=TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+        )
+        attempt = AttemptEvidence(
+            start,
+            "succeeded",
+            encode(response),
+            None,
+            '[{"type":"TextDelta","text":"ok"}]',
+            "[]",
+            True,
+            0,
+        )
+        final_state = "succeeded"
+    else:
+        attempt = AttemptEvidence(start, "failed", None, failure, "[]", "[]", True, 0)
+        final_state = "failed"
+    model_requests.finish_attempt(connection, attempt)
+    model_requests.finish_request(connection, request_id, final_state)
+    with connection:
+        connection.execute(
+            "UPDATE model_requests SET created_at=?, finished_at=? WHERE request_id=?",
+            (created_at, created_at + 0.5, request_id),
+        )
+        connection.execute(
+            "UPDATE model_attempts SET created_at=?, finished_at=? WHERE request_id=?",
+            (created_at, created_at + 0.5, request_id),
+        )
+        connection.execute(
+            "UPDATE model_debug_traces SET created_at=? WHERE request_id=?",
+            (created_at, request_id),
+        )
 
 
-def _authority_snapshot(connection: sqlite3.Connection) -> tuple[tuple[object, ...], ...]:
-    """冻结所有与清理无关的真实 SQL 行，避免仅检查记录数量遗漏正文变化。"""
-    tables = ("authority", "media", "model_requests", "model_attempts", "model_attempt_media")
-    rows: list[tuple[object, ...]] = []
-    for table in tables:
-        values: list[tuple[object, ...]] = connection.execute(f"SELECT * FROM {table}").fetchall()
-        rows.extend((table, *value) for value in values)
-    return tuple(rows)
-
-
-def test_retention_preserves_authority_original_coverage_and_digest(tmp_path: Path) -> None:
+def test_debug_trace_ttl_and_count_eviction_hard_deletes_without_losing_telemetry(
+    tmp_path: Path,
+) -> None:
+    """调试载荷按 TTL 与条数硬删除（无墓碑），结构化用量与错误消息完好保留。"""
     connection = _open_database(tmp_path / "retention.sqlite3")
     try:
-        digest = _diagnostics(connection, "old", 10.0, complete=False, omitted=3)
-        _diagnostics(connection, "boundary", 20.0)
-        _diagnostics(connection, "recent", 30.0)
-        before = _authority_snapshot(connection)
-
-        result = expire_diagnostics(connection, before=20.0, expired_at=40.0)
-
-        assert result.expired_attempts == 1
-        assert result.removed_events == 1
-        assert result.removed_bytes > 0
-        assert not result.has_more
-        assert _authority_snapshot(connection) == before
-        assert connection.execute(
-            "SELECT events_json,original_events_digest,diagnostics_complete,"
-            "omitted_events,expired_at FROM model_attempt_diagnostics WHERE attempt_id='old'"
-        ).fetchone() == ("[]", digest, 0, 3, 40.0)
-        retained: list[tuple[object, ...]] = connection.execute(
-            "SELECT attempt_id,expired_at FROM model_attempt_diagnostics "
-            "WHERE attempt_id!='old' ORDER BY attempt_id"
-        ).fetchall()
-        assert retained == [("boundary", None), ("recent", None)]
-        assert expire_diagnostics(connection, before=20.0, expired_at=50.0).expired_attempts == 0
-    finally:
-        connection.close()
-
-
-def test_retention_is_batched_and_empty_diagnostics_expire_explicitly(tmp_path: Path) -> None:
-    path = tmp_path / "batch.sqlite3"
-    connection = _open_database(path)
-    try:
-        for index in range(4):
-            _diagnostics(connection, f"attempt-{index}", float(index), events="[]")
-        first = expire_diagnostics(connection, before=10.0, expired_at=20.0, limit=2)
-        assert (first.expired_attempts, first.removed_events, first.removed_bytes) == (2, 0, 0)
-        assert first.has_more
-    finally:
-        connection.close()
-
-    # 重开同一临时库核验清理标记是真实提交，而不是连接内的临时投影。
-    connection = sqlite3.connect(path)
-    try:
-        second = expire_diagnostics(connection, before=10.0, expired_at=30.0, limit=2)
-        assert second.expired_attempts == 2
-        assert not second.has_more
-        assert connection.execute("SELECT count(*) FROM model_attempts").fetchone() == (4,)
-        assert connection.execute(
-            "SELECT expired_at FROM model_attempt_diagnostics ORDER BY attempt_id"
-        ).fetchall() == [(20.0,), (20.0,), (30.0,), (30.0,)]
-    finally:
-        connection.close()
-
-
-def test_bad_diagnostics_roll_back_the_whole_batch(tmp_path: Path) -> None:
-    connection = _open_database(tmp_path / "bad.sqlite3")
-    try:
-        _diagnostics(connection, "first", 1.0)
-        _diagnostics(connection, "bad", 2.0)
-        connection.execute(
-            "UPDATE model_attempt_diagnostics SET events_json='{}' WHERE attempt_id='bad'"
+        _record_request(connection, "req-old", 1_000.0, payload_text="old " * 200)
+        _record_request(
+            connection,
+            "req-fail",
+            100_000.0,
+            payload_text="fail " * 100,
+            failure=FailureEvidence(
+                "ModelRateLimitError",
+                "rate_limit",
+                status_code=429,
+                message="429 Too Many Requests: quota slow down",
+            ),
         )
-        connection.commit()
-        with pytest.raises(StorageError, match="记录损坏"):
-            expire_diagnostics(connection, before=10.0, expired_at=20.0)
+        _record_request(connection, "req-recent-1", 100_100.0, payload_text="r1 " * 100)
+        _record_request(connection, "req-recent-2", 100_200.0, payload_text="r2 " * 100)
+
+        before_stats = model_requests.usage_statistics(connection, since=0.0)
+
+        # TTL 48h（172800s）+ 最多保留 2 条调试载荷：req-old 因 TTL 删除，req-fail 因条数上限删除。
+        deleted_count, deleted_bytes = model_requests.trim_debug_traces(
+            connection,
+            now=200_000.0,
+            max_count=2,
+            max_mb=32,
+            ttl_hours=48,
+        )
+        assert deleted_count == 2
+        assert deleted_bytes > 0
+
+        remaining = [
+            row[0]
+            for row in connection.execute(
+                "SELECT request_id FROM model_debug_traces ORDER BY request_id"
+            ).fetchall()
+        ]
+        assert remaining == ["req-recent-1", "req-recent-2"]
+
+        # 被淘汰请求的规范元数据、BodyStatus(expired) 及详细错误消息完整保留。
+        evicted_old = model_requests.get_request(connection, "req-old")
+        assert evicted_old is not None
+        assert evicted_old.request.materials_json is None
+        assert evicted_old.materials_status is not None
+        assert not evicted_old.materials_status.available
+        assert evicted_old.materials_status.reason == "expired"
+        assert evicted_old.attempts[0].result is not None
+        assert evicted_old.attempts[0].result.response_json is None
+        assert evicted_old.attempts[0].result.body_status is not None
+        assert evicted_old.attempts[0].result.body_status.reason == "expired"
+
+        evicted_fail = model_requests.get_request(connection, "req-fail")
+        assert evicted_fail is not None and evicted_fail.attempts[0].result is not None
+        assert evicted_fail.attempts[0].result.failure is not None
+        assert (
+            evicted_fail.attempts[0].result.failure.message
+            == "429 Too Many Requests: quota slow down"
+        )
         assert connection.execute(
-            "SELECT count(*) FROM model_attempt_diagnostics WHERE expired_at IS NOT NULL"
-        ).fetchone() == (0,)
+            "SELECT error_type, error_message FROM model_attempts WHERE request_id='req-fail'"
+        ).fetchone() == ("ModelRateLimitError", "429 Too Many Requests: quota slow down")
+
+        # 仍在环内的最近请求可完整解压还原。
+        recent = model_requests.get_request(connection, "req-recent-2")
+        assert recent is not None and recent.request.materials_json is not None
+        assert "r2 " in recent.request.materials_json
+        assert recent.attempts[0].result is not None
+        assert recent.attempts[0].result.response_json is not None
+
+        # 用量统计完全不依赖调试载荷，淘汰前后完全一致。
+        after_stats = model_requests.usage_statistics(connection, since=0.0)
+        assert after_stats["total"] == before_stats["total"]
     finally:
         connection.close()
 
 
-@pytest.mark.parametrize("events", ["{}", "null", "[NaN]", '[{"a":1,"a":2}]', '["\\ud800"]'])
-def test_digest_rejects_invalid_diagnostic_material(events: str) -> None:
-    with pytest.raises(StorageError):
-        diagnostic_events_digest(events)
-
-
-def test_digest_represents_original_text_bytes() -> None:
-    original = '[ {"text": "中文"} ]'
-    assert (
-        diagnostic_events_digest(original) == hashlib.sha256(original.encode("utf-8")).hexdigest()
-    )
-    assert diagnostic_events_digest(original) != diagnostic_events_digest('[{"text":"中文"}]')
-
-
-@pytest.mark.parametrize("limit", [0, -1, True])
-def test_cleanup_rejects_unbounded_or_invalid_batch(tmp_path: Path, limit: int) -> None:
-    connection = _open_database(tmp_path / "invalid.sqlite3")
+def test_debug_trace_size_cap_and_maintenance_report(tmp_path: Path) -> None:
+    """单表总 MB 上限与在线维护协同工作，不会产生墓碑行。"""
+    connection = _open_database(tmp_path / "budget.sqlite3")
     try:
-        with pytest.raises(ValueError, match="批量"):
-            expire_diagnostics(connection, before=10.0, expired_at=20.0, limit=limit)
+        # 构造高熵随机文本避免 zlib 过度压缩，验证 max_mb=0 时立即全部淘汰。
+        for index in range(3):
+            _record_request(
+                connection,
+                f"req-{index}",
+                1000.0 + index,
+                payload_text=f"payload-{index}-" + ("abc123XYZ" * 100),
+            )
+        policy = maintenance.StorageRetentionPolicy(
+            debug_trace_max_count=10,
+            debug_trace_max_mb=0,
+            debug_trace_ttl_hours=48,
+        )
+        report = maintenance.run_maintenance(connection, policy, now=1500.0)
+        assert report.deleted_debug_traces == 3
+        assert report.deleted_debug_trace_bytes > 0
+        assert connection.execute("SELECT count(*) FROM model_debug_traces").fetchone() == (0,)
+        assert connection.execute("SELECT count(*) FROM model_requests").fetchone() == (3,)
     finally:
         connection.close()

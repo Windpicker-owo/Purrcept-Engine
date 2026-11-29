@@ -1,9 +1,4 @@
-"""记录组件所有者的首个故障，供日志与只读健康投影共用同一事实。
-
-ComponentHealth 由任务或提交所有者创建，在其事件循环中同步锁存故障。它不决定
-取消、重试或恢复；原异常继续由原所有者传播。一次实例故障只报告一次，跨层传递
-不应重复创建同一组件的报告。查询不读取数据库，也不改变生命周期或派发资格。
-"""
+"""记录组件所有者的首个故障，供日志与只读健康查询共享。"""
 
 from __future__ import annotations
 
@@ -17,7 +12,7 @@ from purrcept_engine.values import JsonObject
 
 
 def _causes(error: BaseException) -> tuple[BaseException, ...]:
-    """有界遍历原因和异常组，收尾聚合不能把同一个原始故障再报告一次。"""
+    """有界遍历异常原因链与异常组，避免同一故障被重复上报。"""
     result: list[BaseException] = []
     pending: list[BaseException] = [error]
     while pending and len(result) < 32:
@@ -35,14 +30,9 @@ def _causes(error: BaseException) -> tuple[BaseException, ...]:
 
 
 class ComponentHealth:
-    """由组件独占的首次故障事实；恢复必须重新建立实际资源和组件实例。"""
+    """锁存组件的首次运行故障并输出只读健康快照。"""
 
     def __init__(self, component: str) -> None:
-        """为明确组件创建尚无故障的记录，不安装日志处理器。
-
-        Args:
-            component: 日志和健康接口共用的稳定组件名称。
-        """
         self.component = component
         self.error: BaseException | None = None
         self.failed_at: float | None = None
@@ -50,11 +40,7 @@ class ComponentHealth:
         self.error_code: str | None = None
 
     def fail(self, error: BaseException) -> None:
-        """锁存并报告首个原始故障，重复通知不刷新时间或输出重复 ERROR。
-
-        Args:
-            error: 所有者已经取回的真实任务或提交故障。
-        """
+        """记录并上报首个故障；重复调用或跨层转发不重复输出日志。"""
         if self.error is not None:
             return
         self.error, self.failed_at, self.error_id = error, time.time(), uuid4().hex
@@ -66,8 +52,6 @@ class ComponentHealth:
             if isinstance(identity, str) and isinstance(occurred, float):
                 self.error_id, self.failed_at = identity, occurred
                 return
-        # 错误仍保持原类型和原因链；只附加内部诊断身份供后续故障所有者复用。
-        # 状态变更发生在事件循环，不建立全局异常注册表或跨请求去重缓存。
         for cause in causes:
             cause.__dict__["_purrcept_diagnostic_id"] = self.error_id
             cause.__dict__["_purrcept_diagnostic_at"] = self.failed_at
@@ -83,7 +67,7 @@ class ComponentHealth:
         )
 
     def snapshot(self) -> JsonObject:
-        """返回不含异常正文的稳定故障身份；健康不代表宿主已完成启动。"""
+        """返回组件当前的只读健康状态快照。"""
         return {
             "component": self.component,
             "state": "healthy" if self.error is None else "failed",

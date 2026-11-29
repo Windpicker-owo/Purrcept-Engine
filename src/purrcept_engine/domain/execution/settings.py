@@ -1,8 +1,4 @@
-"""定义默认执行器的有界资源设置与取值约束。
-
-配置在应用装配时显式传入；执行器据此限制 Worker、调用和输出。
-这里不读取 TOML、不取得进程资源，也不修改平台级限制。
-"""
+"""执行器与 Worker 沙箱的资源配额配置模型。"""
 
 from typing import Annotated, Self
 
@@ -13,7 +9,7 @@ PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class ExecutionSettings(BaseModel):
-    """拥有脚本、IPC、普通派发及输入接管额度，模型不能提高这些上限。"""
+    """控制行动超时、Worker CPU/内存、IPC 帧上限及输入积压配额的配置。"""
 
     model_config = ConfigDict(
         frozen=True,
@@ -39,7 +35,7 @@ class ExecutionSettings(BaseModel):
 
     @model_validator(mode="after")
     def _frame_carries_payload(self) -> Self:
-        """帧还需容纳协议信封，不能把有效负载上限直接当成帧上限。"""
+        """校验协议帧上限大于单条最大 JSON 负载，为信封预留空间。"""
         largest_payload = max(self.result_bytes, self.call_arguments_bytes, self.call_result_bytes)
         if self.frame_bytes <= largest_payload:
             raise ValueError("协议帧必须大于最大单条 JSON 负载并为信封留出空间")

@@ -1,7 +1,7 @@
 /**
- * 设备、声线与身体工作区（去卡片化主从分层架构）：
- * - 01 主动通信与感官机架：仅将带快捷控制或实时通道摘要的设备（安卓手机、QQ、电脑观察、现场收音、语音输出、Live2D）渲染为紧凑操控台；
- * - 02 内置感知与宿主插槽：将无按钮的底层器官（如图片读取、音频读取、clock、console、browser、bed）收拢为跟手胶囊芯片矩阵，彻底消灭大面积空白白盒。
+ * 设备、声线与身体工作区（主从分层架构）：
+ * - 01 主动通信与外部设备：将带快捷控制或实时通道摘要的设备（安卓手机、QQ、电脑观察、现场收音、语音输出、Live2D）渲染为紧凑控制卡片；
+ * - 02 已启用的内置能力：将无按钮的随身能力（图片读取、音频读取、clock、console、browser、bed）收拢为轻量胶囊矩阵。
  */
 import { useEffect, useState, type ReactElement } from "react";
 import { Button, Field, Icon, Switch, isLive } from "@purrcept/cel";
@@ -67,7 +67,7 @@ function QuickControl({
   reason?: string;
 }): ReactElement {
   const disabledReason =
-    targetReason(state, device.instance_id, control.key) ?? (device.revision === null ? "插件没有提供控制版本。" : reason);
+    targetReason(state, device.instance_id, control.key) ?? (device.revision === null ? "该设备暂不支持此快捷控制。" : reason);
   return (
     <Button
       variant="secondary"
@@ -121,7 +121,7 @@ function VoiceControls({ client, state, device }: { client: PanelClient; state: 
   const vadReason =
     targetReason(state, device.instance_id, "set_vad_interrupt") ??
     (device.revision === null
-      ? "插件没有提供控制版本。"
+      ? "该设备暂不支持切换自动停播。"
       : typeof vadEnabled !== "boolean"
         ? "自动停播状态未提供。"
         : vadControl?.fields.length !== 1 || vadControl.fields[0] !== "enabled"
@@ -325,8 +325,8 @@ export function Devices({
 
   return (
     <>
-      <PageHeading eyebrow="BODY & LINK // 外部通信与内置感官" title="设备、声线与身体">
-        主动交互通道独立为操控机架，无按钮的底层宿主插件收拢为机能芯片插槽；点选任意机架或芯片即可在侧栏核对实时回执。
+      <PageHeading eyebrow="DEVICES & STUDIOS // 外部设备、声线与身体" title="设备、声线与身体">
+        主动通信通道独立为控制卡片，其余内置随身能力收拢在下方；点选任意卡片即可在侧栏查看实时状态与画面预览。
       </PageHeading>
 
       <div className="timeline-tools">
@@ -472,11 +472,11 @@ export function Devices({
                     02
                   </span>
                   <div>
-                    <span className="eyebrow">SYSTEM ORGANS // 内置感知与宿主插槽</span>
-                    <h2 id="passive-organs-heading">底层能力芯片槽</h2>
+                    <span className="eyebrow">CAPABILITIES // 随身能力与工具</span>
+                    <h2 id="passive-organs-heading">已启用的内置能力</h2>
                   </div>
                 </div>
-                <span className="eyebrow">点击任意芯片展开技术回执（{passiveOrgans.length} 枚）</span>
+                <span className="eyebrow">点击任意能力查看状态详情（{passiveOrgans.length} 项）</span>
               </header>
 
               <div className="chip-grid object-grid-chips">

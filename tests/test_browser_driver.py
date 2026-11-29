@@ -15,16 +15,16 @@ import pytest
 from patchright import async_api
 from patchright.async_api import Error, Route
 
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugins.browser.driver import (
     BrowserActionError,
     BrowserError,
     BrowserInputError,
+    BrowserSettings,
 )
 from purrcept_engine.plugins.browser.patchright import PatchrightDriver
 from purrcept_engine.plugins.browser.session import BrowserSession
-from purrcept_engine.plugins.browser.settings import BrowserSettings
 from purrcept_engine.values import JsonObject
 
 

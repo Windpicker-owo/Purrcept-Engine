@@ -48,12 +48,12 @@ export function ActionDetail({ action, snapshot }: { action: Action; snapshot: S
         <StateMark {...mark(call.state)} />
         {call.error ? <p>{call.error.text}{call.error.truncated ? " …（已截断）" : ""}</p> : null}
         {call.result ? <pre>{call.result.text}{call.result.truncated ? `\n…（仅预览，原文 ${call.result.original_chars} 字）` : ""}</pre> : null}
-        <TechDetails items={[["调用", call.call_id], ["能力路径", call.path], ["状态值", call.state], ["回执版本", call.receipt_revision], ["开始", time(call.started_at)], ["结束", time(call.finished_at)], ["错误类型", call.error_type], ["媒体", call.media_count]]} />
+        <TechDetails items={[["调用", call.call_id], ["能力路径", call.path], ["状态值", call.state], ["开始", time(call.started_at)], ["结束", time(call.finished_at)], ["错误类型", call.error_type], ["媒体", call.media_count]]} />
       </>,
     }))} />}
     {action.calls.some((call) => call.state === "unknown") ? <p className="muted">结果未知的操作不会自动重做；请到对应应用中确认实际情况。</p> : null}
     <TechDetails items={[["行动", action.action_id], ["状态值", action.state], ["调用数", action.calls.length]]}>
-      <p className="muted">“已经发生”来自对应插件的真实回执，不额外保证外部效果一直保持。</p>
+      <p className="muted">“已经发生”来自对应插件返回的执行回执。</p>
     </TechDetails>
   </div>;
 }
@@ -90,6 +90,6 @@ export function ControlDetail({ entry, client, state, open }: { entry: Entry; cl
       {entry.unresolved ? <Button variant="secondary" loading={entry.sending} disabledReason={!state.online ? "本机服务暂时不在线。" : expired ? "Engine 已重启，不能重新发送旧操作。" : undefined} onClick={() => void client.retry(entry.request.request_id)}>重新发送同一请求</Button> : null}
     </div>
     {entry.unresolved ? <p className="muted">重新发送使用原来的请求身份，宿主会去重，不会执行两次。</p> : null}
-    <TechDetails items={[["请求", entry.request.request_id], ["宿主实例", entry.request.instance_id], ["目标", entry.request.target], ["操作", entry.request.operation], ["期望版本", entry.request.expected_revision], ["参数", entry.request.arguments], ["接管状态", r?.state], ["错误码", r?.error_code], ["关联行动", r?.action_id], ["关联命令", r?.command_id], ["实际状态", r?.activity_command?.actual_state], ["采用确认", r?.activity_command?.applied]]} />
+    <TechDetails items={[["请求", entry.request.request_id], ["实例 ID", entry.request.instance_id], ["目标", entry.request.target], ["操作", entry.request.operation], ["参数", entry.request.arguments], ["错误码", r?.error_code], ["关联行动", r?.action_id], ["关联命令", r?.command_id], ["实际状态", r?.activity_command?.actual_state]]} />
   </div>;
 }

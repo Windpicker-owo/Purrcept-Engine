@@ -50,7 +50,7 @@ def config(directory: Path, *, call_timeout: float = 15.0, page_chars: int = 800
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "local", "reflection": "local"},
+            "subject": {"foreground": "local"},
             "plugins": [
                 {
                     "instance_id": "qq",
@@ -310,7 +310,7 @@ async def test_actual_provider_uses_one_frozen_action_and_params(
     assert isinstance(reference, str)
     with sqlite3.connect(rig.directory / "engine.sqlite3") as database:
         row = database.execute(
-            "SELECT payload_json FROM knowledge_evidence WHERE evidence_id=?",
+            "SELECT payload_json FROM evidence_items WHERE evidence_id=?",
             (reference,),
         ).fetchone()
     assert row is not None

@@ -161,10 +161,9 @@ async def test_late_stimulus_is_dated_before_previous_reply_and_clock_refreshes(
     config = EngineConfig.validate(
         {
             "host": {"data_dir": tmp_path},
-            "models": {"main": settings, "background": settings},
+            "models": {"main": settings},
             "subject": {
                 "foreground": "main",
-                "reflection": "background",
                 "attention_batch_seconds": 0.0,
             },
             "plugins": [{"instance_id": "test", "entry": "test"}],
@@ -173,7 +172,7 @@ async def test_late_stimulus_is_dated_before_previous_reply_and_clock_refreshes(
     )
     host = EngineHost(
         config,
-        generation_backends={"main": model, "background": _Generation()},
+        generation_backends={"main": model},
         plugin_factories={"test": PluginFactory(prepare)},
     )
     await host.start()

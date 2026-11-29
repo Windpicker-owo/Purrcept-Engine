@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from purrcept_engine.app.evidence import EvidenceAccess
+from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.notebook_resources import NotebookAccess
 from purrcept_engine.domain.notebook.search import search_snippet
 from purrcept_engine.domain.notebook.settings import EmbeddingSettings

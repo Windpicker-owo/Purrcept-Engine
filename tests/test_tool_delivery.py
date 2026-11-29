@@ -38,12 +38,7 @@ from purrcept_engine.domain.context.capacity import (
     check_capacity,
 )
 from purrcept_engine.domain.context.delivery import ToolDeliveryGate
-from purrcept_engine.domain.evidence.models import (
-    EvidenceSnapshot,
-    SupervisionRecord,
-    WakeupPlan,
-)
-from purrcept_engine.domain.evidence.service import EvidenceService
+from purrcept_engine.domain.evidence.models import EvidenceSnapshot, WakeupPlan
 from purrcept_engine.domain.execution.models import ActionRecord, CallOutcome
 from purrcept_engine.domain.inputs.models import (
     InputContext,
@@ -59,7 +54,6 @@ from purrcept_engine.domain.subject.session import (
     CapacityCheck,
     ContinuousSession,
     DynamicState,
-    PresentedGate,
     RefreshState,
     SessionResult,
 )
@@ -167,14 +161,6 @@ class Ports:
     def wakeup_committed(self) -> None:
         pass
 
-    def foreground_generation(self) -> int:
-        return 0
-
-    async def supervision_committed(
-        self, record: SupervisionRecord, *, observed_generation: int
-    ) -> None:
-        pass
-
 
 async def source(store: Store, identity: str, text: str) -> None:
     await store.evidence.put_evidence(
@@ -201,7 +187,6 @@ async def run(
     *,
     scope: SessionScope = "foreground",
     refresh_state: RefreshState = refresh,
-    presented: PresentedGate | None = None,
     window: int = 8_000,
     capacity_check: CapacityCheck | None = None,
     turn_id: str = "actual-turn",
@@ -254,7 +239,6 @@ async def run(
             refresh=refresh_state,
             capacity=capacity_check
             or (lambda payload: check_capacity(payload, GenerationCapacity(window, 1000))),
-            presented=presented,
             delivery=delivery,
         )
         return result, transport
@@ -263,10 +247,12 @@ async def run(
 
 
 def foreground(store: Store, gate: ToolDeliveryGate, ports: Ports | None = None) -> ForegroundTools:
+    active = ports or Ports(store)
     return ForegroundTools(
-        EvidenceService(store.evidence),
         store.evidence,
-        ports or Ports(store),
+        play_action=active.play_action,
+        media_blocks=active.media_blocks,
+        wakeup_committed=active.wakeup_committed,
         check=lambda: None,
         delivery=gate,
     )
@@ -558,9 +544,8 @@ async def test_action_snapshot_save_failure_keeps_actual_effect_and_original_err
     tools = foreground(store, gate, ports)
     failure = StorageError("保存真实结果快照失败", code="input_capacity")
 
-    async def reject(
-        snapshot: EvidenceSnapshot, *, needs_reflection: bool = True
-    ) -> EvidenceSnapshot:
+    async def reject(snapshot: EvidenceSnapshot) -> EvidenceSnapshot:
+        del snapshot
         raise failure
 
     monkeypatch.setattr(store.evidence, "put_evidence", reject)
@@ -763,7 +748,8 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
         < call_material.index('"call_id": > unknown-send')
     )
     assert '"result_json"' not in call_material
-    assert call_material.count('"id": > action_result:work-action') == 6
+    for call_id in ("long-read", "platform-send", "unknown-send"):
+        assert call_material.count(f'"id": > call:{call_id}:1') == 2
     expected_mode = "full_tool_message" if full_delivery else "reference_only"
     assert call_material.count(f'"mode": > {expected_mode}') == 3
     assert '"arguments_json": > {"target_id":"qq-scope","text":"实际发送内容"}' in call_material
@@ -825,10 +811,9 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
     assert '"call_id": > unknown-send' in late_calls
     assert late_calls.count('"state": > confirmed') == 3
     assert '"receipt_revision": 2' in late_calls
-    assert late_calls.count('"result_json":') == 1
-    assert '"result_json": > {"message_id":"platform-late-99","status":"confirmed"}' in late_calls
-    assert late_calls.count('"result_delivery":') == 2
-    assert "platform-late-99" in encode(late_transport.payloads[0]["messages"])
+    assert '"result_json"' not in late_calls
+    assert '"id": > call:unknown-send:2' in late_calls
+    assert late_calls.count('"result_delivery":') == 3
     assert ports.actions == 1
     assert late_result.finished_at is not None
     assert datetime.fromtimestamp(late_result.finished_at, UTC).isoformat() in late_calls

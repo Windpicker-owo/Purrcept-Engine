@@ -19,10 +19,9 @@ from test_subject_session import ScriptedBackend, admitted, capacity, refresh
 from test_voice_input import Inputs, Transcriber, settings
 
 from purrcept_engine.app.config import ContextSettings, RetrySettings
-from purrcept_engine.domain.context import history_preparation as history_preparation_module
+from purrcept_engine.domain.context import history as history_preparation_module
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
-from purrcept_engine.domain.context.history import HistoryMaintenance
-from purrcept_engine.domain.context.history_preparation import HistoryPreparation
+from purrcept_engine.domain.context.history import HistoryMaintenance, HistoryPreparation
 from purrcept_engine.domain.model_requests.service import prepare_off_loop
 from purrcept_engine.domain.subject import session as session_module
 from purrcept_engine.domain.subject.session import ContinuousSession

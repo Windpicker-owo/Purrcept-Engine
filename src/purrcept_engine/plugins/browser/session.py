@@ -1,9 +1,4 @@
-"""一页浏览器的串行调用、不可变网页分页与同库原生媒体交接。
-
-读页先保存完整HTML，再保存实际呈现方式；续读只从EvidencePort旧快照
-取得，不接触网页。截图/保存先接管BLOB，磁盘路径是可供显式发送的镜像，
-缓存淘汰只清理由本实例新建的截图文件，不删除权威媒体或用户文件。
-"""
+"""单页浏览器会话：串行化页面操作、持久化网页正文分页与同库图像交接。"""
 
 from __future__ import annotations
 
@@ -30,12 +25,12 @@ from purrcept_engine.plugins.browser.driver import (
     BrowserDriver,
     BrowserError,
     BrowserInputError,
+    BrowserSettings,
     PageView,
+    normalize_and_authorize_url,
 )
 from purrcept_engine.plugins.browser.extract import html_to_markdown, html_to_text
-from purrcept_engine.plugins.browser.navigation import normalize_and_authorize_url
 from purrcept_engine.plugins.browser.search import build_search_url, parse_search_results
-from purrcept_engine.plugins.browser.settings import BrowserSettings
 from purrcept_engine.values import JsonObject, decode_object, encode_json
 
 _CAPTCHA = ("captcha", "recaptcha", "hcaptcha", "verify you are human", "unusual traffic")
@@ -49,15 +44,7 @@ _CHALLENGE = (
 
 
 def detect_block(view: PageView, html: str) -> str | None:
-    """沿用标题/URL/HTML前8000字符的验证码线索，线索不等于验证成功。
-
-    Args:
-        view: 当前驱动实际取得的页面身份与状态。
-        html: 当次实际取得的完整 HTML，抽取前不按模型页长裁剪。
-
-    Returns:
-        实际已有拦截原因，或 captcha/challenge 线索；未发现时返回 None。
-    """
+    """结合页面状态与标题/URL/HTML 前 8000 字符检测验证码或风控拦截线索。"""
     if view.blocked is not None:
         return view.blocked
     haystack = (view.title + "\n" + view.url + "\n" + html[:8000]).lower()
@@ -67,12 +54,7 @@ def detect_block(view: PageView, html: str) -> str | None:
 
 
 class BrowserSession:
-    """app借出的浏览器资源，执行期间串行，关闭在所有真实调用借用结束后。
-
-    evidence是共享原文/媒体端口，不拥有数据库。纯声明不给Driver；build
-    创建本实例，首次能力调用才 start；失败也由宿主 close 实际已取得资源。已接管媒体和快照不随
-    后续模型/Worker失败撤销，关闭不删除profile、下载或同库媒体。
-    """
+    """单页浏览器资源会话：负责懒启动、操作串行化、正文分页快照与截图缓存管理。"""
 
     def __init__(
         self,
@@ -81,14 +63,6 @@ class BrowserSession:
         settings: BrowserSettings,
         evidence: EvidencePort,
     ) -> None:
-        """登记资源和配置，不在构造读取浏览器或创建目录。
-
-        Args:
-            instance_id: 本次装配中唯一的插件或宿主实例身份。
-            driver: 当前会话唯一借用的浏览器驱动。
-            settings: 当前组件已校验的配置或纯声明。
-            evidence: 完整原文、媒体及不可变分页服务。
-        """
         self.instance_id, self.driver, self.settings = instance_id, driver, settings
         self.evidence = evidence
         self._lock = asyncio.Lock()
@@ -103,7 +77,7 @@ class BrowserSession:
         self._screenshots: deque[Path] = deque()
 
     async def _own[Result](self, operation: Awaitable[Result]) -> Result:
-        """资源写入/原文接管归实例，不随取消观察消失。"""
+        """Note: 屏蔽调用方取消，确保写库与磁盘镜像提交由 close 统一收回。"""
         task = asyncio.ensure_future(operation)
         owned = cast(asyncio.Future[object], task)
         self._owned.add(owned)
@@ -116,14 +90,7 @@ class BrowserSession:
             task.exception()
 
     async def start(self) -> None:
-        """启动当前浏览器会话并安装逐跳导航策略。
-
-        Raises:
-            BrowserError: 浏览器已关闭。
-
-        Note:
-            取消等待不丢失取得中的资源；重复加入同一次真实启动。
-        """
+        """启动浏览器驱动并安装逐跳导航策略（并发首次调用共享同一次启动）。"""
         if self._close_task is not None:
             raise BrowserError("浏览器已关闭。")
         if self._start_task is None:
@@ -131,7 +98,6 @@ class BrowserSession:
         await asyncio.shield(self._start_task)
 
     async def _start(self) -> None:
-        """沿用持久profile，策略安装完整成功后才允许能力调用。"""
         # 同一初始化任务由所有首次调用共享；实际资源取得仍与操作、关闭共用锁。
         async with self._lock:
             await self._own(
@@ -142,17 +108,7 @@ class BrowserSession:
             self._started = True
 
     def check_url(self, url: str) -> str:
-        """声明主机约束同一函数由入口与真实逐跳请求使用。
-
-        Args:
-            url: 本次明确访问的资源 URL，实际请求仍须通过对应策略。
-
-        Returns:
-            经协议与主机策略校验的规范 URL，实际文档请求仍逐跳核验。
-
-        Raises:
-            BrowserInputError: 参数、材料或当前状态不满足此入口的约束。
-        """
+        """按配置的白名单/黑名单校验并规范化目标 URL。"""
         try:
             return normalize_and_authorize_url(
                 url,
@@ -163,12 +119,11 @@ class BrowserSession:
             raise BrowserInputError(str(error)) from error
 
     def _check(self) -> None:
-        """入口检查不能跨等待保留资格；每次取得操作锁后必须再核验关闭门槛。"""
         if not self._started or self._close_task is not None:
             raise BrowserError("浏览器尚未就绪或已关闭。")
 
     async def _decorate(self, view: PageView, operation: str) -> JsonObject:
-        """交互确认后的读取失败保留事实，不以空HTML猜状态或重新执行。"""
+        """读取页面 HTML 检测验证码状态，交互后读 HTML 失败时保留已确认的交互事实。"""
         try:
             html = await self.driver.html()
         except BrowserError as error:
@@ -184,11 +139,7 @@ class BrowserSession:
         return result
 
     async def status(self) -> JsonObject:
-        """查询当前实际页面身份与可用状态。
-
-        Note:
-            实际读页面身份，不额外读正文或取图。
-        """
+        """读取当前页面的 URL、标题与状态。"""
         self._check()
         async with self._lock:
             self._check()
@@ -197,11 +148,7 @@ class BrowserSession:
             return view.payload()
 
     async def open(self, url: str) -> JsonObject:
-        """预检后真实导航，保留加载/验证码状态，不自动再请求。
-
-        Args:
-            url: 本次明确访问的资源 URL，实际请求仍须通过对应策略。
-        """
+        """校验 URL 后导航至目标页面并返回状态与风控检测结果。"""
         self._check()
         normalized = self.check_url(url)
         async with self._lock:
@@ -213,7 +160,6 @@ class BrowserSession:
             return await self._decorate(view, "open")
 
     async def _save_text(self, text: str, kind: str, source: JsonObject) -> EvidenceSnapshot:
-        """实际完整材料先存权威库，返回字段不再次复制全文元数据。"""
         snapshot = EvidenceSnapshot(
             evidence_id="browser-" + uuid4().hex,
             version=1,
@@ -230,21 +176,7 @@ class BrowserSession:
         max_chars: int | None = None,
         cursor: str | None = None,
     ) -> JsonObject:
-        """取得完整页面快照，按指定正文格式提供不可变分页。
-
-        Args:
-            mode: markdown 或 text；None 使用配置默认模式。
-            max_chars: 本页正文的字符上限；分页游标继续绑定原快照。 None
-                使用本实例配置的统一页长。
-            cursor: 宿主签发并保存的不透明续读游标，续读同一快照版本。 None 表示首次读取。
-
-        Raises:
-            BrowserInputError: cursor续读不能同时指定新的mode；max_chars必须为正整数。
-            BrowserActionError: 读取期间页面URL改变，已保存取得原文。
-
-        Note:
-            首读保存完整HTML/正文，游标只续同一快照，不刷新平台或猜cursor。
-        """
+        """抓取并抽取当前网页正文存入 EvidencePort，或凭 cursor 续读已有快照。"""
         if cursor is not None and mode is not None:
             raise BrowserInputError("cursor续读不能同时指定新的mode。")
         limit = (
@@ -325,14 +257,7 @@ class BrowserSession:
         return result
 
     async def search(self, query: str) -> JsonObject:
-        """保留原搜索引擎/条数，同时保存完整结果页HTML，不把空解析冒充全部无结果。
-
-        Args:
-            query: 用于关键词或语义检索的意图文本。
-
-        Raises:
-            BrowserInputError: query不能为空。
-        """
+        """通过配置的搜索引擎查询并解析结果列表，同时保存原始结果页 HTML。"""
         self._check()
         stripped = query.strip()
         if not stripped:
@@ -380,17 +305,7 @@ class BrowserSession:
             return payload
 
     async def snapshot(self, *, interactive: bool) -> JsonObject:
-        """刷新最近ref映射。
-
-        Args:
-            interactive: 是否仅投影可交互节点。
-
-        Returns:
-            业务对象，按实际结果提供 snapshot、interactive、ref_count 字段。
-
-        Note:
-            目录稳定，页面树不进入固定目录前缀。
-        """
+        """截取当前页面的可访问性节点树并刷新 ref 句柄映射。"""
         self._check()
         async with self._lock:
             self._check()
@@ -411,14 +326,7 @@ class BrowserSession:
         return handle
 
     async def click(self, ref: str) -> JsonObject:
-        """真实点击完成后清旧ref，后续读取失败不触发重新点击。
-
-        Args:
-            ref: 当前页面快照签发的节点引用，页面变化后不可复用旧引用。
-
-        Returns:
-            业务对象，按实际结果提供 ref 字段。
-        """
+        """点击指定快照 ref 元素并清空旧句柄映射。"""
         self._check()
         async with self._lock:
             self._check()
@@ -428,22 +336,7 @@ class BrowserSession:
             return {**await self._decorate(view, "click"), "ref": ref}
 
     async def type_text(self, ref: str, text: str, *, submit: bool) -> JsonObject:
-        """保留每字/封顶停顿。
-
-        Args:
-            ref: 当前页面快照签发的节点引用，页面变化后不可复用旧引用。
-            text: 本次明确传输、输入或呈现的完整文本。
-            submit: 是否在完成文字输入后明确发送 Enter。
-
-        Returns:
-            业务对象，按实际结果提供 ref、submit 字段。
-
-        Raises:
-            BrowserInputError: text不能为空。
-
-        Note:
-            空文本拒绝，不清空已填框作为降级。
-        """
+        """在指定 ref 输入框内按模拟打字节奏填写非空文本，可选按 Enter 提交。"""
         self._check()
         if not text:
             raise BrowserInputError("text不能为空。")
@@ -456,16 +349,7 @@ class BrowserSession:
             return {**await self._decorate(view, "type"), "ref": ref, "submit": submit}
 
     async def scroll(self, direction: str, ref: str | None, amount: int) -> JsonObject:
-        """保留可选元素滚动与默认600像素，不自行调整当前页面来源。
-
-        Args:
-            direction: 明确的滚动方向，由浏览器边界校验。
-            ref: 当前页面快照签发的节点引用，页面变化后不可复用旧引用。
-            amount: 本次滚动的像素数量。
-
-        Returns:
-            业务对象，按实际结果提供 direction 字段。
-        """
+        """按方向或目标元素滚动页面。"""
         self._check()
         async with self._lock:
             self._check()
@@ -474,15 +358,7 @@ class BrowserSession:
             return {**await self._decorate(view, "scroll"), "direction": direction}
 
     async def image(self, *, ref: str | None, full_page: bool = False) -> CallOutcome:
-        """原生BLOB确认后才写可发送镜像，镜像失败仍保留已取得媒体。
-
-        Args:
-            ref: 当前页面快照签发的节点引用，页面变化后不可复用旧引用。
-            full_page: 是否截取完整页面，而非仅当前视口。 默认 False。
-
-        Returns:
-            实际确认、失败或未知结论，以及可 JSON 化的业务值和原生媒体引用。
-        """
+        """截屏或保存指定元素图像，写入 EvidencePort 并在本地目录生成去重镜像。"""
         self._check()
         async with self._lock:
             self._check()

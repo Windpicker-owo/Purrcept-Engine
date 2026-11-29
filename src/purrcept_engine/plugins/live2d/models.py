@@ -1,8 +1,4 @@
-"""身体语义与 VTS 校准值，不包含音频设备或自动情绪推断。
-
-BodyIntent 是模型可写的纯语义。身份和失效时间由身体所有者加入；连接
-恢复不会复活过期意图。校准映射只影响视觉通道，不能改变音频进度。
-"""
+"""Live2D 身体动作风格、模型参数校准与错误类型定义。"""
 
 from __future__ import annotations
 
@@ -16,38 +12,15 @@ VISEMES = ("sil", "PP", "FF", "TH", "DD", "kk", "CH", "SS", "nn", "RR", "aa", "E
 
 
 class BodyError(EngineError):
-    """外部身体故障的终止结果，音频必须继续独立运行。
-
-    驱动在认证拒绝、协议错误、模型不符或本地令牌文件错误时抛出本类；
-    身体所有者结束当前恢复轮次。仅 BodyUnavailable 允许有限网络恢复，
-    程序错误和取消不转换成身体离线。
-    """
+    """Live2D 驱动不可恢复的协议、鉴权或模型不匹配错误。"""
 
 
 class BodyUnavailable(BodyError):
-    """明确的连接或请求暂时不可用，由身体所有者扣除恢复次数。
-
-    本类不触发驱动内部重发，不表示上一帧未产生效果。重新连接后只发送
-    当时的中性或新姿态，不补发故障前的请求及原生授权对话框。
-    """
+    """VTS 连接或请求暂时不可用，允许运行时在重试预算内自动重连。"""
 
 
 class BodyStyle(BaseModel):
-    """本地动作习惯；motion_scale 控制手势和待机，不缩放明确注视或口型。
-
-    head_turn_seconds 与 relaxed_head_turn_seconds 分别是强调和放松转头的
-    完成时间，default_effort 是每次未注明力度的新动作的基线。身体
-    response_seconds 是临界阻尼时间尺度，body_gaze_scale 是越过注视死区后
-    的最大归一化身体转向幅度。主动头部动作不再经过第二层弹簧。当前版本
-    不再提供音量驱动摆头和独立正弦微表情；眨眼间隔是随机分布的尺度。
-    speech_gesture_scale 只缩放自动语音动作，speech_gesture_interval_seconds
-    限制媒体时钟中的动作密度；交流意图不会自动把缺省力度提高到强调档。
-    speech_expression_scale 控制交流眉眼/嘴角层，mouth_* 控制输出口型的
-    开合惯性与短间隙保持；不改变音频、播放器进度或情绪字段的所有权。
-    context_* 仅控制已采用注意判断的低优先级姿态：置信门槛不是正确率，
-    focus_hold 是切换间隔，focus/emotion_seconds 是有效期上限，情绪的
-    attack/decay 是进入和自然消退的指数响应尺度。
-    """
+    """角色动作、眨眼、语音手势、口型惯性与语境情绪的风格参数。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
     baseline_valence: float = Field(default=0.0, ge=-1, le=1)
@@ -83,11 +56,7 @@ type FocusPoint = tuple[Annotated[float, Field(ge=-1, le=1)], Annotated[float, F
 
 
 class FocusLayout(BaseModel):
-    """语境对象在角色归一化注视空间中的位置，不代表实际屏幕坐标。
-
-    模型校准文件可分别调整六个目标；audience 同时是无有效语境时的回正位置。
-    方向仍经过该模型的眼头补偿及参数绑定，不从来源名称猜测屏幕布局。
-    """
+    """六类语境对象在角色归一化注视空间中的目标坐标。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
     audience: FocusPoint = (0.0, 0.0)
@@ -99,11 +68,7 @@ class FocusLayout(BaseModel):
 
 
 class GazeCalibration(BaseModel):
-    """将头身归一化输出换算为注视偏移，供眼球反向补偿。
-
-    系数属于模型校准而非人体角度，默认值只是调试起点。符号应在完成
-    ParameterBinding 和 VTS 输入映射后人工核对；零值关闭相应补偿。
-    """
+    """头身归一化输出到注视偏移的换算系数，用于眼球反向补偿。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
     head_x: float = Field(default=0.8, ge=-3, le=3)
@@ -113,7 +78,7 @@ class GazeCalibration(BaseModel):
 
 
 class ParameterBinding(BaseModel):
-    """人工校准的归一化通道映射；VTS 自定义输入不代表模型已实际绑定。"""
+    """单个 VTS 自定义输入参数与归一化身体通道的加权映射。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     parameter: str = Field(pattern=r"^Purrcept[A-Za-z0-9]{1,24}$")
@@ -125,14 +90,7 @@ class ParameterBinding(BaseModel):
 
     @model_validator(mode="after")
     def check_range(self) -> ParameterBinding:
-        """拒绝错误校准，不用未知通道的零值掩盖拼写错误。
-
-        Returns:
-            明确绑定的 VTS 参数与数值映射。
-
-        Raises:
-            ValueError: 参数值或组合不满足本入口的明确约束，错误正文指出具体字段。
-        """
+        """校验参数范围、源通道名与映射系数。"""
         allowed = {
             "valence",
             "arousal",
@@ -171,11 +129,7 @@ class ParameterBinding(BaseModel):
         return self
 
     def map(self, channels: dict[str, float]) -> float:
-        """围绕中性值非对称缩放，混合超幅时显式限幅。
-
-        Args:
-            channels: 原生音频的通道数或显式身体参数通道映射。
-        """
+        """将各归一化通道加权求和限幅后，按中性值非对称缩放到 VTS 参数区间。"""
         value = max(
             -1.0, min(1.0, sum(channels[key] * scale for key, scale in self.sources.items()))
         )
@@ -184,7 +138,7 @@ class ParameterBinding(BaseModel):
 
 
 class ModelProfile(BaseModel):
-    """显式模型身份和唯一自定义输入，加载不替操作者猜测模型语义。"""
+    """指定 VTS 模型的 ID、参数绑定表与眼头/注视校准。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     model_id: str = Field(min_length=1)
@@ -195,14 +149,7 @@ class ModelProfile(BaseModel):
 
     @model_validator(mode="after")
     def unique_inputs(self) -> ModelProfile:
-        """重复映射不能按列表先后静默覆盖。
-
-        Returns:
-            模型校准及人工参数绑定的已校验结果。
-
-        Raises:
-            ValueError: 身体校准输入重复。
-        """
+        """禁止同一 VTS 参数名在绑定表中重复声明。"""
         if len({item.parameter for item in self.bindings}) != len(self.bindings):
             raise ValueError("身体校准输入重复。")
         return self

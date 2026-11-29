@@ -18,15 +18,26 @@ export function Timeline({ state, selected, go }: { state: PanelState; selected:
   const items = filtered.filter((item) => `${item.title} ${item.status?.label ?? ""}`.toLocaleLowerCase().includes(term));
   const liveId = items.find((item) => item.status !== null && isLive(item.status.state))?.id;
   const now = Date.now();
+  const activityCount = state.snapshot?.activities.filter((a) => !["ended", "completed"].includes(a.state)).length ?? 0;
   return (
     <>
-      <PageHeading eyebrow="TIMELINE // 行动与控制账本" title="时间线">
+      <PageHeading
+        eyebrow="RECORDS // 行动记录与持续活动"
+        title="记录"
+        aside={
+          <div className="actions">
+            <Button variant="secondary" onClick={() => go({ page: "activities", id: null })}>
+              {activityCount > 0 ? `持续活动（${activityCount}）` : "持续活动"}
+            </Button>
+            <Button variant="secondary" onClick={() => go({ page: "reviews", id: null })}>
+              审查历史表现
+            </Button>
+          </div>
+        }
+      >
         她最近做了什么，以及你在这个页面发起的操作。结果未知的操作不会自动重做。
       </PageHeading>
       <div className="timeline-tools">
-        <Button variant="secondary" onClick={() => go({ page: "reviews", id: null })}>
-          审查历史表现
-        </Button>
         <fieldset className="toolbar">
           <legend className="visually-hidden">筛选记录</legend>
           {FILTERS.map((item) => (
