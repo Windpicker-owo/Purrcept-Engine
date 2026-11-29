@@ -1728,3 +1728,36 @@ async def test_foreground_accepts_failed_turn_after_full_or_tail_history_compact
         assert rig.coordinator.failure is None
     finally:
         await preparation.close()
+
+
+async def test_coordinator_observe_inbox_cap_delivers_fold_notice_to_foreground(
+    tmp_path: Path,
+) -> None:
+    """端到端验证 Coordinator 按来源折叠超限 observe 刺激并在唤醒时交付计数提示。"""
+    rig = await _rig(
+        tmp_path,
+        settings=CoordinatorSettings(4096, coalesce_seconds=0.0, observe_inbox_per_source_limit=2),
+    )
+    try:
+        rig.decision.choices.extend(["observe", "observe", "observe", "observe"])
+        await rig.coordinator.start()
+        ids: list[str] = []
+        for idx in range(1, 5):
+            iid = await _admit(rig, f"obs-{idx}", f"水群消息{idx}")
+            ids.append(iid)
+            await _stage(rig, iid, "submitted")
+        await _stage(rig, ids[0], "processed")
+        await _stage(rig, ids[1], "processed")
+
+        wake_id = await _admit(rig, "obs-wake", "正经叫醒", context=InputContext(minimum_wake=True))
+        await _stage(rig, wake_id, "processed")
+
+        assert len(rig.generation.requests) == 1
+        prompt_text = "\n".join(msg.text for msg in rig.generation.requests[0].messages)
+        assert "2 条更早的 observe 刺激" in prompt_text
+        assert "水群消息3" in prompt_text and "水群消息4" in prompt_text
+        assert "水群消息1" not in prompt_text and "水群消息2" not in prompt_text
+    finally:
+        await rig.coordinator.close()
+        await rig.execution.close()
+        await rig.store.close()

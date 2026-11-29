@@ -442,6 +442,7 @@ class SubjectSettings(_Settings):
     attention_batch_size: PositiveInt = 8
     proactive_thinking: bool = False
     proactive_idle_seconds: PositiveSeconds = 300.0
+    observe_inbox_per_source_limit: PositiveInt | None = None
 
 
 class ContextSettings(_Settings):

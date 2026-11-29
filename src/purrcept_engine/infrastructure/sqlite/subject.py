@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
 from typing import cast
+from uuid import uuid4
 
-from purrcept_core.models import MessageRole
+from purrcept_core.models import MessageRole, TextBlock
 
 from purrcept_engine.domain.context.capacity import UsageAnchor
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint
+from purrcept_engine.domain.inputs.content import PRESENTATION_KEY, InputPresentation
+from purrcept_engine.domain.inputs.models import InputContext
 from purrcept_engine.domain.subject.models import (
     AttentionLevel,
     InputProcessing,
@@ -236,6 +240,162 @@ def absorb_turn_inputs(connection: sqlite3.Connection, turn_id: str) -> tuple[st
     return ids
 
 
+_OBSERVE_OVERFLOW_EVENT = "observe.overflow"
+_OBSERVE_CAPPED_REASON = "observe.inbox_capped"
+
+
+def _source_label(context_json: str) -> str | None:
+    try:
+        fields = decode_object(context_json.encode("utf-8"))
+        details_raw = fields.get("details_json")
+        if isinstance(details_raw, str):
+            details = decode_object(details_raw.encode("utf-8"))
+            presentation = details.get(PRESENTATION_KEY)
+            if isinstance(presentation, dict):
+                raw_source = presentation.get("source")
+                if isinstance(raw_source, str):
+                    source = raw_source.strip()
+                    if source and "\r" not in source and "\n" not in source:
+                        return source
+    except ValueError:
+        return None
+    return None
+
+
+def _prior_dropped_count(context_json: str) -> int:
+    try:
+        fields = decode_object(context_json.encode("utf-8"))
+        details_raw = fields.get("details_json")
+        if isinstance(details_raw, str):
+            details = decode_object(details_raw.encode("utf-8"))
+            dropped = details.get("dropped_count")
+            if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+                return dropped
+    except ValueError:
+        return 0
+    return 0
+
+
+def _compact_observed_inbox(
+    connection: sqlite3.Connection,
+    input_ids: tuple[str, ...],
+    limit: int,
+) -> None:
+    """按来源裁剪超限的 observe 留存，保留最近 limit 条并写入一条计数提示刺激。"""
+    sources: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for input_id in input_ids:
+        row: tuple[object, ...] | None = connection.execute(
+            "SELECT adapter_id, account_id, conversation_id FROM inputs WHERE input_id=?",
+            (input_id,),
+        ).fetchone()
+        if row is None:
+            continue
+        key = (as_text(row[0]), as_text(row[1]), as_text(row[2]))
+        if key not in seen:
+            seen.add(key)
+            sources.append(key)
+
+    for adapter_id, account_id, conversation_id in sources:
+        rows: list[tuple[object, ...]] = connection.execute(
+            "SELECT p.sequence, p.input_id, i.event_kind, i.occurred_at, i.received_at, "
+            "i.context_json FROM pending_inputs p "
+            "JOIN input_processing s USING(input_id) "
+            "JOIN inputs i USING(input_id) "
+            "LEFT JOIN peer_inputs peer USING(input_id) "
+            "WHERE s.stage=? AND peer.input_id IS NULL "
+            "AND i.adapter_id=? AND i.account_id=? AND i.conversation_id=? "
+            "ORDER BY p.sequence",
+            ("submitted", adapter_id, account_id, conversation_id),
+        ).fetchall()
+        notices: list[tuple[int, str, str, str, str]] = []
+        normals: list[tuple[int, str, str, str, str]] = []
+        for row in rows:
+            entry = (
+                as_int(row[0]),
+                as_text(row[1]),
+                as_text(row[3]),
+                as_text(row[4]),
+                as_text(row[5]),
+            )
+            if as_text(row[2]) == _OBSERVE_OVERFLOW_EVENT:
+                notices.append(entry)
+            else:
+                normals.append(entry)
+        if len(normals) <= limit:
+            continue
+        to_drop = normals[:-limit]
+        total_dropped = sum(_prior_dropped_count(item[4]) for item in notices) + len(to_drop)
+        anchor_seq, _, occurred_at, received_at, _ = to_drop[-1]
+
+        presentation_source: str | None = None
+        for item in (*reversed(to_drop), *reversed(notices)):
+            presentation_source = _source_label(item[4])
+            if presentation_source is not None:
+                break
+        display_source = presentation_source or adapter_id
+
+        for _, old_id, _, _, _ in (*notices, *to_drop):
+            connection.execute("DELETE FROM pending_inputs WHERE input_id=?", (old_id,))
+            connection.execute(
+                "UPDATE input_processing SET version=version+1, stage=?, reason=? WHERE input_id=?",
+                ("processed", _OBSERVE_CAPPED_REASON, old_id),
+            )
+
+        notice_text = (
+            f"收件箱观察上限折叠提示：来源 {display_source}（{conversation_id}）共有 "
+            f"{total_dropped} 条更早的 observe 刺激已跳过未展开（仅保留最近 {limit} 条原文）。"
+            "完整历史记录仍保留在数据库中，如需回溯可查询对应会话记录。"
+        )
+        details: JsonObject = {
+            "kind": "observe_overflow",
+            "adapter_id": adapter_id,
+            "account_id": account_id,
+            "conversation_id": conversation_id,
+            "dropped_count": total_dropped,
+            "retained_limit": limit,
+        }
+        if presentation_source is not None:
+            details[PRESENTATION_KEY] = InputPresentation(
+                presentation_source, (TextBlock(notice_text),)
+            ).to_json()
+        context = InputContext(details_json=encode(details))
+        context_json = encode(context)
+        logical_bytes = len(notice_text.encode("utf-8")) + len(context.details_json.encode("utf-8"))
+        notice_id = uuid4().hex
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                [adapter_id, account_id, conversation_id, _OBSERVE_OVERFLOW_EVENT, notice_id],
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        connection.execute(
+            "INSERT INTO inputs ("
+            "input_id, adapter_id, account_id, conversation_id, event_kind, native_event_id, "
+            "sender_id, display_name, text, occurred_at, received_at, logical_bytes, "
+            "context_json, dedup_key, fingerprint"
+            ") VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?)",
+            (
+                notice_id,
+                adapter_id,
+                account_id,
+                conversation_id,
+                _OBSERVE_OVERFLOW_EVENT,
+                notice_text,
+                occurred_at,
+                received_at,
+                logical_bytes,
+                context_json,
+                fingerprint,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO pending_inputs(sequence, input_id) VALUES (?, ?)",
+            (anchor_seq, notice_id),
+        )
+        register_input(connection, notice_id, "submitted", _OBSERVE_CAPPED_REASON)
+
+
 def decide_inputs(
     connection: sqlite3.Connection,
     expected: tuple[InputProcessing, ...],
@@ -243,12 +403,19 @@ def decide_inputs(
     reason: str,
     *,
     request_id: str | None,
+    observe_per_source_limit: int | None = None,
 ) -> bool:
     """CAS 采用注意模型对批次的 observe / wake / urgent 分级结论。"""
     if not expected or any(item.stage != "assessing" for item in expected):
         raise ValueError("注意提交需要已进入主脑收件箱的非空批次。")
     if level not in ("observe", "wake", "urgent"):
         raise ValueError("注意级别无效。")
+    if observe_per_source_limit is not None and (
+        isinstance(observe_per_source_limit, bool)
+        or not isinstance(observe_per_source_limit, int)
+        or observe_per_source_limit <= 0
+    ):
+        raise ValueError("单来源 observe 留存上限必须是正整数或 None。")
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         if any(processing(connection, item.input_id) != item for item in expected):
@@ -263,6 +430,12 @@ def decide_inputs(
                     request_id,
                     item.input_id,
                 ),
+            )
+        if level == "observe" and observe_per_source_limit is not None:
+            _compact_observed_inbox(
+                connection,
+                tuple(item.input_id for item in expected),
+                observe_per_source_limit,
             )
     return True
 

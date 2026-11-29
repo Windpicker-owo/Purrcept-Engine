@@ -9,6 +9,7 @@ from purrcept_core.models import ConversationCheckpoint, ConversationState, Mess
 
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
 from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
+from purrcept_engine.domain.subject.models import InputProcessing
 from purrcept_engine.errors import SessionVersionChanged, StorageError
 from purrcept_engine.infrastructure.sqlite.store import Store
 
@@ -433,5 +434,117 @@ async def test_finish_turn_rejects_tampered_checkpoint_missing_accepted_failures
                 checkpoint_json=encode_checkpoint(tampered),
                 accepted_failures=("failed-turn",),
             )
+    finally:
+        await store.close()
+
+
+async def test_observe_inbox_cap_folds_older_entries_per_source_and_accumulates(
+    tmp_path: Path,
+) -> None:
+    """单来源 observe 超上限时折叠更早原文并累加计数提示，原记录留库且不误伤其他来源。"""
+    store = await Store.open(tmp_path / "observe-cap.sqlite3")
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+    def make_sub(conv: str, native_id: str, text: str, *, wake: bool = False) -> InputSubmission:
+        return InputSubmission(
+            InputSource("qq", "3602291932", conv, "qq.message.received", native_id),
+            text,
+            now,
+            now,
+            context=InputContext(minimum_wake=wake),
+        )
+
+    async def get_items(ids: tuple[str, ...]) -> tuple[InputProcessing, ...]:
+        items: list[InputProcessing] = []
+        for iid in ids:
+            item = await store.input_processing(iid)
+            assert item is not None
+            items.append(item)
+        return tuple(items)
+
+    try:
+        a_ids: list[str] = []
+        for idx in range(1, 4):
+            adm = await store.admit(make_sub("group:busy", f"a{idx}", f"水聊{idx}"))
+            a_ids.append(adm.input_id)
+        b_ids: list[str] = []
+        for idx in range(1, 3):
+            adm = await store.admit(make_sub("group:quiet", f"b{idx}", f"安静{idx}"))
+            b_ids.append(adm.input_id)
+
+        batch1 = tuple(a_ids + b_ids)
+        assert await store.submit_inputs(await get_items(batch1), minimum_wake=False) is True
+        assert (
+            await store.decide_inputs(
+                await get_items(batch1),
+                "observe",
+                "decision.batch_judgment",
+                request_id="req-1",
+                observe_per_source_limit=2,
+            )
+            is True
+        )
+
+        p_a1 = await store.input_processing(a_ids[0])
+        assert p_a1 is not None and p_a1.stage == "processed"
+        assert p_a1.reason == "observe.inbox_capped"
+        orig_a1 = await store.get_input(a_ids[0])
+        assert orig_a1 is not None and orig_a1.text == "水聊1"
+
+        for bid in b_ids:
+            pb = await store.input_processing(bid)
+            assert pb is not None and pb.stage == "submitted"
+
+        for idx in range(4, 6):
+            adm = await store.admit(make_sub("group:busy", f"a{idx}", f"水聊{idx}"))
+            a_ids.append(adm.input_id)
+        batch2 = (a_ids[3], a_ids[4])
+        assert await store.submit_inputs(await get_items(batch2), minimum_wake=False) is True
+        assert (
+            await store.decide_inputs(
+                await get_items(batch2),
+                "observe",
+                "decision.batch_judgment",
+                request_id="req-2",
+                observe_per_source_limit=2,
+            )
+            is True
+        )
+
+        for dropped_id in a_ids[:3]:
+            pd = await store.input_processing(dropped_id)
+            assert pd is not None and pd.stage == "processed"
+
+        wake_adm = await store.admit(make_sub("private:owner", "w1", "叫醒你", wake=True))
+        assert (
+            await store.submit_inputs(await get_items((wake_adm.input_id,)), minimum_wake=True)
+            is True
+        )
+        records = await store.take_foreground_inputs()
+        overflows = [r for r in records if r.source.event_kind == "observe.overflow"]
+        assert len(overflows) == 1
+        assert overflows[0].source.conversation_id == "group:busy"
+        assert "3 条更早的 observe 刺激" in overflows[0].text
+        texts = [r.text for r in records if r.source.event_kind != "observe.overflow"]
+        assert texts == ["安静1", "安静2", "水聊4", "水聊5", "叫醒你"]
+        rec_ids = [r.input_id for r in records]
+        assert rec_ids.index(overflows[0].input_id) < rec_ids.index(a_ids[3])
+    finally:
+        await store.close()
+
+
+async def test_decide_inputs_rejects_invalid_observe_limit(tmp_path: Path) -> None:
+    store = await Store.open(tmp_path / "observe-limit-err.sqlite3")
+    try:
+        adm = await store.admit(submission("bad-lim", text="x"))
+        first = await store.input_processing(adm.input_id)
+        assert first is not None
+        assert await store.submit_inputs((first,), minimum_wake=False) is True
+        item = await store.input_processing(adm.input_id)
+        assert item is not None
+        with pytest.raises(ValueError, match="正整数"):
+            await store.decide_inputs((item,), "observe", "r", observe_per_source_limit=0)
+        with pytest.raises(ValueError, match="正整数"):
+            await store.decide_inputs((item,), "observe", "r", observe_per_source_limit=True)
     finally:
         await store.close()

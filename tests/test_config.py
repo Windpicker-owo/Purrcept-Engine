@@ -544,3 +544,23 @@ def test_default_toml_is_valid_v2_starter_with_all_13_plugins_documented(tmp_pat
     assert "# [models.attention]" in template_text
     for idx in range(1, 14):
         assert f"[插件 {idx}/13]" in template_text
+
+
+def test_subject_observe_inbox_per_source_limit_config(tmp_path: Path) -> None:
+    base = files("purrcept_engine.app").joinpath("default.toml").read_text(encoding="utf-8")
+    marker = 'foreground = "main"'
+    ok_path = tmp_path / "ok.toml"
+    ok_path.write_text(
+        base.replace(marker, marker + "\nobserve_inbox_per_source_limit = 12", 1),
+        encoding="utf-8",
+    )
+    cfg = load_config(ok_path)
+    assert cfg.subject.observe_inbox_per_source_limit == 12
+
+    bad_path = tmp_path / "bad.toml"
+    bad_path.write_text(
+        base.replace(marker, marker + "\nobserve_inbox_per_source_limit = 0", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError):
+        load_config(bad_path)

@@ -274,7 +274,11 @@ class StimulusCoordinator:
         if self.minimum_wake is None:
             applied = await self.runtime.commit(
                 self.runtime.store.decide_inputs(
-                    self.expected, result.level, result.reason, request_id=result.request_id
+                    self.expected,
+                    result.level,
+                    result.reason,
+                    request_id=result.request_id,
+                    observe_per_source_limit=self.runtime.settings.observe_inbox_per_source_limit,
                 )
             )
         else:

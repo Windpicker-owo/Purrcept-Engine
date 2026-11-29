@@ -123,6 +123,7 @@ attention = "attention"
 | `attention` | `None` | 可选；引用 `kind = "decision"` 的专用判断模型名 |
 | `attention_batch_seconds` | `0.1` | 刺激合批等待窗口（秒） |
 | `attention_batch_size` | `8` | 单次快速注意合批评估的最大刺激条数 |
+| `observe_inbox_per_source_limit` | `None` | 可选；单个来源（`adapter_id` + `account_id` + `conversation_id`）在收件箱中最多保留的 `observe` 刺激条数，超出时折叠更早的 `observe` 原文并留下一条记录丢弃数量与来源的提示刺激（原记录仍存于数据库） |
 | `proactive_thinking` | `false` | 空闲达到指定间隔后，是否以 `subject.idle` 主动唤醒主脑思考一次（可在 WebUI 中临时切换） |
 | `proactive_idle_seconds` | `300.0` | 触发主动思考的空闲间隔（秒） |
 
