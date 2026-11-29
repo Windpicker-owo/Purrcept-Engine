@@ -13,7 +13,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, MutableMapping, MutableSequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -63,6 +63,16 @@ class MigrationResult:
     warnings: tuple[str, ...] = ()
     backup_path: Path | None = None
     child_results: tuple[MigrationResult, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrationPlan:
+    """保存已核验的迁移结果与待写回内容，准备阶段不修改文件。"""
+
+    result: MigrationResult
+    rendered: str
+    backup_dir: Path | None
+    children: tuple[_MigrationPlan, ...]
 
 
 def detect_schema_version(data: Mapping[str, object]) -> int:
@@ -429,26 +439,15 @@ def _parse_toml_document(path: Path) -> tuple[tomlkit.TOMLDocument, dict[str, ob
     return doc, raw_data
 
 
-def _validate_migrated_root(raw_data: Mapping[str, object]) -> None:
-    """在写回根清单前核验升级后的根清单结构合法。"""
-    from purrcept_engine.app.manifest import validate_root_manifest
-
-    validate_root_manifest(raw_data)
-
-
-def migrate_config_file(
+def _prepare_migration(
     path: Path,
     *,
-    dry_run: bool = False,
-    backup_dir: Path | None = None,
-    environ: Mapping[str, str] | None = None,
-    recursive: bool = True,
-) -> MigrationResult:
-    """检查并将旧版 TOML 配置文件平滑迁移至当前 schema_version。
-
-    支持单主体 ``purrcept.toml`` 与多主体根清单（``recursive=True`` 时递归迁移全部子配置）。
-    写入磁盘前强制通过完整 Schema 校验并创建滚动备份；``dry_run=True`` 时只返回预计改动。
-    """
+    backup_dir: Path | None,
+    environ: Mapping[str, str] | None,
+    recursive: bool,
+    is_child: bool = False,
+) -> _MigrationPlan:
+    """在任何写回前解析并校验单主体配置或整份根清单。"""
     resolved = path.resolve()
     doc, raw_data = _parse_toml_document(resolved)
     from_version = detect_schema_version(raw_data)
@@ -459,6 +458,8 @@ def migrate_config_file(
         )
 
     is_root = "subjects" in raw_data
+    if is_root and is_child:
+        raise ConfigError("主体子配置必须是单主体配置。")
     changes: list[str] = []
     warnings: list[str] = []
     if from_version < CURRENT_SCHEMA_VERSION:
@@ -466,61 +467,80 @@ def migrate_config_file(
 
     rendered = tomlkit.dumps(doc)
     migrated_raw = tomllib.loads(rendered)
-    val_env = build_validation_environ(rendered, environ)
+    children: list[_MigrationPlan] = []
+    if is_root and (changes or recursive):
+        from purrcept_engine.app.manifest import validate_root_manifest
 
-    if changes:
-        if is_root:
-            _validate_migrated_root(migrated_raw)
-        else:
-            EngineConfig.validate(
-                migrated_raw,
-                base_dir=resolved.parent,
-                interpolate_env=True,
-                environ=val_env,
-            )
-
-    child_results: list[MigrationResult] = []
-    if is_root and recursive:
-        subjects = _as_mapping(migrated_raw.get("subjects"))
-        if subjects is not None:
-            for key, entry in subjects.items():
-                entry_map = _as_mapping(entry)
-                if entry_map is None:
-                    continue
-                child_rel = entry_map.get("config")
-                if not isinstance(child_rel, str) or not child_rel.strip():
-                    continue
-                child_path = (resolved.parent / child_rel).resolve()
+        # 清单中的路径必须按启动时的同一套环境变量规则展开。
+        # 写回仍使用原 TOML 文本，保留占位符与注释。
+        root = validate_root_manifest(migrated_raw, environ=environ)
+        if recursive:
+            child_paths: set[Path] = set()
+            for key, entry in root.subjects.items():
+                child_path = (resolved.parent / entry.config).resolve()
+                if child_path in child_paths:
+                    raise ConfigError(f"主体 {key} 重复引用配置文件：{child_path}")
+                child_paths.add(child_path)
                 try:
-                    child_res = migrate_config_file(
-                        child_path,
-                        dry_run=dry_run,
-                        backup_dir=backup_dir,
-                        environ=environ,
-                        recursive=False,
+                    children.append(
+                        _prepare_migration(
+                            child_path,
+                            backup_dir=backup_dir,
+                            environ=environ,
+                            recursive=False,
+                            is_child=True,
+                        )
                     )
                 except ConfigError as error:
                     raise ConfigError(f"主体 {key}（{child_path}）迁移失败：{error}") from error
-                child_results.append(child_res)
-
-    backup_path: Path | None = None
-    if changes and not dry_run:
-        target_backup_dir = backup_dir or _default_backup_dir(resolved, migrated_raw)
-        backup_path = save_toml_atomic(
-            resolved,
-            rendered,
-            backup_dir=target_backup_dir,
-            backup_tag=f"v{from_version}-{int(time.time())}",
+    elif changes or is_child:
+        EngineConfig.validate(
+            migrated_raw,
+            base_dir=resolved.parent,
+            interpolate_env=True,
+            environ=build_validation_environ(rendered, environ),
         )
 
+    child_results = tuple(child.result for child in children)
     any_migrated = bool(changes) or any(child.migrated for child in child_results)
-    return MigrationResult(
+    result = MigrationResult(
         path=resolved,
         migrated=any_migrated,
         from_version=from_version,
         to_version=CURRENT_SCHEMA_VERSION if changes else from_version,
         changes=tuple(changes),
         warnings=tuple(warnings),
-        backup_path=backup_path,
-        child_results=tuple(child_results),
+        child_results=child_results,
     )
+    target_backup_dir = (
+        (backup_dir or _default_backup_dir(resolved, migrated_raw)) if changes else None
+    )
+    return _MigrationPlan(result, rendered, target_backup_dir, tuple(children))
+
+
+def _write_migration(plan: _MigrationPlan) -> MigrationResult:
+    """写回已完整校验的配置，所有子配置就绪后才更新根清单。"""
+    children = tuple(_write_migration(child) for child in plan.children)
+    result = plan.result
+    backup_path: Path | None = None
+    if result.changes:
+        backup_path = save_toml_atomic(
+            result.path,
+            plan.rendered,
+            backup_dir=plan.backup_dir,
+            backup_tag=f"v{result.from_version}-{int(time.time())}",
+        )
+    return replace(result, backup_path=backup_path, child_results=children)
+
+
+def migrate_config_file(
+    path: Path,
+    *,
+    dry_run: bool = False,
+    backup_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    recursive: bool = True,
+) -> MigrationResult:
+    """预先校验整份配置及子配置，再备份并逐个原子写回，或返回迁移预览。"""
+    plan = _prepare_migration(path, backup_dir=backup_dir, environ=environ, recursive=recursive)
+    return plan.result if dry_run else _write_migration(plan)

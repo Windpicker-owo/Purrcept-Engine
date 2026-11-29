@@ -22,6 +22,10 @@ from purrcept_engine.domain.context.maintenance import SummaryError
 from purrcept_engine.domain.health import ComponentHealth
 from purrcept_engine.domain.stickers import StickerError
 from purrcept_engine.errors import StorageError
+from purrcept_engine.infrastructure.sqlite.maintenance import (
+    DEFAULT_RETENTION_POLICY,
+    StorageRetentionPolicy,
+)
 from purrcept_engine.infrastructure.sqlite.migration import migrate_if_needed
 from purrcept_engine.infrastructure.sqlite.schema import initialize
 
@@ -91,13 +95,21 @@ def _observe_result[Result](future: asyncio.Future[Result]) -> None:
 class SqliteExecutor:
     """在独立线程中串行执行 SQLite 短事务的连接所有者。"""
 
-    def __init__(self, path: Path, max_inputs: int, max_input_bytes: int) -> None:
+    def __init__(
+        self,
+        path: Path,
+        max_inputs: int,
+        max_input_bytes: int,
+        *,
+        retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
+    ) -> None:
         """初始化提交队列与工作线程，调用 ``start()`` 后正式打开数据库。"""
         self.health = ComponentHealth("storage")
         self._initialize = initialize
         self._path = Path(os.path.abspath(path))
         self._max_inputs = max_inputs
         self._max_input_bytes = max_input_bytes
+        self._retention_policy = retention_policy
         self._loop = asyncio.get_running_loop()
         self._ready: asyncio.Future[None] = self._loop.create_future()
         self._closed: asyncio.Future[None] = self._loop.create_future()
@@ -229,7 +241,11 @@ class SqliteExecutor:
         connection: sqlite3.Connection | None = None
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            migrate_if_needed(self._path)
+            migrate_if_needed(
+                self._path,
+                media_retention_days=self._retention_policy.media_retention_days,
+                audio_retention_days=self._retention_policy.audio_retention_days,
+            )
             connection = sqlite3.connect(self._path)
             self._initialize(connection)
         except (OSError, sqlite3.Error, StorageError) as error:

@@ -110,11 +110,15 @@ class Store:
         max_inputs: int,
         max_input_bytes: int,
         unknown_call_protection_seconds: float,
+        *,
+        retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
     ) -> None:
         self._max_inputs = max_inputs
         self._max_input_bytes = max_input_bytes
         self._unknown_call_protection_seconds = unknown_call_protection_seconds
-        self._queue = SqliteExecutor(path, max_inputs, max_input_bytes)
+        self._queue = SqliteExecutor(
+            path, max_inputs, max_input_bytes, retention_policy=retention_policy
+        )
         self._evidence = EvidenceLedger(self._submit)
         self._feedback = FeedbackLedger(self._submit, self._admit_business)
         self._time = TimeLedger(self._submit, self._admit_business)
@@ -131,6 +135,7 @@ class Store:
         max_inputs: int = 1024,
         max_input_bytes: int = 256 * 1024 * 1024,
         unknown_call_protection_seconds: float = 86400.0,
+        retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
     ) -> Store:
         """打开 SQLite 权威库（必要时自动 Copy-Compact 升级旧版 v16/v17/v18 至 v19）。"""
         if not isinstance(path, Path):
@@ -144,7 +149,13 @@ class Store:
             or unknown_call_protection_seconds <= 0
         ):
             raise ValueError("unknown_call_protection_seconds 必须是有限正数。")
-        store = cls(path, max_inputs, max_input_bytes, unknown_call_protection_seconds)
+        store = cls(
+            path,
+            max_inputs,
+            max_input_bytes,
+            unknown_call_protection_seconds,
+            retention_policy=retention_policy,
+        )
         await store._queue.start()
         return store
 

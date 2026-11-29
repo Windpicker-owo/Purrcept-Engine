@@ -12,9 +12,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -26,7 +30,8 @@ from purrcept_engine.domain.model_requests.models import RequestEvidence, Reques
 from purrcept_engine.domain.notebook.contracts import Document
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite import evidence as evidence_storage
-from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite import migration
+from purrcept_engine.infrastructure.sqlite.store import StorageRetentionPolicy, Store
 from purrcept_engine.serialization import encode
 
 
@@ -340,6 +345,93 @@ async def test_failed_migration_leaves_legacy_db_untouched_and_cleans_staging(
     assert not path.with_name("engine.sqlite3.migrating").exists()
     with closing(sqlite3.connect(path)) as conn, conn:
         assert conn.execute("PRAGMA user_version").fetchone() == (18,)
+
+
+async def test_failed_final_swap_keeps_legacy_database_available_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新库落位被拒绝时，原路径上的旧库仍然可以直接重试升级。"""
+    path = tmp_path / "engine.sqlite3"
+    _build_legacy_db(path, version=18)
+    before = _dump(path)
+    real_replace = os.replace
+
+    def fail_final_swap(source: str | Path, destination: str | Path) -> None:
+        if Path(source) == path.with_name("engine.sqlite3.migrating") and Path(destination) == path:
+            raise PermissionError("模拟新库无法落位")
+        real_replace(source, destination)
+
+    with monkeypatch.context() as patches:
+        patches.setattr(migration.os, "replace", fail_final_swap)
+        with pytest.raises(PermissionError, match="模拟新库无法落位"):
+            migration.migrate_if_needed(path)
+    assert path.is_file()
+    assert _dump(path) == before
+    assert not path.with_name("engine.sqlite3.migrating").exists()
+
+    store = await Store.open(path)
+    await store.close()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT text FROM inputs WHERE input_id='inp-1'").fetchone() == (
+            "hello",
+        )
+    assert _dump(path.with_name("engine.sqlite3.v18.bak")) == before
+
+
+async def test_migration_backup_contains_committed_legacy_wal(tmp_path: Path) -> None:
+    """即使旧宿主退出前留下 WAL，新库和独立备份也保有最后一次提交。"""
+    path = tmp_path / "engine.sqlite3"
+    _build_legacy_db(path, version=18)
+    script = """
+import os
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("PRAGMA wal_autocheckpoint=0")
+db.execute("UPDATE inputs SET text='committed-in-wal' WHERE input_id='inp-1'")
+db.commit()
+os._exit(0)
+"""
+    await asyncio.to_thread(
+        subprocess.run, [sys.executable, "-c", script, str(path)], check=True, timeout=15
+    )
+    assert path.with_name("engine.sqlite3-wal").stat().st_size > 0
+
+    store = await Store.open(path)
+    await store.close()
+    for candidate in (path, path.with_name("engine.sqlite3.v18.bak")):
+        with closing(sqlite3.connect(candidate)) as conn:
+            assert conn.execute("SELECT text FROM inputs WHERE input_id='inp-1'").fetchone() == (
+                "committed-in-wal",
+            )
+
+
+async def test_automatic_migration_uses_configured_media_retention(tmp_path: Path) -> None:
+    """自动升级保留超出旧默认期限、仍处在当前策略内的附件。"""
+    path = tmp_path / "engine.sqlite3"
+    _build_legacy_db(path, version=18)
+    attachments = (("image/png", b"old image"), ("audio/wav", b"old audio"))
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO input_processing VALUES ('inp-1', 1, 'processed', '', NULL, ?)",
+            (time.time() - 20 * 86400,),
+        )
+        for ordinal, (media_type, content) in enumerate(attachments):
+            mid = hashlib.sha256(content).hexdigest()
+            conn.execute("INSERT INTO media VALUES (?, ?)", (mid, content))
+            conn.execute(
+                "INSERT INTO input_media VALUES ('inp-1', ?, ?, ?, NULL)",
+                (ordinal, mid, media_type),
+            )
+    policy = StorageRetentionPolicy(media_retention_days=30, audio_retention_days=30)
+    store = await Store.open(path, retention_policy=policy)
+    try:
+        for _, content in attachments:
+            assert await store.get_media(hashlib.sha256(content).hexdigest()) == content
+    finally:
+        await store.close()
 
 
 @pytest.mark.parametrize("version", [12, 13, 14, 15, 999])

@@ -12,7 +12,7 @@ from purrcept_core.models import DecisionBackend, ModelBackend
 
 from purrcept_engine.app.assembly import EvidenceAccess, LateCallResults, activity_capability
 from purrcept_engine.app.config import GenerationModelSettings
-from purrcept_engine.app.lifecycle import EngineState, HostLifecycle
+from purrcept_engine.app.lifecycle import EngineState, HostLifecycle, storage_retention_policy
 from purrcept_engine.app.notebook_resources import NotebookAccess, PluginModel
 from purrcept_engine.app.panel import PanelController
 from purrcept_engine.app.subject import build_subject
@@ -85,6 +85,7 @@ class EngineAssembly:
             unknown_call_protection_seconds=(
                 self.state.config.context.unknown_call_protection_seconds
             ),
+            retention_policy=storage_retention_policy(self.state.config.storage),
         )
         self.state.store = store
         return store

@@ -19,7 +19,11 @@ from purrcept_engine import (
 )
 from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.infrastructure.models.clients import GenerationResource
-from purrcept_engine.infrastructure.sqlite.store import Store
+from purrcept_engine.infrastructure.sqlite.store import (
+    DEFAULT_RETENTION_POLICY,
+    StorageRetentionPolicy,
+    Store,
+)
 from purrcept_engine.plugin_system.contracts import (
     PluginBlueprint,
     PluginFactory,
@@ -223,6 +227,7 @@ async def test_cancelling_start_waiter_does_not_abandon_open_store(
         max_inputs: int = 1024,
         max_input_bytes: int = 256 * 1024 * 1024,
         unknown_call_protection_seconds: float = 86400.0,
+        retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
     ) -> Store:
         del cls
         entered.set()
@@ -232,6 +237,7 @@ async def test_cancelling_start_waiter_does_not_abandon_open_store(
             max_inputs=max_inputs,
             max_input_bytes=max_input_bytes,
             unknown_call_protection_seconds=unknown_call_protection_seconds,
+            retention_policy=retention_policy,
         )
 
     monkeypatch.setattr(Store, "open", classmethod(delayed_open))

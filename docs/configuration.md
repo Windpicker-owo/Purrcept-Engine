@@ -52,6 +52,8 @@ uv run purrcept-engine migrate             # 执行迁移（自动保留注释�
 
 启动 `purrcept-engine run` 时，若检测到 v1 配置，也会先校验迁移结果、在 `<data_dir>/config-backups/`（多主体根清单在 `.purrcept-backups/`）保留最近 5 份备份，再原子写回磁盘并打印清晰的变更日志。
 
+多主体迁移会先展开清单中的子配置路径，并校验所有子配置，再开始备份及写回。写回后的根清单仍保留路径中的环境变量占位符。
+
 **v1 → v2 自动处理的变更包括：**
 1. 在文件顶部写入 `schema_version = 2`。
 2. 移除已彻底下线的后台自动 LLM 行为审查与反思配置项（`subject.reflection*`、`subject.behavior_review_enabled`）；WebUI 中的**人工行为审查（`审查` 页面）**仍保留并直接将评价交给前台主脑，无需额外配置项。

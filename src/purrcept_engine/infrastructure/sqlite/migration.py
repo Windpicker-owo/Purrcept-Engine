@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -61,12 +63,15 @@ class MigrationResult:
 
 def _open_readonly(path: Path) -> sqlite3.Connection:
     """以只读方式打开旧库；若旧库带有未检查点 WAL 导致 URI mode=ro 受阻，则回退 query_only=ON。"""
+    conn = None
     try:
         conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
         conn.execute("PRAGMA query_only = ON")
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
         return conn
     except sqlite3.Error:
+        if conn is not None:
+            conn.close()
         conn = sqlite3.connect(path)
         conn.execute("PRAGMA query_only = ON")
         return conn
@@ -199,16 +204,40 @@ def migrate_if_needed(
 
     backup_path = path.with_name(f"{path.name}.v{version}.bak")
     if backup_path.exists():
-        backup_path = path.with_name(f"{path.name}.v{version}.{int(time.time())}.bak")
+        backup_path = path.with_name(f"{path.name}.v{version}.{time.time_ns()}.bak")
 
-    # 原子切换：先备份旧库及其伴随 WAL/SHM，再将迁移完成的 v19 新库落位。
-    os.replace(path, backup_path)
-    for suffix in ("-wal", "-shm"):
-        legacy_sidecar = path.with_name(path.name + suffix)
-        if legacy_sidecar.exists():
-            os.replace(legacy_sidecar, backup_path.with_name(backup_path.name + suffix))
-    os.replace(migrating_path, path)
-    _cleanup_sqlite_files(migrating_path)
+    try:
+        # 目录锁保护下收齐旧 WAL 的已提交数据，使备份可以独立打开，
+        # 并确保 SQLite 不会把旧 WAL 附着到迁移后的新库。
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as source:
+            checkpoint = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if checkpoint[0] != 0 or any(
+            path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm")
+        ):
+            raise StorageError("旧库仍有连接占用，关闭后再升级。", code="database_busy")
+
+        # 保留原路径直到新库原子落位。优先硬链接，避免为大库再写一份原始字节。
+        try:
+            os.link(path, backup_path)
+        except OSError:
+            try:
+                with path.open("rb") as original, backup_path.open("xb") as backup:
+                    shutil.copyfileobj(original, backup)
+                    backup.flush()
+                    os.fsync(backup.fileno())
+            except FileExistsError:
+                raise
+            except OSError:
+                backup_path.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(migrating_path, path)
+        except OSError:
+            # 落位失败时移除别名，旧库仍位于原路径，可直接重试。
+            backup_path.unlink()
+            raise
+    finally:
+        _cleanup_sqlite_files(migrating_path)
 
     bytes_after = path.stat().st_size
     _logger.info(

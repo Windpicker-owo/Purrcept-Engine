@@ -330,7 +330,16 @@ attention = "main"
     assert "reflection" not in cfg.read_text(encoding="utf-8")
 
 
-def test_migrate_root_manifest_recursively_upgrades_root_and_children(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("config_ref", "environ"),
+    [
+        ("${PURRCEPT_ALICE:-alice/purrcept.toml}", {}),
+        ("${PURRCEPT_ALICE}", {"PURRCEPT_ALICE": "alice/purrcept.toml"}),
+    ],
+)
+def test_migrate_root_manifest_recursively_upgrades_root_and_children(
+    tmp_path: Path, config_ref: str, environ: dict[str, str]
+) -> None:
     alice_dir = tmp_path / "alice"
     bob_dir = tmp_path / "bob"
     alice_dir.mkdir()
@@ -349,9 +358,9 @@ reflection = "main"
 
     root = tmp_path / "manifest.toml"
     root.write_text(
-        """# 多主体清单注释
+        f"""# 多主体清单注释
 [subjects.alice]
-config = "alice/purrcept.toml"
+config = "{config_ref}"
 
 [subjects.bob]
 config = "bob/purrcept.toml"
@@ -359,7 +368,9 @@ config = "bob/purrcept.toml"
         encoding="utf-8",
     )
 
-    result = migrate_config_file(root, recursive=True)
+    dry_run = migrate_config_file(root, dry_run=True, environ=environ)
+    assert dry_run.migrated and dry_run.backup_path is None
+    result = migrate_config_file(root, environ=environ)
     assert result.migrated is True
     assert result.backup_path is not None
     assert len(result.child_results) == 2
@@ -369,3 +380,28 @@ config = "bob/purrcept.toml"
     alice_parsed = tomllib.loads((alice_dir / "purrcept.toml").read_text(encoding="utf-8"))
     assert alice_parsed["schema_version"] == 2
     assert "reflection" not in (bob_dir / "purrcept.toml").read_text(encoding="utf-8")
+    assert config_ref in root.read_text(encoding="utf-8")
+    assert not migrate_config_file(root, environ=environ).migrated
+
+
+@pytest.mark.parametrize("schema_version", [1, 2])
+def test_invalid_later_subject_never_writes_earlier_migration(
+    tmp_path: Path, schema_version: int
+) -> None:
+    """后面的子配置校验失败时，根清单和先校验的子配置仍保留原文。"""
+    root = tmp_path / "manifest.toml"
+    first = tmp_path / "first.toml"
+    last = tmp_path / "last.toml"
+    originals = {
+        root: '[subjects.first]\nconfig = "first.toml"\n[subjects.last]\nconfig = "last.toml"\n',
+        first: _LEGACY_V1_TOML,
+        last: f'schema_version = {schema_version}\n[subject]\nforeground = "missing"\n',
+    }
+    for path, original in originals.items():
+        path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="主体 last"):
+        migrate_config_file(root, environ={})
+    for path, original in originals.items():
+        assert path.read_text(encoding="utf-8") == original
+    assert not list(tmp_path.rglob("*.bak"))
