@@ -1,4 +1,8 @@
-"""前台连续会话、刺激收件箱调度、失败轮次、未决工作保护与容量锚点持久化。"""
+"""持久化前台会话、刺激收件箱调度、失败轮次和容量锚点。
+
+准入模块登记输入及其初始阶段。注意评估通过 decide_inputs 提交分级并折叠积压，
+前台调度随后领取收件箱。折叠提示与外部待办输入共用收件箱配额。
+"""
 
 from __future__ import annotations
 
@@ -155,6 +159,15 @@ def pending_ids(connection: sqlite3.Connection, stage: InputStage, limit: int) -
     return tuple(as_text(row[0]) for row in rows)
 
 
+def pending_input_usage(connection: sqlite3.Connection) -> tuple[int, int]:
+    """读取准入和折叠事务共用的全局待办条数与逻辑字节用量。"""
+    count, used = connection.execute(
+        "SELECT count(*), coalesce(sum(i.logical_bytes), 0) "
+        "FROM pending_inputs p JOIN inputs i USING(input_id)"
+    ).fetchone()
+    return as_int(count), as_int(used)
+
+
 def submit_inputs(
     connection: sqlite3.Connection,
     expected: tuple[InputProcessing, ...],
@@ -240,11 +253,32 @@ def absorb_turn_inputs(connection: sqlite3.Connection, turn_id: str) -> tuple[st
     return ids
 
 
-_OBSERVE_OVERFLOW_EVENT = "observe.overflow"
+OBSERVE_OVERFLOW_EVENT = "observe.overflow"
 _OBSERVE_CAPPED_REASON = "observe.inbox_capped"
 
 
+def _observe_overflow_fingerprint(source: tuple[str, str, str], input_id: str) -> str:
+    """生成与既有数据库兼容的折叠提示指纹。"""
+    return hashlib.sha256(
+        json.dumps([*source, OBSERVE_OVERFLOW_EVENT, input_id], separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+
+def is_observe_overflow(
+    event_kind: str, source: tuple[str, str, str], input_id: str, fingerprint: str
+) -> bool:
+    """验证记录是否由收件箱折叠生成。"""
+    # 准入指纹使用不同结构的输入事实。插件可提供同名事件和任意上下文，
+    # 但不能通过准入口写入折叠提示的指纹。
+    return event_kind == OBSERVE_OVERFLOW_EVENT and fingerprint == _observe_overflow_fingerprint(
+        source, input_id
+    )
+
+
 def _source_label(context_json: str) -> str | None:
+    """从已保存的输入布局读取可复用的单行来源名称。"""
     try:
         fields = decode_object(context_json.encode("utf-8"))
         details_raw = fields.get("details_json")
@@ -263,6 +297,7 @@ def _source_label(context_json: str) -> str | None:
 
 
 def _prior_dropped_count(context_json: str) -> int:
+    """读取已有折叠提示的累计条数，缺失或非法计数按零处理。"""
     try:
         fields = decode_object(context_json.encode("utf-8"))
         details_raw = fields.get("details_json")
@@ -280,8 +315,9 @@ def _compact_observed_inbox(
     connection: sqlite3.Connection,
     input_ids: tuple[str, ...],
     limit: int,
+    max_input_bytes: int,
 ) -> None:
-    """按来源裁剪超限的 observe 留存，保留最近 limit 条并写入一条计数提示刺激。"""
+    """保留各来源最近的 observe 原文，并在同一事务内更新折叠提示。"""
     sources: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
     for input_id in input_ids:
@@ -296,17 +332,18 @@ def _compact_observed_inbox(
             seen.add(key)
             sources.append(key)
 
-    for adapter_id, account_id, conversation_id in sources:
+    for source in sources:
+        adapter_id, account_id, conversation_id = source
         rows: list[tuple[object, ...]] = connection.execute(
             "SELECT p.sequence, p.input_id, i.event_kind, i.occurred_at, i.received_at, "
-            "i.context_json FROM pending_inputs p "
+            "i.context_json, i.fingerprint FROM pending_inputs p "
             "JOIN input_processing s USING(input_id) "
             "JOIN inputs i USING(input_id) "
             "LEFT JOIN peer_inputs peer USING(input_id) "
             "WHERE s.stage=? AND peer.input_id IS NULL "
             "AND i.adapter_id=? AND i.account_id=? AND i.conversation_id=? "
             "ORDER BY p.sequence",
-            ("submitted", adapter_id, account_id, conversation_id),
+            ("submitted", *source),
         ).fetchall()
         notices: list[tuple[int, str, str, str, str]] = []
         normals: list[tuple[int, str, str, str, str]] = []
@@ -318,7 +355,7 @@ def _compact_observed_inbox(
                 as_text(row[4]),
                 as_text(row[5]),
             )
-            if as_text(row[2]) == _OBSERVE_OVERFLOW_EVENT:
+            if is_observe_overflow(as_text(row[2]), source, entry[1], as_text(row[6])):
                 notices.append(entry)
             else:
                 normals.append(entry)
@@ -363,12 +400,12 @@ def _compact_observed_inbox(
         context_json = encode(context)
         logical_bytes = len(notice_text.encode("utf-8")) + len(context.details_json.encode("utf-8"))
         notice_id = uuid4().hex
-        fingerprint = hashlib.sha256(
-            json.dumps(
-                [adapter_id, account_id, conversation_id, _OBSERVE_OVERFLOW_EVENT, notice_id],
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        fingerprint = _observe_overflow_fingerprint(source, notice_id)
+
+        # 先释放被折叠原文和旧提示的配额。提示只替换一个名额，但正文可能
+        # 超过释放的字节数，因此用整个收件箱的剩余额度决定是否交付提示。
+        _, used = pending_input_usage(connection)
+        fits = used + logical_bytes <= max_input_bytes
         connection.execute(
             "INSERT INTO inputs ("
             "input_id, adapter_id, account_id, conversation_id, event_kind, native_event_id, "
@@ -380,7 +417,7 @@ def _compact_observed_inbox(
                 adapter_id,
                 account_id,
                 conversation_id,
-                _OBSERVE_OVERFLOW_EVENT,
+                OBSERVE_OVERFLOW_EVENT,
                 notice_text,
                 occurred_at,
                 received_at,
@@ -389,11 +426,14 @@ def _compact_observed_inbox(
                 fingerprint,
             ),
         )
-        connection.execute(
-            "INSERT INTO pending_inputs(sequence, input_id) VALUES (?, ?)",
-            (anchor_seq, notice_id),
+        if fits:
+            connection.execute(
+                "INSERT INTO pending_inputs(sequence, input_id) VALUES (?, ?)",
+                (anchor_seq, notice_id),
+            )
+        register_input(
+            connection, notice_id, "submitted" if fits else "processed", _OBSERVE_CAPPED_REASON
         )
-        register_input(connection, notice_id, "submitted", _OBSERVE_CAPPED_REASON)
 
 
 def decide_inputs(
@@ -403,6 +443,7 @@ def decide_inputs(
     reason: str,
     *,
     request_id: str | None,
+    max_input_bytes: int,
     observe_per_source_limit: int | None = None,
 ) -> bool:
     """CAS 采用注意模型对批次的 observe / wake / urgent 分级结论。"""
@@ -436,6 +477,7 @@ def decide_inputs(
                 connection,
                 tuple(item.input_id for item in expected),
                 observe_per_source_limit,
+                max_input_bytes,
             )
     return True
 

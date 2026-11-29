@@ -1,4 +1,7 @@
-"""输入准入、原生事件去重、睡眠积压分流与待办队列持久化。"""
+"""接管外部输入，处理去重、睡眠分流、同伴步数与待办配额。
+
+Store 在准入事务中调用本模块持久化原文和附件，主体存储负责后续调度。
+"""
 
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ from purrcept_engine.infrastructure.sqlite import subject as subject_storage
 from purrcept_engine.infrastructure.sqlite import time as time_storage
 from purrcept_engine.infrastructure.sqlite.rows import (
     as_datetime,
+    as_float,
     as_int,
     as_opt_text,
     as_text,
@@ -104,14 +108,22 @@ def initialize(connection: sqlite3.Connection) -> None:
 
 
 def peer_checkpoint(connection: sqlite3.Connection) -> PeerCheckpoint:
-    """读取最近一条输入冻结的同伴互动轮次、步数与上次互动时间戳。"""
-    row: PeerCheckpoint | None = connection.execute(
+    """读取最近一条实际接管的输入所冻结的同伴互动状态。"""
+    rows = connection.execute(
         "SELECT coalesce(p.epoch, s.admitted_at), coalesce(p.steps, 0), "
-        "coalesce(p.last_interaction, 0) "
-        "FROM (SELECT input_id FROM inputs ORDER BY rowid DESC LIMIT 1) i "
-        "JOIN input_processing s USING(input_id) LEFT JOIN peer_inputs p USING(input_id)"
-    ).fetchone()
-    return row or (0.0, 0, 0.0)
+        "coalesce(p.last_interaction, 0), i.event_kind, i.adapter_id, i.account_id, "
+        "i.conversation_id, i.input_id, i.fingerprint "
+        "FROM inputs i JOIN input_processing s USING(input_id) "
+        "LEFT JOIN peer_inputs p USING(input_id) ORDER BY i.rowid DESC"
+    )
+    # 折叠由注意评估触发，可能晚于更新同伴步数的输入落库。
+    # 读取时跳过折叠提示，真正的普通输入仍会开启新的同伴互动轮次。
+    for epoch, steps, last, event, adapter, account, conversation, input_id, fingerprint in rows:
+        if not subject_storage.is_observe_overflow(
+            event, (adapter, account, conversation), input_id, fingerprint
+        ):
+            return as_float(epoch), as_int(steps), as_float(last)
+    return 0.0, 0, 0.0
 
 
 def decode_input_context(value: object) -> InputContext:
@@ -276,18 +288,34 @@ def admit_in_transaction(
         if rest is not None:
             disposition, record_only = "sleeping", True
 
-    count, used = connection.execute(
-        "SELECT count(*), coalesce(sum(i.logical_bytes), 0) "
-        "FROM pending_inputs p JOIN inputs i ON i.input_id = p.input_id"
-    ).fetchone()
+    count, used = subject_storage.pending_input_usage(connection)
     if not record_only and (count >= max_inputs or used + logical_bytes > max_input_bytes):
+        # 先回收尚未交付的折叠提示，再沿用原有的同伴 observe 淘汰顺序。
+        # 准入失败时由调用方回滚，已经领取的前台输入继续由轮次持有。
         observations = connection.execute(
-            "SELECT p.input_id, i.logical_bytes FROM pending_inputs p "
-            "JOIN peer_inputs peer USING(input_id) "
+            "SELECT p.input_id, i.logical_bytes, i.event_kind, i.adapter_id, i.account_id, "
+            "i.conversation_id, i.fingerprint, peer.disposition FROM pending_inputs p "
+            "LEFT JOIN peer_inputs peer USING(input_id) "
             "JOIN input_processing s USING(input_id) JOIN inputs i USING(input_id) "
-            "WHERE s.stage='submitted' AND peer.disposition='observe' ORDER BY p.sequence"
-        )
-        for old_id, size in observations:
+            "WHERE s.stage='submitted' AND (peer.disposition='observe' OR "
+            "(peer.input_id IS NULL AND i.event_kind=?)) "
+            "ORDER BY peer.input_id IS NOT NULL, p.sequence",
+            (subject_storage.OBSERVE_OVERFLOW_EVENT,),
+        ).fetchall()
+        for (
+            old_id,
+            size,
+            event,
+            adapter,
+            account,
+            conversation,
+            fingerprint,
+            peer_kind,
+        ) in observations:
+            if peer_kind is None and not subject_storage.is_observe_overflow(
+                event, (adapter, account, conversation), old_id, fingerprint
+            ):
+                continue
             connection.execute("DELETE FROM pending_inputs WHERE input_id=?", (old_id,))
             connection.execute(
                 "UPDATE input_processing SET stage='processed', version=version+1 WHERE input_id=?",

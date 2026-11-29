@@ -487,6 +487,7 @@ class Store:
                 level,
                 reason,
                 request_id=request_id,
+                max_input_bytes=self._max_input_bytes,
                 observe_per_source_limit=observe_per_source_limit,
             ),
             logical_bytes=len(serialization.encode((expected, reason)).encode("utf-8")),
