@@ -148,6 +148,7 @@ def test_disabled_plugin_is_not_imported_and_bad_settings_are_sanitized(tmp_path
         "me.activity",
         "me.view_image",
         "me.listen_audio",
+        "me.watch_video",
         "me.stickers.save",
         "me.stickers.list",
         "me.stickers.view",

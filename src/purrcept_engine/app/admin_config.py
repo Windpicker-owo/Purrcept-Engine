@@ -108,7 +108,7 @@ class ModelPayload(BaseModel):
     proxy: str | None = Field(default=None, max_length=512)
     api_key: str = ""
     keep_existing_key: bool = True
-    supports_contents: list[Literal["text", "image", "audio"]] | None = None
+    supports_contents: list[Literal["text", "image", "audio", "video"]] | None = None
     context_window: int = Field(default=64000, gt=0)
     max_output_tokens: int = Field(default=4096, gt=0)
     input_limit: int | None = Field(default=None, gt=0)

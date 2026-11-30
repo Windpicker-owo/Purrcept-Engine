@@ -259,16 +259,25 @@ async def test_selected_native_media_keeps_original_indices_after_unsupported_me
     assert store.fetched == [saved.media[1].media_id]
 
 
-async def test_unsupported_video_becomes_reference_but_declared_native_path_still_fails() -> None:
+async def test_video_becomes_reference_unless_declared_and_unsupported_video_still_fails() -> None:
     from purrcept_engine.domain.context.materials import UnsupportedMaterial
 
-    value = replace(submission(), media=(MediaAsset(b"video", "video/mp4", "clip.mp4"),))
-    saved = record(value)
-    store = Media((saved, value))
-    result = await input_message(store, (saved,))
-    assert "video/mp4" in result.text and "clip.mp4" in result.text and store.fetched == []
-    with pytest.raises(UnsupportedMaterial, match="video/mp4"):
-        await input_message(store, (saved,), supports_contents=("text", "video"))
+    mp4_value = replace(submission(), media=(MediaAsset(b"video", "video/mp4", "clip.mp4"),))
+    mp4_saved = record(mp4_value)
+    mp4_store = Media((mp4_saved, mp4_value))
+    ref_result = await input_message(mp4_store, (mp4_saved,))
+    assert "video/mp4" in ref_result.text and "clip.mp4" in ref_result.text
+    assert mp4_store.fetched == []
+    native_result = await input_message(
+        mp4_store, (mp4_saved,), supports_contents=("text", "video")
+    )
+    assert ImageBlock(ImageBytes(b"video", "video/mp4")) in native_result.content
+
+    avi_value = replace(submission(), media=(MediaAsset(b"avi", "video/x-msvideo", "clip.avi"),))
+    avi_saved = record(avi_value)
+    avi_store = Media((avi_saved, avi_value))
+    with pytest.raises(UnsupportedMaterial, match="video/x-msvideo"):
+        await input_message(avi_store, (avi_saved,), supports_contents=("text", "video"))
 
 
 async def test_supported_corrupt_media_is_not_replaced_by_text() -> None:

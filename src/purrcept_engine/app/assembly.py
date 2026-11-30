@@ -44,6 +44,7 @@ from purrcept_engine.plugin_system.contracts import (
 from purrcept_engine.plugins.audio_files import audio_files_blueprint
 from purrcept_engine.plugins.images import images_blueprint
 from purrcept_engine.plugins.stickers import stickers_blueprint
+from purrcept_engine.plugins.video_files import video_files_blueprint
 from purrcept_engine.serialization import public_value
 from purrcept_engine.values import decode_object, encode_json
 
@@ -291,6 +292,8 @@ def prepare_plugins(
         raise ConfigError("plugins: image实例身份已由主体默认看图能力占用。")
     if any(item.enabled and item.instance_id == "audio_file" for item in settings):
         raise ConfigError("plugins: audio_file实例身份已由主体默认音频读取能力占用。")
+    if any(item.enabled and item.instance_id == "video_file" for item in settings):
+        raise ConfigError("plugins: video_file实例名已被主体默认视频读取能力占用。")
     if any(item.enabled and item.instance_id == "stickers" for item in settings):
         raise ConfigError("plugins: stickers 实例身份已由共享贴纸库占用。")
     if console_output is not None and any(
@@ -304,6 +307,7 @@ def prepare_plugins(
     blueprints: list[tuple[str, PluginBlueprint]] = [
         ("image", images_blueprint(base_dir, media_roots=media_roots)),
         ("audio_file", audio_files_blueprint(base_dir, media_roots=media_roots)),
+        ("video_file", video_files_blueprint(base_dir, media_roots=media_roots)),
         ("stickers", stickers_blueprint()),
         *peers,
     ]

@@ -187,6 +187,8 @@ def _subject_app(
             "audio/ogg",
             "audio/webm",
             "audio/mp4",
+            "video/mp4",
+            "video/webm",
         }
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         if not native:

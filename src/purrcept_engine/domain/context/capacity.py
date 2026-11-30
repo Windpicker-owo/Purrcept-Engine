@@ -27,6 +27,7 @@ _IMAGE_BASE_TOKENS = 256
 _IMAGE_TILE_TOKENS = 256
 _REMOTE_IMAGE_TOKENS = 2048
 _AUDIO_TOKENS_PER_SECOND = 32
+_VIDEO_TOKENS_PER_SECOND = 290
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +120,8 @@ def _image_tokens(url: object) -> int:
         raise ValueError("图片缺少 URL 表示。")
     if url.startswith(("https://", "http://")):
         return _REMOTE_IMAGE_TOKENS
+    if url.startswith("data:video/") and ";base64," in url:
+        return _video_tokens(_decode_base64(url.split(";base64,", 1)[1]))
     if not url.startswith("data:image/") or ";base64," not in url:
         raise ValueError("图片必须是内联数据或 HTTP(S) 引用。")
     data = _decode_base64(url.split(";base64,", 1)[1])
@@ -153,6 +156,37 @@ def _audio_tokens(data: bytes) -> int:
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("音频时长必须是有限正数。")
     return math.ceil(duration * _AUDIO_TOKENS_PER_SECOND)
+
+
+def _video_tokens(data: bytes) -> int:
+    import av
+    from av.error import FFmpegError
+
+    try:
+        with av.open(io.BytesIO(data), mode="r", options={"protocol_whitelist": ""}) as container:
+            if not container.streams.video:
+                raise ValueError("媒体不包含可解码视频。")
+            stream = container.streams.video[0]
+            duration: float | None = None
+            if container.duration is not None and container.duration > 0:
+                duration = float(container.duration) / float(av.time_base)
+            elif stream.duration is not None and stream.time_base is not None:
+                duration = float(stream.duration * stream.time_base)
+            else:
+                last_pts = 0.0
+                frames = 0
+                for frame in container.decode(video=0):
+                    frames += 1
+                    if frame.time > last_pts:
+                        last_pts = float(frame.time)
+                if frames > 0:
+                    fps = float(stream.average_rate) if stream.average_rate else 25.0
+                    duration = last_pts + (1.0 / max(fps, 1.0))
+    except (FFmpegError, OSError, ValueError, ZeroDivisionError) as error:
+        raise ValueError("视频无法解码为有效时长。") from error
+    if duration is None or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("视频时长必须是有限正数。")
+    return math.ceil(duration * _VIDEO_TOKENS_PER_SECOND)
 
 
 # ---------------------------------------------------------------------------

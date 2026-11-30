@@ -87,6 +87,8 @@ async def media_blocks(
                 "audio/mpeg" if reference.media_type == "audio/mp3" else reference.media_type
             )
             blocks.append(AudioBlock(AudioBytes(content, media_type)))
+        elif reference.media_type in ("video/mp4", "video/webm"):
+            blocks.append(ImageBlock(ImageBytes(content, reference.media_type)))
         elif reference.media_type == "image/svg+xml":
             blocks.append(_media_reference(reference, None, reason="SVG 矢量图可作为文件获取。"))
         else:
@@ -163,7 +165,15 @@ async def _record_content(
             original = native[block.index]
             if not isinstance(original, (ImageBlock, AudioBlock)):
                 raise UnsupportedMaterial("input.unsupported_native_content")
-            kind = "image" if isinstance(original, ImageBlock) else "audio"
+            if isinstance(original, ImageBlock):
+                kind = (
+                    "video"
+                    if isinstance(original.source, ImageBytes)
+                    and original.source.media_type.startswith("video/")
+                    else "image"
+                )
+            else:
+                kind = "audio"
             if kind != _media_kind(reference):
                 raise StorageError(
                     "原生媒体端口返回的类型与附件引用不一致。", code="invalid_record"

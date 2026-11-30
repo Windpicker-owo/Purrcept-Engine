@@ -15,6 +15,7 @@ from purrcept_core.models import (
     ConversationCheckpoint,
     FinishReason,
     ImageBlock,
+    ImageBytes,
     Message,
     MessageRole,
     Model,
@@ -84,6 +85,7 @@ DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES = 30_000_000
 
 EXPIRED_AUDIO_PROMPT = PromptTemplate("context.expired_audio", "历史语音输入已过期")
 EXPIRED_IMAGE_PROMPT = PromptTemplate("context.expired_image", "历史图片已过期")
+EXPIRED_VIDEO_PROMPT = PromptTemplate("context.expired_video", "历史视频已过期")
 
 type SourceLayout = Callable[[ConversationCheckpoint], ModelRequest]
 
@@ -118,6 +120,8 @@ def _expire_block(block: ContentBlock) -> ContentBlock:
     if isinstance(block, AudioBlock):
         return TextBlock(EXPIRED_AUDIO_PROMPT.render())
     if isinstance(block, ImageBlock):
+        if isinstance(block.source, ImageBytes) and block.source.media_type.startswith("video/"):
+            return TextBlock(EXPIRED_VIDEO_PROMPT.render())
         return TextBlock(EXPIRED_IMAGE_PROMPT.render())
     if isinstance(block, ToolResultBlock):
         content = tuple(_expire_block(item) for item in block.content)
