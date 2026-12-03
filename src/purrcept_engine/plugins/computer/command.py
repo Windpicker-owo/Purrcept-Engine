@@ -1,4 +1,4 @@
-"""电脑插件的宿主 PowerShell 命令、有限输出与进程树生命周期。
+"""电脑插件的 PowerShell 与 WSL Bash 命令、有限输出与进程树生命周期。
 
 CommandRunner 由电脑实例持有；每次调用创建独立 Windows Job，命令使用宿主
 账号和环境，属于明确授予的真实机器权限，不是行动 Worker 的沙箱内执行。
@@ -13,6 +13,7 @@ import base64
 import logging
 import msvcrt
 import os
+import re
 import tempfile
 import threading
 import time
@@ -35,6 +36,7 @@ _LOG = logging.getLogger(__name__)
 MAX_COMMAND_CHARS = 65_536
 # CreateProcessW 命令行硬上限 32,767 字符；base64(UTF-16LE) 超此阈值改用临时 UTF-8 BOM .ps1。
 _MAX_ENCODED_COMMAND_CHARS = 24_000
+Shell = Literal["powershell", "wsl"]
 
 BackgroundTaskStatus = Literal[
     "running",
@@ -47,16 +49,29 @@ BackgroundTaskStatus = Literal[
 
 
 class CommandParameters(BaseModel):
-    """宿主 PowerShell 命令；支持同步单次执行与 background=True 后台托管。"""
+    """在宿主 PowerShell 或 WSL Bash 中前台执行脚本或启动后台任务。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     command: str = Field(
         min_length=1,
         max_length=MAX_COMMAND_CHARS,
         pattern=r"\S",
-        description="PowerShell 脚本文本（最大 65536 字符；超长自动经临时 UTF-8 文件执行）。",
+        description="所选 shell 的脚本文本，最多 65536 字符。",
     )
-    cwd: str | None = Field(default=None, min_length=1, description="工作目录，默认主配置目录。")
+    shell: Shell = Field(default="powershell", description="默认 PowerShell，可选 WSL2 Bash。")
+    distro: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        min_length=1,
+        max_length=128,
+        description="WSL 发行版名，默认用 WSL 默认发行版。",
+    )
+    cwd: str | None = Field(
+        default=None,
+        min_length=1,
+        pattern=r"^[^\x00\r\n]+$",
+        description="默认主配置目录；WSL 也接受 /、~ 或 ~/ 开头的 Linux 路径。",
+    )
     timeout_seconds: float = Field(
         default=30.0,
         ge=0.1,
@@ -92,6 +107,14 @@ class CommandParameters(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mode_fields(self) -> CommandParameters:
+        if self.shell != "wsl" and "distro" in self.model_fields_set:
+            raise ValueError('distro 仅在 shell="wsl" 时可用。')
+        if self.distro is not None and (
+            not self.distro.strip()
+            or self.distro.lstrip().startswith("-")
+            or any(char in self.distro for char in "\0\r\n")
+        ):
+            raise ValueError("发行版名称不能为空白、以 - 开头或包含空字符、换行。")
         if not self.background and (self.label is not None or self.max_runtime_seconds is not None):
             raise ValueError("label 和 max_runtime_seconds 仅在 background=True 时可用。")
         return self
@@ -192,11 +215,32 @@ def _command_preview(command: str, max_chars: int = 80) -> str:
     return collapsed[: max_chars - 1] + "…"
 
 
+def _shell_fields(shell: Shell, distro: str | None) -> JsonObject:
+    return {"shell": shell} if distro is None else {"shell": shell, "distro": distro}
+
+
+def _looks_utf16le(data: bytes | bytearray) -> bool:
+    """识别 wsl.exe 诊断中的 BOM 或连续的 UTF-16LE ASCII 字符。"""
+    return data.startswith(b"\xff\xfe") or re.search(rb"(?:[\t\r\n -~]\x00){3}", data) is not None
+
+
+def _decode_output(data: bytes | bytearray, utf16le: bool, offset: int = 0) -> str:
+    if not utf16le:
+        return data.decode("utf-8", errors="replace")
+    data = data[offset % 2 :]
+    if offset and len(data) >= 2 and 0xDC <= data[1] <= 0xDF:
+        data = data[2:]
+    text = data.decode("utf-16le", errors="replace")
+    return text.removeprefix("\ufeff") if offset == 0 else text
+
+
 class _RollingOutput:
     """后台命令流的有界滚动缓冲，持续排空管道并支持按偏移或末尾读取。"""
 
-    def __init__(self, max_bytes: int = 262_144) -> None:
+    def __init__(self, max_bytes: int = 262_144, *, wsl: bool = False) -> None:
         self._max_bytes = max_bytes
+        self._wsl = wsl
+        self._utf16le = False
         self._lock = threading.Lock()
         self._buf = bytearray()
         self._total_bytes = 0
@@ -206,6 +250,8 @@ class _RollingOutput:
         if not chunk:
             return
         with self._lock:
+            if self._wsl and not self._utf16le:
+                self._utf16le = _looks_utf16le(self._buf[-6:] + chunk)
             self._total_bytes += len(chunk)
             if len(chunk) >= self._max_bytes:
                 self._buf = bytearray(chunk[-self._max_bytes :])
@@ -232,15 +278,17 @@ class _RollingOutput:
             total = self._total_bytes
             base = self._base_offset
             available = bytes(self._buf)
+            utf16le = self._utf16le
         if len(available) > tail_bytes:
             raw = available[-tail_bytes:]
             truncated = True
         else:
             raw = available
             truncated = base > 0
-        if truncated:
+        start = total - len(raw)
+        if truncated and not utf16le:
             raw = _trim_leading_utf8_continuations(raw)
-        return raw.decode("utf-8", errors="replace"), total, total, truncated
+        return _decode_output(raw, utf16le, start), total, total, truncated
 
     def read_from(self, offset: int, max_bytes: int) -> tuple[str, int, int, int, bool]:
         """从 offset 增量读取最多 max_bytes 字节。
@@ -252,6 +300,7 @@ class _RollingOutput:
             total = self._total_bytes
             base = self._base_offset
             available = bytes(self._buf)
+            utf16le = self._utf16le
         if offset >= total:
             return "", total, total, 0, False
         if offset < base:
@@ -265,15 +314,22 @@ class _RollingOutput:
         raw = available[start_in_buf : start_in_buf + max_bytes]
         next_offset = start_offset + len(raw)
         has_more = next_offset < total
-        if has_more:
+        if has_more and utf16le:
+            # 增量游标保留原始字节偏移，下一次从完整码点开始。
+            next_offset -= next_offset % 2
+            raw = raw[: next_offset - start_offset]
+            if len(raw) >= 2 and 0xD8 <= raw[-1] <= 0xDB:
+                raw = raw[:-2]
+                next_offset -= 2
+        elif has_more:
             aligned = _trim_incomplete_utf8_tail(raw)
             if len(aligned) < len(raw):
                 raw = aligned
                 next_offset = start_offset + len(raw)
-        if dropped_bytes > 0:
+        if dropped_bytes > 0 and not utf16le:
             raw = _trim_leading_utf8_continuations(raw)
         return (
-            raw.decode("utf-8", errors="replace"),
+            _decode_output(raw, utf16le, start_offset),
             next_offset,
             total,
             dropped_bytes,
@@ -284,12 +340,14 @@ class _RollingOutput:
         """提取最后一个非空行（兼容 \\r 进度条覆盖输出），供轻量状态展示。"""
         with self._lock:
             tail = bytes(self._buf[-1024:])
+            start = self._total_bytes - len(tail)
+            utf16le = self._utf16le
             needs_trim = self._base_offset > 0 or len(self._buf) > 1024
         if not tail:
             return None
-        if needs_trim:
+        if needs_trim and not utf16le:
             tail = _trim_leading_utf8_continuations(tail)
-        text = tail.decode("utf-8", errors="replace").replace("\r", "\n")
+        text = _decode_output(tail, utf16le, start).replace("\r", "\n")
         for line in reversed(text.splitlines()):
             stripped = line.strip()
             if stripped:
@@ -318,6 +376,8 @@ class BackgroundTaskNotification:
     stdout_truncated: bool
     stderr_truncated: bool
     error: str | None = None
+    shell: Shell = "powershell"
+    distro: str | None = None
 
 
 @dataclass(slots=True)
@@ -329,6 +389,8 @@ class _BackgroundTask:
     connection_id: str | None
     label: str | None
     command_preview: str
+    shell: Shell
+    distro: str | None
     cwd: str
     pid: int
     started_at: str
@@ -360,6 +422,7 @@ class _BackgroundTask:
     def summary(self, now: float) -> JsonObject:
         """生成适合任务列表与面板快照的精简摘要。"""
         data: JsonObject = {
+            **_shell_fields(self.shell, self.distro),
             "task_id": self.task_id,
             "status": self.status,
             "cwd": self.cwd,
@@ -387,6 +450,7 @@ class _BackgroundTask:
     def context_summary(self, now: float) -> JsonObject:
         """生成注入主脑每轮上下文的紧凑任务概况。"""
         data: JsonObject = {
+            **_shell_fields(self.shell, self.distro),
             "task_id": self.task_id,
             "status": self.status,
             "elapsed_seconds": self.elapsed_seconds(now),
@@ -411,6 +475,7 @@ class _BackgroundTask:
     ) -> JsonObject:
         """构造 read 或 stop 的完整回执，支持末尾截断读取和按偏移增量续读。"""
         data: JsonObject = {
+            **_shell_fields(self.shell, self.distro),
             "task_id": self.task_id,
             "status": self.status,
             "exit_code": self.exit_code,
@@ -502,19 +567,27 @@ def _pipe(parent: ExitStack, child: ExitStack) -> tuple[int, int]:
 
 
 def _remove_temp_script(script_path: Path | None) -> None:
-    """尽力清理长命令生成的临时 .ps1 脚本文件，不掩盖主流程结果。"""
+    """删除本次命令的临时脚本，记录清理失败的原因。"""
     if script_path is None:
         return
     try:
         script_path.unlink(missing_ok=True)
     except OSError as error:
         _LOG.warning(
-            "清理临时 PowerShell 脚本失败。",
+            "清理临时命令脚本失败。",
             extra={"path": str(script_path), "error": str(error)},
         )
 
 
-def _powershell(command: str) -> tuple[tuple[str, ...], Path | None]:
+def _temp_script(parent: ExitStack, suffix: str, content: bytes) -> Path:
+    with tempfile.NamedTemporaryFile(prefix="purrcept-cmd-", suffix=suffix, delete=False) as handle:
+        path = Path(handle.name)
+        parent.callback(_remove_temp_script, path)
+        handle.write(content)
+    return path
+
+
+def _powershell(parent: ExitStack, command: str) -> tuple[tuple[str, ...], Path | None]:
     """构造 PowerShell 启动参数；短脚本走 -EncodedCommand，超长脚本自动写临时 UTF-8 BOM .ps1。"""
     executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = (
@@ -543,15 +616,8 @@ def _powershell(command: str) -> tuple[tuple[str, ...], Path | None]:
             ),
             None,
         )
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        prefix="purrcept-cmd-",
-        suffix=".ps1",
-        delete=False,
-    ) as handle:
-        # Windows PowerShell 5.1 经 -File 执行时依赖 UTF-8 BOM 正确解析非 ASCII 字符。
-        handle.write(script.encode("utf-8-sig"))
-        script_path = Path(handle.name)
+    # Windows PowerShell 5.1 经 -File 执行时依赖 UTF-8 BOM 正确解析非 ASCII 字符。
+    script_path = _temp_script(parent, ".ps1", script.encode("utf-8-sig"))
     return (
         (
             str(executable),
@@ -569,29 +635,53 @@ def _powershell(command: str) -> tuple[tuple[str, ...], Path | None]:
     )
 
 
-def _launch_powershell(
-    parent: ExitStack, child: ExitStack, command: str, directory: Path
+def _launch_command(
+    parent: ExitStack, child: ExitStack, parameters: CommandParameters, directory: Path, cwd: str
 ) -> tuple[WindowsProcess, int, int, Path | None]:
-    """建立可继承的标准流管道并启动独立 Windows Job 内的 PowerShell 进程。"""
-    argv, script_path = _powershell(command)
-    if script_path is not None:
-        parent.callback(_remove_temp_script, script_path)
+    """准备脚本与标准流，在独立 Windows Job 中启动选定的 shell。"""
+    if parameters.shell == "wsl":
+        script = parameters.command.replace("\r\n", "\n").replace("\r", "\n")
+        script_path = _temp_script(parent, ".sh", script.encode("utf-8"))
+        distro = ("-d", parameters.distro) if parameters.distro is not None else ()
+        argv = (
+            str(Path(os.environ["SystemRoot"]) / "System32/wsl.exe"),
+            *distro,
+            "--cd",
+            cwd,
+            "--exec",
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            'export LANG="${LANG:-C.UTF-8}"; script=$(wslpath -u "$1") && '
+            'exec bash --noprofile --norc "$script"',
+            "bash",
+            str(script_path),
+        )
+    else:
+        argv, script_path = _powershell(parent, parameters.command)
     stdout_read, stdout_write = _pipe(parent, child)
     stderr_read, stderr_write = _pipe(parent, child)
     stdin = os.open(os.devnull, os.O_RDONLY)
     child.callback(os.close, stdin)
     os.set_inheritable(stdin, True)
     handles = tuple(msvcrt.get_osfhandle(fd) for fd in (stdin, stdout_write, stderr_write))
-    process = WindowsProcess.launch(
-        argv,
-        cpu_seconds=None,
-        memory_bytes=None,
-        inherited_handles=handles,
-        standard_handles=(handles[0], handles[1], handles[2]),
-        directory=directory,
-        inherit_environment=True,
-    )
+    try:
+        process = WindowsProcess.launch(
+            argv,
+            cpu_seconds=None,
+            memory_bytes=None,
+            inherited_handles=handles,
+            standard_handles=(handles[0], handles[1], handles[2]),
+            directory=directory,
+            inherit_environment=True,
+        )
+    except FileNotFoundError as error:
+        if parameters.shell == "wsl" and error.filename is None:
+            error.filename = argv[0]
+        raise
     return process, stdout_read, stderr_read, script_path
+
 
 class CommandRunner:
     """电脑实例独占的命令所有者，同一事件循环可接管多次前台及托管后台调用。
@@ -656,17 +746,22 @@ class CommandRunner:
             CapabilityInputError: 目录不存在、不是目录、参数包含空字符，或后台任务数达上限。
             OSError: 进程清理或管道读取失败，不能把资源故障伪装成命令退出。
         """
-        if "\0" in parameters.command or (parameters.cwd is not None and "\0" in parameters.cwd):
-            raise CapabilityInputError("命令与工作目录不能包含空字符。")
-        directory = self._base_dir if parameters.cwd is None else self._base_dir / parameters.cwd
-        directory = directory.resolve()
-        if not directory.is_dir():
-            raise CapabilityInputError("命令工作目录不存在或不是目录。")
+        if "\0" in parameters.command:
+            raise CapabilityInputError("命令不能包含空字符。")
+        cwd = parameters.cwd
+        directory = self._base_dir
+        if not (parameters.shell == "wsl" and cwd and (cwd.startswith(("/", "~/")) or cwd == "~")):
+            directory = (self._base_dir / (cwd or ".")).resolve()
+            if not directory.is_dir():
+                raise CapabilityInputError("命令工作目录不存在或不是目录。")
+            cwd = str(directory)
         if parameters.background:
             return self._start_background(
-                parameters, directory, deadline, self._generation, connection_id
+                parameters, directory, cwd, deadline, self._generation, connection_id
             )
-        task = asyncio.create_task(self._run(parameters, directory, deadline, self._generation))
+        task = asyncio.create_task(
+            self._run(parameters, directory, cwd, deadline, self._generation)
+        )
         self._tasks.add(task)
         task.add_done_callback(self._completed)
         return await asyncio.shield(task)
@@ -692,16 +787,23 @@ class CommandRunner:
         self,
         parameters: CommandParameters,
         directory: Path,
+        cwd: str,
         deadline: float,
         generation: int,
         connection_id: str | None,
     ) -> CallOutcome:
         """同步建立可回收的后台 Windows Job 进程与持续排空线程，并立即返回 task_id。"""
         loop = asyncio.get_running_loop()
+        receipt: JsonObject = {
+            **_shell_fields(parameters.shell, parameters.distro),
+            "started": False,
+            "background": True,
+            "cwd": cwd,
+        }
         if generation != self._generation or loop.time() >= deadline:
             return CallOutcome(
                 "failed",
-                {"started": False, "background": True, "cwd": str(directory)},
+                receipt,
                 "CommandNotStarted",
                 "连接已撤销或行动期限已到。",
             )
@@ -712,20 +814,20 @@ class CommandRunner:
             )
         with ExitStack() as parent, ExitStack() as child:
             try:
-                process, stdout_read, stderr_read, script_path = _launch_powershell(
-                    parent, child, parameters.command, directory
+                process, stdout_read, stderr_read, script_path = _launch_command(
+                    parent, child, parameters, directory, cwd
                 )
             except OSError as error:
                 return CallOutcome(
                     "failed",
-                    {"started": False, "background": True, "cwd": str(directory)},
+                    receipt,
                     "CommandStartFailed",
                     str(error),
                 )
             # 父端立即关掉子进程写端与 devnull，避免 EOF 被宿主持有端阻塞。
             child.close()
-            stdout_buf = _RollingOutput(self._stream_buffer_bytes)
-            stderr_buf = _RollingOutput(self._stream_buffer_bytes)
+            stdout_buf = _RollingOutput(self._stream_buffer_bytes, wsl=parameters.shell == "wsl")
+            stderr_buf = _RollingOutput(self._stream_buffer_bytes, wsl=parameters.shell == "wsl")
             readers = (
                 asyncio.create_task(
                     asyncio.to_thread(stdout_buf.drain, stdout_read),
@@ -744,7 +846,9 @@ class CommandRunner:
                 connection_id=connection_id,
                 label=parameters.label,
                 command_preview=_command_preview(parameters.command),
-                cwd=str(directory),
+                cwd=cwd,
+                shell=parameters.shell,
+                distro=parameters.distro,
                 pid=process.pid,
                 started_at=datetime.now(UTC).isoformat(),
                 started_monotonic=self._monotonic(),
@@ -768,16 +872,16 @@ class CommandRunner:
             # 读端句柄所有权完整移交给 _watch_background，不再由 Launch ExitStack 关闭。
             parent.pop_all()
 
-        receipt: JsonObject = {
-            "started": True,
-            "background": True,
-            "task_id": task.task_id,
-            "pid": task.pid,
-            "status": "running",
-            "cwd": task.cwd,
-            "started_at": task.started_at,
-            "notify_on_exit": task.notify_on_exit,
-        }
+        receipt.update(
+            {
+                "started": True,
+                "task_id": task.task_id,
+                "pid": task.pid,
+                "status": "running",
+                "started_at": task.started_at,
+                "notify_on_exit": task.notify_on_exit,
+            }
+        )
         if task.label is not None:
             receipt["label"] = task.label
         if task.max_runtime_seconds is not None:
@@ -799,6 +903,8 @@ class CommandRunner:
         stdout_text, _, stdout_bytes, stdout_truncated = task.stdout.read_tail(limit)
         stderr_text, _, stderr_bytes, stderr_truncated = task.stderr.read_tail(limit)
         return BackgroundTaskNotification(
+            shell=task.shell,
+            distro=task.distro,
             task_id=task.task_id,
             connection_id=task.connection_id,
             label=task.label,
@@ -1021,15 +1127,21 @@ class CommandRunner:
         return [*running, *finished]
 
     async def _run(
-        self, parameters: CommandParameters, directory: Path, deadline: float, generation: int
+        self,
+        parameters: CommandParameters,
+        directory: Path,
+        cwd: str,
+        deadline: float,
+        generation: int,
     ) -> CallOutcome:
         """先建立可回收的进程树，再并行排空输出；收回线程后才交付回执。"""
         loop = asyncio.get_running_loop()
         output, errors = _Output(), _Output()
         value: JsonObject = {
+            **_shell_fields(parameters.shell, parameters.distro),
             "started": False,
             "exit_code": None,
-            "cwd": str(directory),
+            "cwd": cwd,
             "stdout": "",
         }
         if generation != self._generation or loop.time() >= deadline:
@@ -1037,8 +1149,8 @@ class CommandRunner:
 
         with ExitStack() as parent, ExitStack() as child:
             try:
-                process, stdout_read, stderr_read, _script_path = _launch_powershell(
-                    parent, child, parameters.command, directory
+                process, stdout_read, stderr_read, _script_path = _launch_command(
+                    parent, child, parameters, directory, cwd
                 )
             except OSError as error:
                 return CallOutcome("failed", value, "CommandStartFailed", str(error))
@@ -1079,8 +1191,9 @@ class CommandRunner:
                     process.close()
                     self._running.remove(running)
 
-        stderr_text = errors.data.decode("utf-8", errors="replace")
-        value["stdout"] = output.data.decode("utf-8", errors="replace")
+        wsl = parameters.shell == "wsl"
+        stderr_text = _decode_output(errors.data, wsl and _looks_utf16le(errors.data))
+        value["stdout"] = _decode_output(output.data, wsl and _looks_utf16le(output.data))
         if stderr_text:
             value["stderr"] = stderr_text
         if output.truncated:

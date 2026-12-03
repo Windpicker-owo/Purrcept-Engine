@@ -154,14 +154,17 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             instance_id + ":computer.command",
             object_id,
             "command",
-            "在已连接宿主电脑运行非交互 PowerShell 命令（支持前景或 background=True 后台托管）。",
+            "在已连接电脑上运行非交互脚本，默认 PowerShell，可选 WSL2 Bash，支持前台或后台托管。",
             CommandParameters,
             310.0,
-            f'await {path}.command(command="Get-ChildItem", timeout_seconds=30)',
+            f'await {path}.command(command="pwd", shell="wsl", distro="Ubuntu", cwd="~")',
             "具备当前账号的真实文件、程序和网络权限，继承宿主环境。"
-            "cwd 默认主配置目录，相对路径也沿该目录解析；每次调用使用独立 shell。"
+            '省略 shell 时执行 PowerShell，例如 command="Get-ChildItem"。shell="wsl" 使用 Bash，'
+            "可用 distro 指定已安装的发行版，省略时使用 WSL 默认发行版。"
+            "cwd 默认主配置目录，Windows 相对路径沿该目录解析；WSL 也接受 /、~ 和 ~/ 子目录。"
+            "每次调用使用独立 shell。"
             "同步模式返回 exit_code、stdout、stderr 和截断标记；非零退出为失败，"
-            "超时或断开终止进程树并返回 unknown。"
+            "超时或断开终止托管的 Windows 进程树并返回 unknown。"
             "传入 background=True 可托管运行下载、构建等长时任务并立即返回 task_id，配合 label、"
             "max_runtime_seconds（1–86400 秒）与 notify_on_exit（结束后自动唤醒主脑），再由 "
             f"{path}.command_task 列出、读取输出或终止任务。",

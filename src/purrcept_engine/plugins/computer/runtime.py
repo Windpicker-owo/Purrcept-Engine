@@ -164,7 +164,7 @@ class ComputerRuntime:
         return self._driver
 
     async def command(self, parameters: CommandParameters, deadline: float) -> CallOutcome:
-        """在已连接电脑上运行一次宿主 PowerShell 命令（同步等待或 background=True 后台启动）。
+        """在已连接电脑上运行脚本，默认 PowerShell，传 shell="wsl" 可在指定 distro 中运行 Bash。
 
         Args:
             parameters: 脚本、工作目录、超时/后台参数和输出预算。
@@ -208,10 +208,18 @@ class ComputerRuntime:
                 f"后台命令执行失败（task_id={event.task_id}，任务：{task_name}，"
                 f"退出码：{event.exit_code}）。"
             )
-        payload: JsonObject = {
+        details: JsonObject = {
             "task_id": event.task_id,
             "status": event.status,
             "exit_code": event.exit_code,
+            "shell": event.shell,
+        }
+        if event.distro is not None:
+            details["distro"] = event.distro
+        if event.label is not None:
+            details["label"] = event.label
+        payload: JsonObject = {
+            **details,
             "cwd": event.cwd,
             "elapsed_seconds": round(event.elapsed_seconds, 2),
             "stdout_bytes": event.stdout_bytes,
@@ -219,8 +227,6 @@ class ComputerRuntime:
             "stdout_truncated": event.stdout_truncated,
             "stderr_truncated": event.stderr_truncated,
         }
-        if event.label is not None:
-            payload["label"] = event.label
         if event.stdout:
             payload["stdout_tail"] = event.stdout
         if event.stderr:
@@ -234,13 +240,6 @@ class ComputerRuntime:
             f'task_id="{event.task_id}")。\n' + encode_json(payload).decode("utf-8")
         )
         now = datetime.now(UTC)
-        details: JsonObject = {
-            "task_id": event.task_id,
-            "status": event.status,
-            "exit_code": event.exit_code,
-        }
-        if event.label is not None:
-            details["label"] = event.label
         submission = InputSubmission(
             InputSource(
                 self.instance_id,

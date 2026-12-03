@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import sys
+import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +17,7 @@ from test_computer import Inputs, OfflineDriver
 from purrcept_engine import EngineConfig, EngineHost
 from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.inputs.models import InputSource
+from purrcept_engine.infrastructure.processes.windows import WindowsProcess
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system import CapabilityInputError
 from purrcept_engine.plugins.computer.command import (
@@ -95,6 +98,233 @@ async def _wait_file(path: Path) -> None:
 def test_command_parameters_reject_invalid_budgets(payload: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         CommandParameters.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"shell": "bash"},
+        {"distro": "Ubuntu"},
+        {"shell": "powershell", "distro": None},
+        *(
+            {"shell": "wsl", "distro": name}
+            for name in ("", " \t", "-d", " \t-x", "a\0b", "a\nb", "a" * 129)
+        ),
+        *(
+            {"shell": shell, "cwd": path}
+            for shell in ("powershell", "wsl")
+            for path in ("bad\0path", "/bad\npath", "~/bad\r")
+        ),
+    ],
+)
+def test_invalid_shell_distro_or_cwd(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        CommandParameters.model_validate({"command": "pwd", **fields})
+
+
+def test_command_catalog_exposes_shell_and_distro(tmp_path: Path) -> None:
+    blueprint = make_factory(OfflineDriver).prepare("computer", {}, tmp_path)
+    command = next(item for item in blueprint.capabilities if item.name == "command")
+    schema = command.parameters.model_json_schema()
+    assert schema["properties"]["shell"]["enum"] == ["powershell", "wsl"]
+    assert schema["properties"]["shell"]["default"] == "powershell"
+    assert schema["properties"]["distro"]["default"] is None
+    assert schema["required"] == ["command"]
+    defaults = command.parameters.model_validate({"command": "pwd"})
+    assert command.parameters.model_validate(defaults.model_dump()) == defaults
+
+
+def _stub_wsl(
+    monkeypatch: pytest.MonkeyPatch, program: str
+) -> list[tuple[tuple[str, ...], Path, bytes]]:
+    """仅将 wsl.exe 换成本机 Python，保留真实 Job、标准流与临时文件的生命周期。"""
+    calls: list[tuple[tuple[str, ...], Path, bytes]] = []
+    launch = WindowsProcess.launch
+
+    def substitute(argv: tuple[str, ...], **options: Any) -> WindowsProcess:
+        assert Path(argv[0]).name == "wsl.exe"
+        calls.append((argv, options["directory"], Path(argv[-1]).read_bytes()))
+        return launch((sys.executable, "-X", "utf8", "-c", program), **options)
+
+    monkeypatch.setattr(WindowsProcess, "launch", staticmethod(substitute))
+    return calls
+
+
+@pytest.mark.parametrize(
+    "cwd,distro",
+    [
+        (None, None),
+        ("工作 目录", "Ubuntu"),
+        ("absolute", None),
+        ("/tmp/目录", "Ubuntu-24.04"),
+        ("~", None),
+        ("~/目录", "Ubuntu"),
+    ],
+)
+async def test_wsl_argv_script_and_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str | None, distro: str | None
+) -> None:
+    folder = tmp_path / "工作 目录"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    if cwd == "absolute":
+        cwd = str(folder)
+    script = """printf '%s\\n' '"中文" $HOME'\r\nfalse\rprintf '结束'\n"""
+    script += "#" * (65536 - len(script))
+    calls = _stub_wsl(
+        monkeypatch,
+        "import sys; assert sys.stdin.buffer.read() == b''; "
+        "sys.stdout.buffer.write('中文'.encode())",
+    )
+    runner = CommandRunner(tmp_path)
+    try:
+        result = await runner.run(
+            CommandParameters(command=script, shell="wsl", distro=distro, cwd=cwd),
+            asyncio.get_running_loop().time() + 10,
+        )
+        assert result.state == "confirmed" and isinstance(result.value, dict)
+        assert result.value["shell"] == "wsl" and result.value["stdout"] == "中文"
+        assert result.value["exit_code"] == 0
+        assert result.value.get("distro") == distro
+        ((argv, directory, content),) = calls
+        expected_directory = folder if cwd in (folder.name, str(folder)) else tmp_path
+        expected_cwd = cwd if cwd and cwd.startswith(("/", "~")) else str(expected_directory)
+        assert directory == expected_directory and result.value["cwd"] == expected_cwd
+        assert argv[1:-3] == (
+            *(("-d", distro) if distro else ()),
+            "--cd",
+            expected_cwd,
+            "--exec",
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+        )
+        assert (
+            'wslpath -u "$1"' in argv[-3] and 'exec bash --noprofile --norc "$script"' in argv[-3]
+        )
+        assert argv[-2] == "bash"
+        path = Path(argv[-1])
+        assert path.parent == folder and path.suffix == ".sh"
+        assert not await asyncio.to_thread(path.exists)
+        assert content == script.replace("\r\n", "\n").replace("\r", "\n").encode()
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_wsl_system_error_output_and_offsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, background: bool
+) -> None:
+    # 首次增量读取恰好切在代理对中间，续读仍需拼回完整诊断。
+    message = "Wsl/Service/".ljust(127) + "🐈 找不到发行版\r\n"
+    stderr = "Bash 提示：你好"
+    stderr_bytes = b"\xff\xfe" + stderr.encode("utf-16le") if background else stderr.encode()
+    calls = _stub_wsl(
+        monkeypatch,
+        f"import sys; sys.stdout.buffer.write({message.encode('utf-16le')!r}); "
+        f"sys.stderr.buffer.write({stderr_bytes!r}); sys.exit(7)",
+    )
+    runner = CommandRunner(tmp_path)
+    deadline = asyncio.get_running_loop().time() + 10
+    try:
+        result = await runner.run(
+            CommandParameters(command="exit 7", shell="wsl", background=background), deadline
+        )
+        assert isinstance(result.value, dict)
+        if background:
+            task_id = str(result.value["task_id"])
+            params = CommandTaskParameters(operation="read", task_id=task_id, wait_seconds=5)
+            result = await runner.manage_task(params, deadline)
+            first = await runner.manage_task(
+                params.model_copy(update={"stdout_offset": 0, "tail_bytes": 257}), deadline
+            )
+            assert isinstance(first.value, dict)
+            assert first.value["next_stdout_offset"] == 254
+            rest = await runner.manage_task(
+                params.model_copy(update={"stdout_offset": 254}), deadline
+            )
+            assert isinstance(rest.value, dict)
+            assert str(first.value["stdout"]) + str(rest.value["stdout"]) == message
+            assert rest.value["next_stdout_offset"] == len(message.encode("utf-16le"))
+        else:
+            assert result.state == "failed" and result.error_type == "CommandExitError"
+        assert isinstance(result.value, dict) and result.value["exit_code"] == 7
+        assert result.value["stdout"] == message and result.value["stderr"] == stderr
+        assert not await asyncio.to_thread(Path(calls[0][0][-1]).exists)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("operation", ["timeout", "stop", "disconnect"])
+async def test_wsl_timeout_stop_and_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    calls = _stub_wsl(monkeypatch, "import time; time.sleep(60)")
+    runner = CommandRunner(tmp_path)
+    deadline = asyncio.get_running_loop().time() + 10
+    try:
+        result = await runner.run(
+            CommandParameters(
+                command="sleep 60",
+                shell="wsl",
+                distro="Ubuntu",
+                cwd="~",
+                background=operation != "timeout",
+                timeout_seconds=0.1,
+            ),
+            deadline,
+        )
+        assert isinstance(result.value, dict)
+        script = Path(calls[0][0][-1])
+        if operation == "timeout":
+            assert result.state == "unknown" and result.error_type == "CommandTimeout"
+        else:
+            assert result.value["status"] == "running" and await asyncio.to_thread(script.is_file)
+            assert result.value["shell"] == "wsl" and result.value["distro"] == "Ubuntu"
+            task_id = str(result.value["task_id"])
+            listed = await runner.manage_task(CommandTaskParameters(), deadline)
+            assert (
+                isinstance(listed.value, dict) and listed.value["tasks"] == runner.snapshot_tasks()
+            )
+            summary = runner.snapshot_tasks()[0]
+            assert summary["shell"] == "wsl" and summary["distro"] == "Ubuntu"
+            if operation == "disconnect":
+                await runner.stop()
+            result = await runner.manage_task(
+                CommandTaskParameters(
+                    operation="stop" if operation == "stop" else "read", task_id=task_id
+                ),
+                deadline,
+            )
+            assert isinstance(result.value, dict)
+            assert result.value["status"] == ("stopped" if operation == "stop" else "interrupted")
+        assert result.value["shell"] == "wsl" and result.value["distro"] == "Ubuntu"
+        assert not await asyncio.to_thread(script.exists)
+    finally:
+        await runner.stop()
+
+
+async def test_wsl_launch_failure_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    runner = CommandRunner(tmp_path)
+    try:
+        result = await runner.run(
+            CommandParameters(command="pwd", shell="wsl"), asyncio.get_running_loop().time() + 10
+        )
+        assert result.error_type == "CommandStartFailed" and isinstance(result.value, dict)
+        assert not result.value["started"] and "wsl.exe" in str(result.error)
+        assert not await asyncio.to_thread(lambda: list(tmp_path.glob("purrcept-cmd-*.sh")))
+        with pytest.raises(CapabilityInputError, match="工作目录"):
+            await runner.run(
+                CommandParameters(command="pwd", shell="wsl", cwd="missing"),
+                asyncio.get_running_loop().time() + 10,
+            )
+    finally:
+        await runner.stop()
 
 
 async def test_command_uses_config_directory_host_environment_and_utf8(
@@ -238,9 +468,7 @@ async def test_stop_before_scheduled_start_and_expired_deadline_do_not_launch(
     assert isinstance(expired.value, dict) and expired.value["started"] is False
 
 
-@pytest.mark.parametrize(
-    "script,cwd", [("echo ok", "missing"), ("echo\0bad", None), ("echo ok", "bad\0path")]
-)
+@pytest.mark.parametrize("script,cwd", [("echo ok", "missing"), ("echo\0bad", None)])
 async def test_command_rejects_invalid_input_before_launch(
     tmp_path: Path, script: str, cwd: str | None
 ) -> None:
@@ -634,7 +862,10 @@ async def test_background_concurrency_limit_and_history_pruning(tmp_path: Path) 
         await runner.stop()
 
 
-async def test_runtime_background_context_and_wakeup_submission(tmp_path: Path) -> None:
+@pytest.mark.parametrize("shell", ["powershell", "wsl"])
+async def test_runtime_background_context_and_wakeup_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: Literal["powershell", "wsl"]
+) -> None:
     database = await Store.open(tmp_path / "bg.sqlite3")
     driver = OfflineDriver()
     runtime = ComputerRuntime(
@@ -684,13 +915,23 @@ async def test_runtime_background_context_and_wakeup_submission(tmp_path: Path) 
         await asyncio.sleep(0.05)
         assert not await database.pending()
 
-        notify = await runtime.command(
-            CommandParameters(
-                command="Write-Output hello-notify",
+        params = CommandParameters(
+            command="Write-Output hello-notify",
+            background=True,
+            label="下载完成通知",
+            notify_on_exit=True,
+        )
+        if shell == "wsl":
+            _stub_wsl(monkeypatch, "print('hello-notify')")
+            params = CommandParameters(
+                command="echo hello-notify",
+                shell="wsl",
+                distro="Ubuntu",
                 background=True,
                 label="下载完成通知",
-                notify_on_exit=True,
-            ),
+            )
+        notify = await runtime.command(
+            params,
             asyncio.get_running_loop().time() + 15,
         )
         assert isinstance(notify.value, dict)
@@ -705,6 +946,10 @@ async def test_runtime_background_context_and_wakeup_submission(tmp_path: Path) 
         assert pending[0].source.event_kind == "computer.command_task"
         assert pending[0].source.native_event_id == f"{notify_id}:completed"
         assert pending[0].context.minimum_wake is True
+        details = decode_object(pending[0].context.details_json.encode())
+        assert details["shell"] == shell
+        if shell == "wsl":
+            assert details["distro"] == "Ubuntu"
         assert "下载完成通知" in pending[0].text and "hello-notify" in pending[0].text
     finally:
         await runtime.close()
