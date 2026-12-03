@@ -186,7 +186,7 @@ class Studio:
             chunks(),
             executable=self.executable,
             sample_rate=self.rate,
-            profile=profile,
+            profile=profile.with_base_dir(self.path.parent),
             input_format=format,
             max_seconds=MAX_SECONDS,
         )

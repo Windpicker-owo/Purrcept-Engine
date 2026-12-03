@@ -17,11 +17,39 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from purrcept_engine.infrastructure.audio.wav import encode_wav
 from purrcept_engine.plugin_system import AudioError
 from purrcept_engine.plugins.audio.models import SpeechAudio
+
+MAX_DENOISE_MODEL_BYTES = 4 * 1024 * 1024
+
+
+def _resolve_denoise_model(model: str, base_dir: Path | None) -> Path:
+    raw = model.strip()
+    if any(ch in raw for ch in (chr(10), chr(13), chr(0), chr(39))):
+        raise AudioError("降噪模型路径包含非法字符。")
+    candidate = Path(raw)
+    if not candidate.is_absolute() and base_dir is not None:
+        candidate = base_dir / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_file():
+        raise AudioError(f"降噪模型文件不存在：{raw}。")
+    try:
+        size = resolved.stat().st_size
+    except OSError as error:
+        raise AudioError(f"无法读取降噪模型文件：{raw}。") from error
+    if size <= 0 or size > MAX_DENOISE_MODEL_BYTES:
+        raise AudioError("降噪模型文件为空或超过 4 MiB。")
+    return resolved
+
+
+def _escape_filter_path(path: Path) -> str:
+    text = path.as_posix()
+    for ch in (chr(92), chr(58), chr(44), chr(59), chr(91), chr(93), chr(39)):
+        text = text.replace(ch, chr(92) + ch)
+    return text
 
 
 class VoiceProfile(BaseModel):
@@ -39,8 +67,16 @@ class VoiceProfile(BaseModel):
     high_db: float = Field(default=0.0, ge=-9, le=9)
     gain_db: float = Field(default=0.0, ge=-18, le=6)
     limiter: bool = True
+    denoise_model: str = Field(default="", max_length=512)
+    denoise_mix: float = Field(default=0.85, ge=0.0, le=1.0)
+    _base_dir: Path | None = PrivateAttr(default=None)
 
-    def filters(self, sample_rate: int) -> str:
+    def with_base_dir(self, base_dir: Path | None) -> VoiceProfile:
+        clone = self.model_copy()
+        object.__setattr__(clone, "_base_dir", base_dir.resolve() if base_dir is not None else None)
+        return clone
+
+    def filters(self, sample_rate: int, *, base_dir: Path | None = None) -> str:
         """连续滤镜保持音高调整后的时长，并补偿 limiter lookahead。
 
         Args:
@@ -51,6 +87,20 @@ class VoiceProfile(BaseModel):
         """
         nodes: list[str] = []
         if self.enabled:
+            denoise_raw = self.denoise_model.strip()
+            if denoise_raw:
+                model_path = _resolve_denoise_model(
+                    denoise_raw, base_dir if base_dir is not None else self._base_dir
+                )
+                if self.denoise_mix > 0:
+                    escaped = _escape_filter_path(model_path)
+                    nodes.extend(
+                        (
+                            "aresample=48000",
+                            "aformat=sample_fmts=s16:channel_layouts=mono",
+                            f"arnndn=m={chr(39)}{escaped}{chr(39)}:mix={self.denoise_mix}",
+                        )
+                    )
             # 调音语义以目标mono采样率为基准，不能在远端原采样率上
             # 使用asetrate，否则不同源文件会产生不同语速与音高。
             nodes.extend(
@@ -108,7 +158,7 @@ def read_profile(path: Path | None) -> VoiceProfile:
         return VoiceProfile()
     if len(data) > 16_384:
         raise AudioError("声线预设超过16 KiB。")
-    return VoiceProfile.model_validate_json(data)
+    return VoiceProfile.model_validate_json(data).with_base_dir(path.parent)
 
 
 def check_program(executable: str) -> None:

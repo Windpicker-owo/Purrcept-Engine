@@ -17,6 +17,7 @@ import sys
 import wave
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from pathlib import Path
 
 import pytest
 
@@ -349,3 +350,26 @@ async def test_real_ffmpeg_pitch_filter_keeps_original_sample_count(pitch: float
         assert source.getframerate() == 32000
         assert source.getnframes() == 6400
     assert result.duration_seconds == 0.2
+
+
+def test_voice_profile_denoise_model_validation_and_filter(tmp_path: Path) -> None:
+    from purrcept_engine.plugins.audio.dsp import read_profile
+
+    model = tmp_path / "sh.rnnn"
+    model.write_bytes(b"rnnoise-dummy")
+    pf = tmp_path / "voice-profile.json"
+    pf.write_text(
+        VoiceProfile(enabled=True, denoise_model="sh.rnnn", denoise_mix=0.85).model_dump_json(),
+        encoding="utf-8",
+    )
+    graph = read_profile(pf).filters(44100)
+    assert graph.startswith(
+        "aresample=48000,aformat=sample_fmts=s16:channel_layouts=mono,arnndn=m="
+    )
+    assert ":mix=0.85,aresample=44100," in graph
+    with pytest.raises(AudioError):
+        VoiceProfile(enabled=True, denoise_model="nope.rnnn").with_base_dir(tmp_path).filters(44100)
+    zero = VoiceProfile(
+        enabled=True, denoise_model="sh.rnnn", denoise_mix=0.0, limiter=False
+    ).with_base_dir(tmp_path)
+    assert "arnndn=" not in zero.filters(44100)

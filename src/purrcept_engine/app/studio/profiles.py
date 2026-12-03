@@ -40,7 +40,9 @@ def load_profile(path: Path) -> tuple[VoiceProfile, str]:
         return VoiceProfile(), "missing"
     if len(data) > 16384:
         raise ValueError("声线预设超过 16 KiB。")
-    return VoiceProfile.model_validate_json(data), hashlib.sha256(data).hexdigest()
+    return VoiceProfile.model_validate_json(data).with_base_dir(path.parent), hashlib.sha256(
+        data
+    ).hexdigest()
 
 
 def save_profile(path: Path, profile: VoiceProfile, previous: str) -> str:
