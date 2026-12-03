@@ -29,6 +29,11 @@ def id_text(value: JsonValue) -> str:
     return ""
 
 
+def nonempty_text(value: JsonValue) -> str:
+    """返回含非空白字符的文本；纯空白或非字符串统一归为空串。"""
+    return value if isinstance(value, str) and value.strip() else ""
+
+
 def object_value(value: JsonValue) -> JsonObject:
     """若值为 JSON 对象则原样返回，否则返回空字典。"""
     return value if isinstance(value, dict) else {}
@@ -117,13 +122,13 @@ def project_message(payload: JsonObject, *, chat: str, target_id: str) -> JsonOb
                 mentioned = True
             if node.get("type") == "reply":
                 reply_id = id_text(data.get("id"))
-    sender_name = sender.get("card") or sender.get("nickname")
+    sender_name = nonempty_text(sender.get("card")) or nonempty_text(sender.get("nickname"))
     return {
         "chat": chat,
         "target_id": target_id,
         "target_name": payload.get("group_name") if chat == "group" else sender.get("nickname"),
         "sender_id": id_text(payload.get("user_id", sender.get("user_id"))),
-        "sender_name": sender_name if isinstance(sender_name, str) else "",
+        "sender_name": sender_name,
         "message_id": id_text(payload.get("message_id")),
         "text": message_text(raw),
         "self_id": self_id,

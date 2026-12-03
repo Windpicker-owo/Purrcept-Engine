@@ -565,3 +565,25 @@ async def test_large_history_body_has_independent_smaller_readable_source(rig: R
     page = await rig.service.evidence.read_evidence(identity, max_chars=13)
     assert page.text == body[:13] and page.next_cursor is not None
     assert page.slice is not None and page.slice.unit == "characters"
+
+
+async def test_whitespace_only_card_and_nickname_do_not_break_qq_ingress(rig: Rig) -> None:
+    """纯空白群名片优先回退到昵称，昵称也为空白时 display_name 置 None 而不中断入站。"""
+    card_blank = message(message_id=-101, user_id=456)
+    card_blank["sender"] = {"card": "   \u3000 ", "nickname": "小猫"}
+    both_blank = message(message_id=-102, user_id=457)
+    both_blank["sender"] = {"card": " \t ", "nickname": "  "}
+
+    rig.socket.incoming.put_nowait(encode_json(card_blank).decode())
+    rig.socket.incoming.put_nowait(encode_json(both_blank).decode())
+    await rig.inputs.wait_admissions(2)
+
+    first = await rig.store.get_input(rig.inputs.admitted[0].input_id)
+    second = await rig.store.get_input(rig.inputs.admitted[1].input_id)
+    assert first is not None and first.source.display_name == "小猫"
+    assert second is not None and second.source.display_name is None
+    assert first.context.presentation is not None
+    assert "小猫(456)" in str(first.context.presentation.blocks[0])
+    assert second.context.presentation is not None
+    assert 'sender: "457"' in str(second.context.presentation.blocks[0])
+    assert rig.service.client.snapshot()["state"] == "online"

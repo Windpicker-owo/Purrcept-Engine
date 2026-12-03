@@ -19,7 +19,7 @@ def _name(identity: str, known: Sequence[JsonValue]) -> str:
         message = object_value(value)
         if id_text(message.get("sender_id")) == identity:
             name = id_text(message.get("sender_name"))
-            if name:
+            if name.strip():
                 return name
     return ""
 
@@ -111,14 +111,17 @@ def parse_qq_input(
     account = id_text(payload.get("self_id"))
     sender = id_text(payload.get("user_id"))
     group = id_text(payload.get("group_id"))
-    name = id_text(message.get("sender_name")) or _name(sender, known_messages)
+    raw_name = id_text(message.get("sender_name"))
+    name = raw_name if raw_name.strip() else _name(sender, known_messages)
     actor = _person(sender, name, account=account)
     if group:
-        group_name = id_text(payload.get("group_name"))
+        raw_group_name = id_text(payload.get("group_name"))
+        group_name = raw_group_name if raw_group_name.strip() else ""
         if not group_name:
             for value in reversed(known_messages):
-                group_name = id_text(object_value(value).get("target_name"))
-                if group_name:
+                candidate = id_text(object_value(value).get("target_name"))
+                if candidate.strip():
+                    group_name = candidate
                     break
         label = f"{_label(group_name)}({group})" if group_name else group
         scope: JsonObject = {"group": label}

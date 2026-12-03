@@ -162,9 +162,9 @@ class QQService:
         if reason := filter_reason(payload, self.settings):
             self.gap(payload, reason)
             return
-        account = id_text(payload.get("self_id"))
-        sender = id_text(payload.get("user_id"))
-        group = id_text(payload.get("group_id"))
+        account = id_text(payload.get("self_id")).strip()
+        sender = id_text(payload.get("user_id")).strip()
+        group = id_text(payload.get("group_id")).strip()
         if not account.isascii() or not account.isdigit() or int(account) <= 0 or not sender:
             self.gap(payload, "invalid_source_identity")
             return
@@ -175,7 +175,7 @@ class QQService:
         target = group or sender
         message = project_message(payload, chat=chat, target_id=target)
         received = datetime.now(UTC)
-        native_identity = id_text(payload.get("message_id"))
+        native_identity = id_text(payload.get("message_id")).strip()
         if post_type == "message" and native_identity:
             source = InputSource(
                 self.instance_id,
@@ -184,7 +184,7 @@ class QQService:
                 "qq.message.received",
                 native_identity,
                 sender,
-                id_text(message.get("sender_name")) or None,
+                id_text(message.get("sender_name")).strip() or None,
             )
             # 先按原生事件摘要核对重放，避免重连后因缓存/贴纸变化误判为新事件
             if await self._replay_native(source, payload, received):
@@ -230,7 +230,7 @@ class QQService:
                 self.gap(payload, "media_work_capacity")
                 return
             kind, text = "qq.message.received", str(message["text"])
-            native_id = id_text(payload.get("message_id")) or None
+            native_id = id_text(payload.get("message_id")).strip() or None
             if post_type == "message_sent":
                 self.cache.remember(account, message)
                 return
@@ -311,7 +311,7 @@ class QQService:
                 kind,
                 native_id,
                 sender,
-                id_text(message.get("sender_name")) or None,
+                id_text(message.get("sender_name")).strip() or None,
             ),
             text,
             occurred,
