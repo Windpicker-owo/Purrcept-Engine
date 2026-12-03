@@ -471,4 +471,3 @@ def video_files_blueprint(
         )
 
     return PluginBlueprint((), (declaration,), build)
-

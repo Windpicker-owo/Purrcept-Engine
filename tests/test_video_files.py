@@ -133,13 +133,9 @@ async def test_watch_video_enforces_max_bytes_and_ranges(tmp_path: Path) -> None
     try:
         cap = rt.capabilities[0]
         with pytest.raises(CapabilityInputError, match="超过上限"):
-            await cap.invoke(
-                {"source": "clip.mp4", "max_bytes": max(1, len(data) - 10)}, _ctx()
-            )
+            await cap.invoke({"source": "clip.mp4", "max_bytes": max(1, len(data) - 10)}, _ctx())
         with pytest.raises(CapabilityInputError):
-            await cap.invoke(
-                {"source": "clip.mp4", "max_bytes": HARD_MAX_VIDEO_BYTES + 1}, _ctx()
-            )
+            await cap.invoke({"source": "clip.mp4", "max_bytes": HARD_MAX_VIDEO_BYTES + 1}, _ctx())
         with pytest.raises(CapabilityInputError):
             await cap.invoke(
                 {"source": "clip.mp4", "start_seconds": 2.0, "end_seconds": 1.0}, _ctx()
@@ -177,9 +173,7 @@ async def test_watch_video_downloads_remote_and_transcodes_clip(
     offline_transport(monkeypatch, httpx.MockTransport(handler))
     rt = await video_files_blueprint(tmp_path).build(_ports(_MemEv()))
     try:
-        out = await rt.capabilities[0].invoke(
-            {"source": "https://example.test/demo.mp4"}, _ctx()
-        )
+        out = await rt.capabilities[0].invoke({"source": "https://example.test/demo.mp4"}, _ctx())
         assert out.state == "confirmed" and isinstance(out.value, dict)
         assert cast(JsonObject, out.value)["media_type"] == "video/mp4"
         if shutil.which("ffmpeg") is not None:

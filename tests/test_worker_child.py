@@ -442,6 +442,7 @@ async def test_declared_json_and_call_limits_are_enforced(case: str, tmp_path: P
     finally:
         await child.close()
 
+
 async def test_worker_allows_safe_base64_module(tmp_path: Path) -> None:
     """沙箱白名单暴露 base64 纯编解码函数，不引入危险反射或模块属性。"""
     child = _Child.start(tmp_path)
