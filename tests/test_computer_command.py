@@ -84,12 +84,12 @@ async def _wait_file(path: Path) -> None:
     "payload",
     [
         {"command": " "},
-        {"command": "x" * 8001},
+        {"command": "x" * 65537},
         {"command": "echo ok", "timeout_seconds": True},
         {"command": "echo ok", "timeout_seconds": float("nan")},
         {"command": "echo ok", "timeout_seconds": 301},
         {"command": "echo ok", "max_output_bytes": True},
-        {"command": "echo ok", "max_output_bytes": 65537},
+        {"command": "echo ok", "max_output_bytes": 262145},
     ],
 )
 def test_command_parameters_reject_invalid_budgets(payload: dict[str, object]) -> None:
@@ -821,3 +821,56 @@ async def test_host_e2e_background_parallel_foreground_notification_and_disconne
         await host.close()
         if handle is not None:
             assert api.CloseHandle(handle)
+
+
+def _list_temp_ps1(directory: Path) -> set[str]:
+    return {p.name for p in directory.glob("purrcept-cmd-*.ps1")}
+
+
+async def test_long_command_uses_temp_file_utf8_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超过命令行编码阈值的长脚本自动经临时 UTF-8 BOM 文件执行，前台与后台结束后均无残留。"""
+    temp_dir = tmp_path / "cmd_tmp"
+    temp_dir.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_dir))
+    monkeypatch.setenv("TMP", str(temp_dir))
+
+    # 12000+ 字符在 UTF-16LE + Base64 下超过 32000 字符，必然走 -File 临时脚本分支。
+    padding = "# " + ("长脚本填充" * 2400) + "\n"
+    script = (
+        padding
+        + "$scriptPath = $PSCommandPath\n"
+        + "[Console]::Out.Write('超长中文成功|' + [IO.Path]::GetFileName($scriptPath))"
+    )
+    assert len(script) > 12000
+
+    runner = CommandRunner(tmp_path)
+    try:
+        outcome = await runner.run(
+            CommandParameters(command=script),
+            asyncio.get_running_loop().time() + 25,
+        )
+        assert outcome.state == "confirmed" and isinstance(outcome.value, dict)
+        assert outcome.value["exit_code"] == 0
+        fg_out = str(outcome.value["stdout"])
+        assert fg_out.startswith("超长中文成功|purrcept-cmd-") and fg_out.endswith(".ps1")
+        assert _list_temp_ps1(temp_dir) == set()
+
+        bg = await runner.run(
+            CommandParameters(command=script, background=True, label="long-bg"),
+            asyncio.get_running_loop().time() + 25,
+        )
+        assert bg.state == "confirmed" and isinstance(bg.value, dict)
+        task_id = str(bg.value["task_id"])
+        read = await runner.manage_task(
+            CommandTaskParameters(operation="read", task_id=task_id, wait_seconds=20.0),
+            asyncio.get_running_loop().time() + 25,
+        )
+        assert read.state == "confirmed" and isinstance(read.value, dict)
+        assert read.value["status"] == "completed"
+        bg_out = str(read.value["stdout"])
+        assert bg_out.startswith("超长中文成功|purrcept-cmd-") and bg_out.endswith(".ps1")
+    finally:
+        await runner.stop()
+    assert _list_temp_ps1(temp_dir) == set()

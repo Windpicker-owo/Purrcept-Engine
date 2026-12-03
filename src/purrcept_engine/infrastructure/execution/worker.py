@@ -8,6 +8,7 @@ Note:
 from __future__ import annotations
 
 import asyncio
+import base64
 import builtins
 import hashlib
 import io
@@ -563,6 +564,10 @@ def _safe_modules(client: _WorkerClient) -> dict[str, ModuleType]:
     return {
         "world": world_module,
         "asyncio": asyncio_module,
+        "base64": _module(
+            base64,
+            ("b64encode", "b64decode", "urlsafe_b64encode", "urlsafe_b64decode"),
+        ),
         "datetime": datetime_module,
         "json": _module(json, ("dumps", "loads", "JSONDecodeError")),
         "itertools": _module(

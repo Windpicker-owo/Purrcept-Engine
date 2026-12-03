@@ -13,6 +13,7 @@ import base64
 import logging
 import msvcrt
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,10 @@ from purrcept_engine.values import JsonObject, JsonValue
 
 _LOG = logging.getLogger(__name__)
 
+MAX_COMMAND_CHARS = 65_536
+# CreateProcessW 命令行硬上限 32,767 字符；base64(UTF-16LE) 超此阈值改用临时 UTF-8 BOM .ps1。
+_MAX_ENCODED_COMMAND_CHARS = 24_000
+
 BackgroundTaskStatus = Literal[
     "running",
     "completed",
@@ -46,7 +51,10 @@ class CommandParameters(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     command: str = Field(
-        min_length=1, max_length=8000, pattern=r"\S", description="PowerShell 脚本文本。"
+        min_length=1,
+        max_length=MAX_COMMAND_CHARS,
+        pattern=r"\S",
+        description="PowerShell 脚本文本（最大 65536 字符；超长自动经临时 UTF-8 文件执行）。",
     )
     cwd: str | None = Field(default=None, min_length=1, description="工作目录，默认主配置目录。")
     timeout_seconds: float = Field(
@@ -57,7 +65,7 @@ class CommandParameters(BaseModel):
         description="前台模式等待秒数；background=True 时忽略。",
     )
     max_output_bytes: int = Field(
-        default=32768, ge=256, le=65536, description="每个输出流保留的字节上限。"
+        default=32768, ge=256, le=262144, description="每个输出流保留的字节上限。"
     )
     background: bool = Field(
         default=False,
@@ -493,8 +501,21 @@ def _pipe(parent: ExitStack, child: ExitStack) -> tuple[int, int]:
     return reader, writer
 
 
-def _powershell(command: str) -> tuple[str, ...]:
-    """编码脚本避免命令行二次引用，并为文本输出声明统一 UTF-8 编码。"""
+def _remove_temp_script(script_path: Path | None) -> None:
+    """尽力清理长命令生成的临时 .ps1 脚本文件，不掩盖主流程结果。"""
+    if script_path is None:
+        return
+    try:
+        script_path.unlink(missing_ok=True)
+    except OSError as error:
+        _LOG.warning(
+            "清理临时 PowerShell 脚本失败。",
+            extra={"path": str(script_path), "error": str(error)},
+        )
+
+
+def _powershell(command: str) -> tuple[tuple[str, ...], Path | None]:
+    """构造 PowerShell 启动参数；短脚本走 -EncodedCommand，超长脚本自动写临时 UTF-8 BOM .ps1。"""
     executable = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     script = (
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
@@ -508,22 +529,53 @@ def _powershell(command: str) -> tuple[str, ...]:
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     # Windows PowerShell 的默认进度流可能写入 CLIXML；显式文本格式保持回执可读。
+    if len(encoded) <= _MAX_ENCODED_COMMAND_CHARS:
+        return (
+            (
+                str(executable),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-OutputFormat",
+                "Text",
+                "-EncodedCommand",
+                encoded,
+            ),
+            None,
+        )
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        prefix="purrcept-cmd-",
+        suffix=".ps1",
+        delete=False,
+    ) as handle:
+        # Windows PowerShell 5.1 经 -File 执行时依赖 UTF-8 BOM 正确解析非 ASCII 字符。
+        handle.write(script.encode("utf-8-sig"))
+        script_path = Path(handle.name)
     return (
-        str(executable),
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-OutputFormat",
-        "Text",
-        "-EncodedCommand",
-        encoded,
+        (
+            str(executable),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-OutputFormat",
+            "Text",
+            "-File",
+            str(script_path),
+        ),
+        script_path,
     )
 
 
 def _launch_powershell(
     parent: ExitStack, child: ExitStack, command: str, directory: Path
-) -> tuple[WindowsProcess, int, int]:
+) -> tuple[WindowsProcess, int, int, Path | None]:
     """建立可继承的标准流管道并启动独立 Windows Job 内的 PowerShell 进程。"""
+    argv, script_path = _powershell(command)
+    if script_path is not None:
+        parent.callback(_remove_temp_script, script_path)
     stdout_read, stdout_write = _pipe(parent, child)
     stderr_read, stderr_write = _pipe(parent, child)
     stdin = os.open(os.devnull, os.O_RDONLY)
@@ -531,7 +583,7 @@ def _launch_powershell(
     os.set_inheritable(stdin, True)
     handles = tuple(msvcrt.get_osfhandle(fd) for fd in (stdin, stdout_write, stderr_write))
     process = WindowsProcess.launch(
-        _powershell(command),
+        argv,
         cpu_seconds=None,
         memory_bytes=None,
         inherited_handles=handles,
@@ -539,8 +591,7 @@ def _launch_powershell(
         directory=directory,
         inherit_environment=True,
     )
-    return process, stdout_read, stderr_read
-
+    return process, stdout_read, stderr_read, script_path
 
 class CommandRunner:
     """电脑实例独占的命令所有者，同一事件循环可接管多次前台及托管后台调用。
@@ -661,7 +712,7 @@ class CommandRunner:
             )
         with ExitStack() as parent, ExitStack() as child:
             try:
-                process, stdout_read, stderr_read = _launch_powershell(
+                process, stdout_read, stderr_read, script_path = _launch_powershell(
                     parent, child, parameters.command, directory
                 )
             except OSError as error:
@@ -705,7 +756,9 @@ class CommandRunner:
                 process=process,
             )
             watcher = asyncio.create_task(
-                self._watch_background(task, process, stdout_read, stderr_read, readers),
+                self._watch_background(
+                    task, process, stdout_read, stderr_read, readers, script_path=script_path
+                ),
                 name=f"command-bg:{task_id}",
             )
             task.watcher = watcher
@@ -772,6 +825,8 @@ class CommandRunner:
         stdout_read: int,
         stderr_read: int,
         readers: tuple[asyncio.Task[None], asyncio.Task[None]],
+        *,
+        script_path: Path | None = None,
     ) -> None:
         """监控单个后台进程树直到退出、排空管道与关闭句柄，再按策略通知上层。"""
         cleanup_errors: list[BaseException] = []
@@ -822,6 +877,7 @@ class CommandRunner:
                 except BaseException as error:
                     task.error = task.error or f"{type(error).__name__}: {error}"
                     cleanup_errors.append(error)
+                _remove_temp_script(script_path)
                 task.process = None
 
                 if task.stop_reason == "stopped":
@@ -981,7 +1037,7 @@ class CommandRunner:
 
         with ExitStack() as parent, ExitStack() as child:
             try:
-                process, stdout_read, stderr_read = _launch_powershell(
+                process, stdout_read, stderr_read, _script_path = _launch_powershell(
                     parent, child, parameters.command, directory
                 )
             except OSError as error:

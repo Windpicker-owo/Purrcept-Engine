@@ -300,7 +300,9 @@ level = "INFO"
 
 # --- 隔离行动 Worker 资源限额 ---
 # [execution]
-# action_seconds = 180.0                    # 单次行动代码最大执行秒数
+# action_seconds = 300.0                    # 单次行动代码最大执行秒数
+# source_bytes = 262144                     # 单次行动代码最大字节数（默认 256 KiB）
+# output_bytes = 262144                     # 单次行动 print 输出最大字节数（默认 256 KiB）
 # max_workers = 4                           # 隔离 Worker 最大并发数
 # max_calls = 32                            # 单次行动允许的跨进程能力调用上限
 # worker_memory_bytes = 536870912           # 单个隔离 Worker 内存上限（默认 512 MiB）

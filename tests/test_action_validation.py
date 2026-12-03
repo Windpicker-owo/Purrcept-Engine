@@ -42,7 +42,7 @@ def test_source_rejects_forbidden_entry_points(code: str) -> None:
 
 def test_action_composition_and_controlled_parallelism_remain_valid() -> None:
     code = (
-        "from world import me\nimport asyncio\n"
+        "from world import me\nimport asyncio\nimport base64\n"
         "results = await asyncio.gather(me.a.read(), me.b.read())\n"
         "try:\n    if results:\n        return results[0]\n"
         "except Exception as error:\n    return str(error)\n"

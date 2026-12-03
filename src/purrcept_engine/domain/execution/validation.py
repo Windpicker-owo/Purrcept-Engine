@@ -6,7 +6,7 @@ import textwrap
 from purrcept_engine.errors import EngineError
 
 ALLOWED_MODULES = frozenset(
-    {"asyncio", "datetime", "itertools", "json", "math", "re", "statistics", "world"}
+    {"asyncio", "base64", "datetime", "itertools", "json", "math", "re", "statistics", "world"}
 )
 _BANNED_CALLS = frozenset(
     {
@@ -71,7 +71,7 @@ class ActionSourceError(EngineError):
     """行动源码违反语法、大小或 AST 安全限制时的可纠正错误。"""
 
 
-def validate_source(code: str, *, max_bytes: int = 64 * 1024) -> str:
+def validate_source(code: str, *, max_bytes: int = 256 * 1024) -> str:
     """校验行动源码的 UTF-8 字节数与受限 Python AST，并包装为异步函数源码。"""
     if not isinstance(code, str):
         raise ActionSourceError("行动源码必须是字符串。")

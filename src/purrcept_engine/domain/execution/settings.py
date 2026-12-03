@@ -18,12 +18,12 @@ class ExecutionSettings(BaseModel):
         hide_input_in_errors=True,
         revalidate_instances="always",
     )
-    action_seconds: PositiveSeconds = 180.0
+    action_seconds: PositiveSeconds = 300.0
     worker_cpu_seconds: PositiveSeconds = 15.0
     worker_memory_bytes: PositiveInt = 512 * 1024 * 1024
     max_calls: PositiveInt = 64
-    source_bytes: PositiveInt = 64 * 1024
-    output_bytes: PositiveInt = 64 * 1024
+    source_bytes: PositiveInt = 256 * 1024
+    output_bytes: PositiveInt = 256 * 1024
     result_bytes: PositiveInt = 1024 * 1024
     call_arguments_bytes: PositiveInt = 1024 * 1024
     call_result_bytes: PositiveInt = 1024 * 1024
@@ -36,7 +36,12 @@ class ExecutionSettings(BaseModel):
     @model_validator(mode="after")
     def _frame_carries_payload(self) -> Self:
         """校验协议帧上限大于单条最大 JSON 负载，为信封预留空间。"""
-        largest_payload = max(self.result_bytes, self.call_arguments_bytes, self.call_result_bytes)
+        largest_payload = max(
+            self.source_bytes,
+            self.result_bytes,
+            self.call_arguments_bytes,
+            self.call_result_bytes,
+        )
         if self.frame_bytes <= largest_payload:
             raise ValueError("协议帧必须大于最大单条 JSON 负载并为信封留出空间")
         return self

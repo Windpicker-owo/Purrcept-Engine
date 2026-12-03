@@ -441,3 +441,25 @@ async def test_declared_json_and_call_limits_are_enforced(case: str, tmp_path: P
         assert terminal["error_type"] == "WorkerLimitError"
     finally:
         await child.close()
+
+async def test_worker_allows_safe_base64_module(tmp_path: Path) -> None:
+    """沙箱白名单暴露 base64 纯编解码函数，不引入危险反射或模块属性。"""
+    child = _Child.start(tmp_path)
+    try:
+        child.send_bootstrap(
+            "import base64\n"
+            "encoded = base64.b64encode('中文脚本'.encode('utf-8')).decode('ascii')\n"
+            "return {'encoded': encoded, 'decoded': base64.b64decode(encoded).decode('utf-8')}"
+        )
+        ready = await child.receive()
+        assert ready["kind"] == "ready"
+        child.channel.send({"kind": "execute", "action_id": _ACTION_ID})
+        assert await child.receive() == {
+            "kind": "completed",
+            "action_id": _ACTION_ID,
+            "value": {"encoded": "5Lit5paH6ISa5pys", "decoded": "中文脚本"},
+            "stdout": "",
+        }
+    finally:
+        await child.close()
+    assert child.process.poll() == 0

@@ -264,7 +264,7 @@ async def test_worker_payload_limits_are_explicit(
 
 async def test_source_limit_prevents_admission(rig: _Rig) -> None:
     with pytest.raises(ExecutionLimitError):
-        await rig.service.execute("x" * (64 * 1024 + 1))
+        await rig.service.execute("x" * (rig.service.settings.source_bytes + 1))
     assert rig.service.pending_resources == 0
 
 
