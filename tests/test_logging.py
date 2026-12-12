@@ -18,15 +18,37 @@ def test_redact_secrets_masks_credentials_while_preserving_normal_errors() -> No
     raw = (
         "请求 http://127.0.0.1:4000/v1 失败 (401): "
         "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9, "
+        "access_token=tok-secret-9988, "
         "api_key='my-super-secret-value', key=sk-proj1234567890abcdef"
     )
     cleaned = redact_secrets(raw)
     assert "http://127.0.0.1:4000/v1" in cleaned
     assert "401" in cleaned
     assert "eyJhbGci" not in cleaned
+    assert "tok-secret-9988" not in cleaned
     assert "my-super-secret-value" not in cleaned
     assert "sk-proj1234567890abcdef" not in cleaned
     assert "[REDACTED]" in cleaned
+
+
+def test_console_formatter_uses_local_time_short_module_and_lifecycle_prefix() -> None:
+    from purrcept_engine.infrastructure.logging import ConsoleFormatter
+
+    formatter = ConsoleFormatter(color=False)
+    record = logging.LogRecord(
+        "purrcept_engine.domain.subject.coordinator",
+        logging.INFO,
+        "coordinator.py",
+        10,
+        "[刺激入站] 收到终端消息",
+        (),
+        None,
+    )
+    formatted = formatter.format(record)
+    expected_time = datetime.fromtimestamp(record.created).astimezone().strftime("%H:%M:%S")
+    assert formatted.startswith(f"{expected_time} INFO    [subject.coordinator] ")
+    assert "[刺激入站]" in formatted
+    assert "Z " not in formatted.split(" ", 1)[0]
 
 
 def test_cli_logging_preserves_readable_exception_reason_and_redacts_secrets(

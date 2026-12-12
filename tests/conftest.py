@@ -1,5 +1,10 @@
 """所有离线检查禁止真实 HTTP；场景可显式替换传输为本地记录替身。"""
 
+import os
+
+# 在任何测试模块导入 litellm 之前启用本地价格表，免去手工设置环境变量。
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 import httpx
 import pytest
 

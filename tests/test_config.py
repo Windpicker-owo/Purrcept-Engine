@@ -511,7 +511,7 @@ def test_toml_syntax_error_reports_line_number_and_conflict_hint_without_echoing
     invalid_path.write_text('api_key = "private-account-material\n', encoding="utf-8")
     with pytest.raises(ConfigError) as syntax_error:
         load_config(invalid_path)
-    assert "第 1 行" in str(syntax_error.value)
+    assert "第 1 行第 " in str(syntax_error.value) and " 列" in str(syntax_error.value)
     assert "private-account-material" not in str(syntax_error.value)
 
     conflict_path = tmp_path / "conflict.toml"
