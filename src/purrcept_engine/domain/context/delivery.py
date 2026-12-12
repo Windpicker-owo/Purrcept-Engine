@@ -26,6 +26,8 @@ from purrcept_engine.values import JsonObject, JsonValue, decode_object
 if TYPE_CHECKING:
     from purrcept_engine.domain.context.history import HistoryMedia
 
+_TAIL_ARGUMENTS_MAX_BYTES = 1024
+
 type CapacityCheck = Callable[[JsonObject], CapacityAssessment]
 type DeliveryMode = Literal["full_tool_message", "reference_only"]
 
@@ -328,7 +330,7 @@ class ToolDeliveryGate:
     def _project_tail(
         request: ModelRequest, host_state: JsonObject | None, reminder_key: str | None
     ) -> ModelRequest:
-        """按 (call_id, receipt_revision) 省略动态尾部已有原文引用的 result_json。"""
+        """动态尾部按回执版本标注结果交付状态，有原文引用时省略结果和超长参数。"""
         if host_state is None:
             return request
         if reminder_key is None:
@@ -363,6 +365,13 @@ class ToolDeliveryGate:
             projected: JsonObject = {
                 key: value for key, value in raw.items() if key != "result_json"
             }
+            # 原始回执已包含参数；只精简动态尾部，不改工作快照和历史证据。
+            arguments = projected.get("arguments_json")
+            if isinstance(arguments, str):
+                size = len(arguments.encode("utf-8"))
+                if size > _TAIL_ARGUMENTS_MAX_BYTES:
+                    del projected["arguments_json"]
+                    projected["arguments_omitted_bytes"] = size
             projected["result_delivery"] = {
                 "mode": mode,
                 "original_ref": original_ref,

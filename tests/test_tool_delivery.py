@@ -631,6 +631,68 @@ def tail_text(sdk: JsonObject) -> str:
     return last["content"]
 
 
+async def test_tail_folds_large_arguments_only_with_a_receipt(store: Store) -> None:
+    """同一输入受未知调用保护时，大参数只留引用，仍可按回执取回原文。"""
+    now = datetime.now(UTC)
+    admission = await store.admit(
+        InputSubmission(
+            InputSource("test", "test", "test", "text", "large-arguments"),
+            "核对未决工作",
+            now,
+            now,
+            context=InputContext(minimum_wake=True),
+        )
+    )
+    await store.begin_action(
+        "batch", catalog_version="catalog", source="test", input_id=admission.input_id
+    )
+    limit = encode({"x": "a" * 1016})
+    over = encode({"x": "喵" * 339})
+    large = encode({"command": "abcd" * 15_000})
+    inflight = encode({"x": "z" * 1100})
+    assert len(limit.encode()) == 1024 and len(over.encode()) == 1025
+    for sequence, arguments in enumerate((limit, over, large, inflight)):
+        identity = f"batch:{sequence}"
+        await store.begin_call(
+            identity,
+            action_id="batch",
+            sequence=sequence,
+            path="world.send",
+            target_id="device",
+            arguments_json=arguments,
+        )
+        await store.mark_call_started(identity)
+        if arguments != inflight:
+            await store.record_call_result(
+                identity,
+                state="unknown" if arguments == over else "confirmed",
+                result_json=None,
+                error_type=None,
+                error=None,
+            )
+
+    gate = ToolDeliveryGate(compiler=compile_materials)
+    _, transport = await run(
+        store,
+        foreground(store, gate).tools,
+        gate,
+        ("核对状态",),
+        refresh_state=lambda budget: actual_work_state(store, budget),
+    )
+    tail = tail_text(transport.payloads[0])
+    assert limit in tail and inflight in tail
+    assert "喵" * 20 not in tail and "abcd" * 20 not in tail
+    assert tail.count('"arguments_omitted_bytes"') == 2
+    assert '"arguments_omitted_bytes": 1025' in tail
+    assert '"state": > unknown' in tail and '"state": > started' in tail
+    assert gate.presented_call_ids == frozenset()
+    for ref, expected in (("call:batch:1:1", over), ("call:batch:2:1", large)):
+        assert ref in tail
+        receipt = await store.evidence.get_evidence(ref)
+        assert receipt is not None
+        assert obj(decode_object(receipt.text.encode())["call"])["arguments_json"] == expected
+
+
 async def test_failed_action_result_is_referenced_without_installed_tool_history(
     store: Store,
 ) -> None:
