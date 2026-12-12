@@ -346,6 +346,12 @@ class GenerationModelSettings(_ModelSettings):
     max_output_tokens: PositiveInt = 4096
     input_limit: PositiveInt | None = None
     reasoning_effort: NonEmptyString | None = None
+    allowed_openai_params: tuple[NonEmptyString, ...] = ()
+
+    @field_validator("allowed_openai_params", mode="before")
+    @classmethod
+    def _allowed_openai_params_from_toml(cls, value: object) -> object:
+        return tuple(value) if _is_list(value) else value
 
     @field_validator("supports_contents", mode="before")
     @classmethod

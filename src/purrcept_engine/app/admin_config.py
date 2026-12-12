@@ -683,7 +683,12 @@ def _apply_visual_update(
                 elif "reasoning_effort" in entry:
                     del entry["reasoning_effort"]
         else:
-            for extra_key in ("context_window", "max_output_tokens", "reasoning_effort"):
+            for extra_key in (
+                "context_window",
+                "max_output_tokens",
+                "reasoning_effort",
+                "allowed_openai_params",
+            ):
                 if extra_key in entry:
                     del entry[extra_key]
             entry["input_limit"] = m.input_limit if m.input_limit is not None else 12000

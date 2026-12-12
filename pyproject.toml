@@ -26,7 +26,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "av>=16.1,<17",
   "httpx>=0.28,<1",
-  "litellm>=1.109.1,<2",
+  "litellm>=1.110.0,<2",
   "openai>=2.49,<3",
   "pillow>=12,<13",
   "purrcept_core>=0.6.0,<0.7",

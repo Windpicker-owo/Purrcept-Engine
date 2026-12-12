@@ -46,6 +46,7 @@ from purrcept_core.models import (
     ModelRequest,
     ModelRequestError,
     ModelResponse,
+    ModelSettings,
     ModelStreamCompleted,
     ModelStreamEvent,
     ModelStreamStarted,
@@ -59,6 +60,7 @@ from purrcept_core.models import (
     TextDelta,
     ToolCallBlock,
     ToolCallDelta,
+    ToolChoice,
     ToolResultBlock,
     ToolSpec,
 )
@@ -519,14 +521,20 @@ async def test_sqlite_roundtrip_and_interruption_preserve_attempt_facts(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("configured_effort", "request_effort", "expected_effort"),
-    [(None, None, None), ("high", None, "high"), ("high", "low", "low")],
+    ("configured_effort", "request_effort", "expected_effort", "allow_tool_choice"),
+    [
+        (None, None, None, False),
+        ("high", None, "high", False),
+        ("high", "low", "low", False),
+        (None, None, None, True),
+    ],
 )
 async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
     monkeypatch: pytest.MonkeyPatch,
     configured_effort: str | None,
     request_effort: str | None,
     expected_effort: str | None,
+    allow_tool_choice: bool,
 ) -> None:
     """记录与真实 SDK 最终 HTTP 消息/schema 对比，不凭高层传参数断言等价。"""
     requests: list[httpx.Request] = []
@@ -565,7 +573,10 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
     settings = GenerationModelSettings.model_validate(
         {
             "kind": "generation",
-            "model": "openai/gemini-3.8-flash-high",
+            "model": (
+                "openai/gpt-6.3-astra" if allow_tool_choice else "openai/gemini-3.8-flash-high"
+            ),
+            "allowed_openai_params": ["tool_choice"] if allow_tool_choice else [],
             "api_key": "synthetic-secret-never-recorded",
             "api_base": "https://generation.invalid/v1",
             "context_window": 10000,
@@ -573,7 +584,11 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
             "reasoning_effort": configured_effort,
         }
     )
-    resource = GenerationResource.create(settings, reasoning_effort=settings.reasoning_effort)
+    resource = GenerationResource.create(
+        settings,
+        reasoning_effort=settings.reasoning_effort,
+        allowed_openai_params=settings.allowed_openai_params,
+    )
     sink = _Sink()
     wrapper = ModelGenerationBackend(
         resource,
@@ -585,6 +600,8 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
         compiler=partial(compile_materials, reasoning_effort=settings.reasoning_effort),
     )
     request = _request()
+    if allow_tool_choice:
+        request = replace(request, settings=ModelSettings(tool_choice=ToolChoice.REQUIRED))
     if request_effort is not None:
         request = replace(
             request, provider_options={"purrcept_litellm": {"reasoning_effort": request_effort}}
@@ -597,6 +614,9 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
         expected = cast(dict[str, object], json.loads(sink.requests[0].materials_json)["payload"])
         assert actual["messages"] == expected["messages"]
         assert actual["tools"] == expected["tools"]
+        if allow_tool_choice:
+            assert actual["tool_choice"] == expected["tool_choice"] == "required"
+            assert "allowed_openai_params" not in actual
         if expected_effort is None:
             assert "reasoning_effort" not in actual and "reasoning_effort" not in expected
         else:

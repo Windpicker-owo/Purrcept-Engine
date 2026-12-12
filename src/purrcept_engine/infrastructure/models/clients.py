@@ -192,21 +192,34 @@ def _openai_endpoint(settings: ModelConnection) -> str | None:
 class GenerationResource:
     """生成模型的独占传输资源，首次调用时按服务商延迟装配实例客户端并在 close 时收回。"""
 
-    def __init__(self, settings: ModelConnection, *, reasoning_effort: str | None = None) -> None:
+    def __init__(
+        self,
+        settings: ModelConnection,
+        *,
+        reasoning_effort: str | None = None,
+        allowed_openai_params: tuple[str, ...] = (),
+    ) -> None:
         self._http: httpx.AsyncClient | None = None
         self._client: AsyncOpenAI | None = None
         self._native_handler: object | None = None
         self._settings = settings
         self._reasoning_effort = reasoning_effort
+        self._allowed_openai_params = allowed_openai_params
         self._backend: LiteLLMBackend | None = None
         self._close_task: asyncio.Task[None] | None = None
 
     @classmethod
     def create(
-        cls, settings: ModelConnection, *, reasoning_effort: str | None = None
+        cls,
+        settings: ModelConnection,
+        *,
+        reasoning_effort: str | None = None,
+        allowed_openai_params: tuple[str, ...] = (),
     ) -> GenerationResource:
         """根据已校验的模型连接配置创建生成资源（延迟导入 SDK，不建立网络连接）。"""
-        return cls(settings, reasoning_effort=reasoning_effort)
+        return cls(
+            settings, reasoning_effort=reasoning_effort, allowed_openai_params=allowed_openai_params
+        )
 
     @property
     def backend(self) -> GenerationResource:
@@ -290,6 +303,8 @@ class GenerationResource:
         module = import_module("litellm")
         function = cast(Callable[..., Awaitable[object]], module.__dict__["acompletion"])
         client = self._client if self._client is not None else self._native_handler
+        if self._allowed_openai_params:
+            kwargs.setdefault("allowed_openai_params", list(self._allowed_openai_params))
         return await function(client=client, **kwargs)
 
     async def _remove_implicit_account_headers(self, request: httpx.Request) -> None:

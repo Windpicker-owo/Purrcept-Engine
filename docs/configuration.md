@@ -80,6 +80,7 @@ uv run purrcept-engine migrate             # 执行迁移（自动保留注释�
 | `input_limit` | 可选 | 单次输入 Token 上限；省略时按上下文窗口自动预算 |
 | `supports_contents` | `["text"]` | 原生支持的多模态内容类型（必须含 `"text"`，可组合 `"image"`、`"audio"`、`"video"`） |
 | `reasoning_effort` | 可选 | 思考强度档位（如 `"low"` / `"medium"` / `"high"`），由对应模型决定 |
+| `allowed_openai_params` | `[]` | 当前生成模型的 LiteLLM 参数放行列表，例如 `["tool_choice"]`，用于接口已支持但 LiteLLM 未识别的参数 |
 | `proxy` | 可选 | 显式 HTTP(S) 代理地址（如 `"http://127.0.0.1:10808"`），支持 `${ENV_VAR}`；默认直连，不自动读取系统代理环境变量 |
 
 **本地免密模型示例（Ollama / vLLM / LM Studio）：**
