@@ -19,6 +19,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
+from importlib.metadata import version
 from pathlib import Path
 from typing import Literal, cast
 
@@ -627,7 +628,8 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
         else:
             assert actual["reasoning_effort"] == expected["reasoning_effort"] == expected_effort
         assert "synthetic-secret-never-recorded" not in serialization.encode(sink.requests)
-        assert sink.requests[0].compiler.startswith("purrcept_litellm/0.2.")
+        compiler = f"purrcept_litellm/{version('purrcept_litellm')}:litellm/{version('litellm')}:"
+        assert sink.requests[0].compiler.startswith(compiler)
     finally:
         await wrapper.close()
         await resource.close()

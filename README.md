@@ -179,6 +179,7 @@ src/purrcept_engine/
 | [插件目录](docs/plugins/README.md) | 全部 13 个内置插件与外部插件接入的配置与用法说明 |
 | [运维、调试与开发](docs/operations.md) | SQLite v19 维护与升级、日志与 VS Code 调试、前端构建与发版打包 |
 | [贡献指南](CONTRIBUTING.md) | 工程哲学、注释规范、类型与测试验证流程 |
+| [分仓维护](docs/split-release.md) | 三仓源码联调、顺序发版与失败恢复 |
 
 ## 许可证
 

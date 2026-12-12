@@ -1,4 +1,6 @@
 .venv/
+.venv-dev/
+/.split-release.json
 __pycache__/
 *.py[cod]
 .pytest_cache/
