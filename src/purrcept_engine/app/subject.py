@@ -20,6 +20,7 @@ from purrcept_core.models import (
 )
 
 from purrcept_engine.app.config import (
+    BUILTIN_PLUGIN_ENTRIES,
     DecisionModelSettings,
     EngineConfig,
     GenerationModelSettings,
@@ -212,6 +213,17 @@ async def build_subject(
             ],
         }
 
+    notebooks = [
+        item.instance_id
+        for item in config.plugins
+        if item.enabled and item.factory_entry == BUILTIN_PLUGIN_ENTRIES["notebook"]
+    ]
+    index_instance = (
+        notebooks[0]
+        if config.context.foreground_notes_index_history and len(notebooks) == 1
+        else None
+    )
+
     async def refresh(budget: RequestBudget) -> DynamicState:
         budget.check()
         work = await store.subject_work()
@@ -240,7 +252,8 @@ async def build_subject(
                         0, budget.deadline - asyncio.get_running_loop().time()
                     ),
                 },
-            }
+            },
+            notes_index_instance=index_instance,
         )
 
     async def _sleep_action_blocked(source: str) -> ActionRecord:

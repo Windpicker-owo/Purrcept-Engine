@@ -31,6 +31,7 @@ from purrcept_engine.domain.context.history import (
     DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
     HistoryMedia,
 )
+from purrcept_engine.domain.context.notes_index import NotesIndexHistory, external_input
 from purrcept_engine.domain.context.presentation import DynamicReminder, DynamicState
 from purrcept_engine.domain.model_requests.models import RequestScope
 from purrcept_engine.domain.model_requests.ports import (
@@ -125,7 +126,7 @@ class PreparedGenerationBackend:
         backend: ModelGenerationBackend,
         reminder: DynamicReminder,
         *,
-        refresh: RefreshState,
+        refresh: RefreshState | None,
         capacity: CapacityCheck,
         delivery: ToolDeliveryGate | None = None,
         history_digest: str | None = None,
@@ -146,7 +147,8 @@ class PreparedGenerationBackend:
         self, request: ModelRequest, *, model: str, emit: ModelEventSink | None = None
     ) -> ModelResponse:
         self.backend.budget.check()
-        self.reminder.state = await self.refresh(self.backend.budget)
+        if self.refresh is not None:
+            self.reminder.state = await self.refresh(self.backend.budget)
         self.backend.budget.check()
         current = replace(
             request,
@@ -386,6 +388,7 @@ class ContinuousSession:
             previous = await self.store.get_session(self.scope)
             budget.check()
             prepared_message = message if isinstance(message, Message) else await message()
+            prepared_message = external_input(prepared_message)
             budget.check()
             settings = ModelSettings(max_output_tokens=output_tokens)
             while True:
@@ -441,10 +444,15 @@ class ContinuousSession:
                 compiler=self.compiler,
                 threshold_bytes=self.media_cleanup_threshold_bytes,
             )
+            index = (
+                NotesIndexHistory(dynamic.notes_index_instance, restored)
+                if self.scope == "foreground" and dynamic.notes_index_instance is not None
+                else None
+            )
             prepared = PreparedGenerationBackend(
                 wrapped,
                 reminder,
-                refresh=refresh,
+                refresh=refresh if index is None else None,
                 capacity=capacity,
                 delivery=delivery,
                 history_digest=history_fingerprint(previous.checkpoint_json),
@@ -464,24 +472,36 @@ class ContinuousSession:
                 conversation.restore(restored)
 
             input_poll: _TurnIntakeEffect | None = None
-            if intake is not None and ledger is not None:
+            if intake is not None or index is not None:
                 started = turn
                 intake_ledger = ledger
                 generation_backend = wrapped
+                before_request = True
 
                 async def poll() -> tuple[Message, ...]:
+                    """Core 在生成前和回复后各 poll 一次；只有前者可追加目录观察。"""
+                    nonlocal before_request
+                    request_poll = before_request
+                    before_request = not before_request
                     if budget.used >= budget.max_requests:
                         return ()
                     try:
                         budget.check()
                     except RequestBudgetExceeded:
                         return ()
-                    batch = await intake(started)
-                    if batch is None:
-                        return ()
-                    intake_ledger.absorbed.extend(batch.input_ids)
-                    generation_backend.extend_inputs(batch.input_ids)
-                    return (batch.message,)
+                    incoming: list[Message] = []
+                    if intake is not None and intake_ledger is not None:
+                        batch = await intake(started)
+                        if batch is not None:
+                            intake_ledger.absorbed.extend(batch.input_ids)
+                            generation_backend.extend_inputs(batch.input_ids)
+                            incoming.append(external_input(batch.message))
+                    if request_poll and index is not None:
+                        state = await refresh(budget)
+                        reminder.state, observation = index.project(state)
+                        if observation is not None:
+                            incoming.append(observation)
+                    return tuple(incoming)
 
                 input_poll = _TurnIntakeEffect(poll)
 
@@ -508,6 +528,10 @@ class ContinuousSession:
                     messages=history_media.project(checkpoint.history.messages),
                 ),
             )
+            if index is not None:
+                checkpoint = index.seal(
+                    checkpoint, len(restored.history.messages) if restored else 0
+                )
             checkpoint_json = await prepare_off_loop(lambda: encode_checkpoint(checkpoint))
             budget.check()
             # Note: 封存代次后再提交终态，防止迟到抢占取消已经进入落盘的结案。

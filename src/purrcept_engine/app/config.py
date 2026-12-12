@@ -461,6 +461,7 @@ class ContextSettings(_Settings):
     summary_target: Fraction = 0.5
     input_reserve_fraction: Annotated[float, Field(ge=0, lt=1, allow_inf_nan=False)] = 0.1
     protected_turns: PositiveInt = 2
+    foreground_notes_index_history: bool = False
     media_cleanup_threshold_mb: PositiveInt = 30
     unknown_call_protection_seconds: PositiveSeconds = 86400.0
     page_chars: PositiveInt = 8000

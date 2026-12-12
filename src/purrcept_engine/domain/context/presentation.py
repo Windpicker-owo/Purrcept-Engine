@@ -331,13 +331,16 @@ class DynamicState:
 
     text: str
     _structured: bool = field(default=False, kw_only=True, repr=False)
+    notes_index_instance: str | None = field(default=None, kw_only=True)
 
     @classmethod
-    def from_payload(cls, payload: JsonObject) -> DynamicState:
+    def from_payload(
+        cls, payload: JsonObject, *, notes_index_instance: str | None = None
+    ) -> DynamicState:
         """冻结 Engine 结构化宿主状态对象，用于动态尾部渲染与调用去重投影。"""
         if payload.get("material_kind") != "engine_committed_state":
             raise ValueError("结构化尾部必须是 Engine 已提交状态。")
-        return cls(encode(payload), _structured=True)
+        return cls(encode(payload), _structured=True, notes_index_instance=notes_index_instance)
 
     @property
     def host_payload(self) -> JsonObject | None:

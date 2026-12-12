@@ -49,6 +49,7 @@ from purrcept_engine.domain.context.maintenance import (
     shorten_summary_source,
     summary_message,
 )
+from purrcept_engine.domain.context.notes_index import NotesIndexHistory
 from purrcept_engine.domain.context.presentation import (
     DynamicReminder,
     DynamicState,
@@ -627,6 +628,11 @@ class HistoryPreparation:
             checkpoint = await prepare_off_loop(lambda: decode_checkpoint(checkpoint_json))
 
         def layout(candidate: ConversationCheckpoint | None) -> ModelRequest:
+            tail, observation = (
+                NotesIndexHistory(dynamic.notes_index_instance, candidate).project(dynamic)
+                if session.scope == "foreground" and dynamic.notes_index_instance is not None
+                else (dynamic, None)
+            )
             preview = preview_request(
                 self.backend,
                 self.model,
@@ -635,14 +641,16 @@ class HistoryPreparation:
                 instructions=instructions,
                 tools=tools,
                 settings=settings,
-                dynamic=dynamic,
+                dynamic=tail,
                 max_requests=budget.max_requests,
             )
+            if observation is not None:
+                preview = replace(preview, messages=(*preview.messages, observation))
             return ToolDeliveryGate(compiler=self.compiler).prepare(
                 preview,
                 model=self.model,
                 capacity=self.assess,
-                host_state=dynamic.host_payload,
+                host_state=tail.host_payload,
                 reminder_key=DynamicReminder.source_id,
                 history_media=HistoryMedia(
                     candidate.history.turn_boundaries[-1]
