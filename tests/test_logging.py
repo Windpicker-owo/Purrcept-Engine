@@ -18,17 +18,35 @@ def test_redact_secrets_masks_credentials_while_preserving_normal_errors() -> No
     raw = (
         "请求 http://127.0.0.1:4000/v1 失败 (401): "
         "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9, "
+        "Authorization: Basic dXNlcjpwYXNz, "
         "access_token=tok-secret-9988, "
-        "api_key='my-super-secret-value', key=sk-proj1234567890abcdef"
+        '{"api_key": "json-secret-val", "asr_api_key": "asr-secret-val"}, '
+        "配置失败sk-proj1234567890abcdef在第一行, "
+        "api_key='my-super-secret-value'"
     )
     cleaned = redact_secrets(raw)
     assert "http://127.0.0.1:4000/v1" in cleaned
     assert "401" in cleaned
-    assert "eyJhbGci" not in cleaned
-    assert "tok-secret-9988" not in cleaned
-    assert "my-super-secret-value" not in cleaned
-    assert "sk-proj1234567890abcdef" not in cleaned
+    assert "在第一行" in cleaned
+    assert "Authorization: Basic [REDACTED]" in cleaned
+    for secret in (
+        "eyJhbGci",
+        "dXNlcjpwYXNz",
+        "tok-secret-9988",
+        "json-secret-val",
+        "asr-secret-val",
+        "sk-proj1234567890abcdef",
+        "my-super-secret-value",
+    ):
+        assert secret not in cleaned
     assert "[REDACTED]" in cleaned
+    assert redact_secrets(cleaned) == cleaned
+
+    # 带点号的配置字段校验报错必须保留原始中文/英文原因，不得被误脱敏为黑盒。
+    cn_err = "models.main.api_key: 引用了未设置的环境变量 OPENAI_API_KEY"
+    en_err = "models.main.api_key: Input should be a valid string"
+    assert redact_secrets(cn_err) == cn_err
+    assert redact_secrets(en_err) == en_err
 
 
 def test_console_formatter_uses_local_time_short_module_and_lifecycle_prefix() -> None:

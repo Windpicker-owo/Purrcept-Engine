@@ -93,7 +93,7 @@ packages = ["src/purrcept_engine"]
 # 明确发行输入，避免扫描工作区历史临时库或把开发依赖带入源码包。
 only-include = [
   "src", "frontend", "scripts", "tests", "examples", "docs", "vendor", "assets",
-  ".github", "LICENSE", "README.md", "CONTRIBUTING.md", "AGENTS.md", "uv.lock",
+  ".github", "LICENSE", "README.md", "AGENTS.md", "uv.lock",
 ]
 
 [tool.hatch.build]

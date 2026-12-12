@@ -25,15 +25,42 @@ from typing import TextIO, cast
 _FILE_NAME = re.compile(r"engine-(\d{8})-(\d{6})\.log")
 _MIN_FILE_BYTES = 64
 
+_CREDENTIAL_KEY = r"(?:api[_-]?key|access[_-]?token|secret|password|authorization|private[_-]?key)"
 _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-[REDACTED]"),
+    # 用 ASCII 字母数字边界替代 \b，避免紧邻中文字符时漏脱敏。
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])(Bearer[ \t]+)[A-Za-z0-9._~+/=-]{6,}"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b(api_key|access_token|secret|password|authorization|private_key)"
-            r'(\s*[:=]\s*["\']?)([^"\'\s,;}{]+)'
+            r"(?i)(?<![A-Za-z0-9_])(Authorization[ \t]*:[ \t]*(?:Basic|Token|Digest)[ \t]+)"
+            r"[A-Za-z0-9._~+/=-]{4,}"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "sk-[REDACTED]"),
+    # JSON/字典带引号键名与引号值（允许值内含空格，避免仅匹配首词导致尾部泄露）。
+    (
+        re.compile(
+            rf'(?i)(["\'](?:[A-Za-z0-9_-]+[_-])?{_CREDENTIAL_KEY}["\'][ \t]*[:=][ \t]*["\'])'
+            r'([^"\'\r\n]+)'
+        ),
+        r"\1[REDACTED]",
+    ),
+    # 裸键名配引号值（支持未闭合引号与含空格密钥）。
+    (
+        re.compile(
+            rf"(?i)(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_]+_)?{_CREDENTIAL_KEY}[ \t]*[:=][ \t]*)"
+            r'(["\'])([^"\'\r\n]+)'
         ),
         r"\1\2[REDACTED]",
+    ),
+    # 裸键名配无引号值：排除带点号的配置字段路径（如 models.main.api_key: 错误说明）、
+    # 鉴权方案名及后续汉字。
+    (
+        re.compile(
+            rf"(?i)(?<![A-Za-z0-9_.-])((?:[A-Za-z0-9_]+_)?{_CREDENTIAL_KEY}[ \t]*[:=][ \t]*)"
+            r"(?!\[REDACTED\]|\$\{|(?:Bearer|Basic|Token|Digest)[ \t]+)([A-Za-z0-9._~+/=-]+)"
+        ),
+        r"\1[REDACTED]",
     ),
 )
 

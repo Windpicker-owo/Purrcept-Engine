@@ -377,3 +377,34 @@ def test_vendor_artifacts_match_documented_sha256() -> None:
         assert manifest.is_file(), f"缺少校验清单：{manifest}"
         digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
         assert digest in manifest.read_text(encoding="utf-8"), f"{artifact.name} SHA-256 与清单不符"
+
+
+def test_all_builtin_plugins_prepare_purely_and_render_strict_catalog(tmp_path: Path) -> None:
+    """所有内置插件在 prepare 阶段不得产生磁盘副作用，且能力契约须严格校验并无套话渲染。"""
+    from purrcept_engine.app.assembly import prepare_plugins
+    from purrcept_engine.app.config import PluginSettings
+    from purrcept_engine.app.onboarding import PLUGIN_GUIDES
+
+    guides_by_entry = {
+        guide.entry: tomllib.loads(guide.toml_snippet)["plugins"][0] for guide in PLUGIN_GUIDES
+    }
+    computer_raw = guides_by_entry["computer"]
+    for entry, raw in guides_by_entry.items():
+        case_dir = tmp_path / entry
+        case_dir.mkdir()
+        selected = (
+            [PluginSettings.model_validate(computer_raw), PluginSettings.model_validate(raw)]
+            if entry in ("browser", "meme", "gpt_image")
+            else [PluginSettings.model_validate(raw)]
+        )
+        prepared = prepare_plugins(tuple(selected), base_dir=case_dir, factories={})
+        assert list(case_dir.iterdir()) == [], f"插件 {entry} 在 prepare 阶段产生了磁盘副作用"
+        assert "{path}" not in prepared.catalog.instructions, f"插件 {entry} 存在未渲染 {{path}}"
+        for binding in prepared.catalog.bindings.values():
+            assert binding.declaration.parameters.model_config.get("extra") == "forbid", (
+                f"{binding.path} 参数模型缺少 extra='forbid'"
+            )
+            for phrase in _BOILERPLATE_DISCLAIMERS:
+                assert phrase not in binding.declaration.description
+                assert phrase not in binding.declaration.usage
+                assert phrase not in binding.schema_json
