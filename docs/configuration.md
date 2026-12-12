@@ -80,6 +80,7 @@ uv run purrcept-engine migrate             # 执行迁移（自动保留注释�
 | `input_limit` | 可选 | 单次输入 Token 上限；省略时按上下文窗口自动预算 |
 | `supports_contents` | `["text"]` | 原生支持的多模态内容类型（必须含 `"text"`，可组合 `"image"`、`"audio"`、`"video"`） |
 | `reasoning_effort` | 可选 | 思考强度档位（如 `"low"` / `"medium"` / `"high"`），由对应模型决定 |
+| `responses_developer_prefix` | `false` | 仅为支持 Responses API 的 `openai/` 生成模型（如 GPT-6.3 Astra）单独开启。直接走 `/responses`，把开头的固定系统文本作为首条 `developer` 消息发送，避免 GPT-6.2 起顶层 `instructions` 位于缓存断点之后。动态提醒仍为用户消息。此路径将用户的 WAV/MP3 音频转为 `input_audio` 的 `audio_url`（内联 data URL），需要模型和网关支持音频输入。首次切换会改变前缀；网关必须支持该接口和角色，关闭即可恢复原路。 |
 | `allowed_openai_params` | `[]` | 当前生成模型的 LiteLLM 参数放行列表，例如 `["tool_choice"]`，用于接口已支持但 LiteLLM 未识别的参数 |
 | `proxy` | 可选 | 显式 HTTP(S) 代理地址（如 `"http://127.0.0.1:10808"`），支持 `${ENV_VAR}`；默认直连，不自动读取系统代理环境变量 |
 

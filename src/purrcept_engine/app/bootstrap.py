@@ -110,6 +110,7 @@ class EngineAssembly:
                         settings,
                         reasoning_effort=settings.reasoning_effort,
                         allowed_openai_params=settings.allowed_openai_params,
+                        responses_developer_prefix=settings.responses_developer_prefix,
                     )
                     self.state.models[name] = resource
                     backend = resource.backend

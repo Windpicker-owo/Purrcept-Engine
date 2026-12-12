@@ -347,6 +347,7 @@ class GenerationModelSettings(_ModelSettings):
     input_limit: PositiveInt | None = None
     reasoning_effort: NonEmptyString | None = None
     allowed_openai_params: tuple[NonEmptyString, ...] = ()
+    responses_developer_prefix: bool = False
 
     @field_validator("allowed_openai_params", mode="before")
     @classmethod
@@ -366,6 +367,8 @@ class GenerationModelSettings(_ModelSettings):
 
     @model_validator(mode="after")
     def _output_fits_window(self) -> Self:
+        if self.responses_developer_prefix and not self.model.startswith("openai/"):
+            raise ValueError("responses_developer_prefix 仅适用于 openai/ 的 Responses 接口")
         if self.max_output_tokens >= self.context_window:
             raise ValueError(
                 f"max_output_tokens ({self.max_output_tokens}) "

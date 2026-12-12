@@ -198,6 +198,7 @@ class GenerationResource:
         *,
         reasoning_effort: str | None = None,
         allowed_openai_params: tuple[str, ...] = (),
+        responses_developer_prefix: bool = False,
     ) -> None:
         self._http: httpx.AsyncClient | None = None
         self._client: AsyncOpenAI | None = None
@@ -205,6 +206,7 @@ class GenerationResource:
         self._settings = settings
         self._reasoning_effort = reasoning_effort
         self._allowed_openai_params = allowed_openai_params
+        self._responses_developer_prefix = responses_developer_prefix
         self._backend: LiteLLMBackend | None = None
         self._close_task: asyncio.Task[None] | None = None
 
@@ -215,10 +217,14 @@ class GenerationResource:
         *,
         reasoning_effort: str | None = None,
         allowed_openai_params: tuple[str, ...] = (),
+        responses_developer_prefix: bool = False,
     ) -> GenerationResource:
         """根据已校验的模型连接配置创建生成资源（延迟导入 SDK，不建立网络连接）。"""
         return cls(
-            settings, reasoning_effort=reasoning_effort, allowed_openai_params=allowed_openai_params
+            settings,
+            reasoning_effort=reasoning_effort,
+            allowed_openai_params=allowed_openai_params,
+            responses_developer_prefix=responses_developer_prefix,
         )
 
     @property
@@ -270,7 +276,7 @@ class GenerationResource:
         """使用本实例独占客户端发起单次 LiteLLM 补全调用，禁用底层重试与环境代理。"""
         if self._client is None and self._native_handler is None:
             endpoint = _openai_endpoint(self._settings)
-            if endpoint is not None:
+            if endpoint is not None and not self._responses_developer_prefix:
                 http = httpx.AsyncClient(
                     trust_env=False,
                     proxy=self._settings.proxy,
@@ -293,13 +299,23 @@ class GenerationResource:
                 create_handler = cast(
                     Callable[..., object], transport_module.__dict__["AsyncHTTPHandler"]
                 )
+                hooks = (
+                    {"request": [self._remove_implicit_account_headers]}
+                    if self._responses_developer_prefix
+                    else None
+                )
                 handler = create_handler(
+                    event_hooks=hooks,
                     transport=httpx.AsyncHTTPTransport(
                         proxy=self._settings.proxy, retries=0, trust_env=False
                     ),
                 )
                 self._native_handler = handler
                 self._http = cast(httpx.AsyncClient, getattr(handler, "client"))  # noqa: B009
+        if self._responses_developer_prefix:
+            from purrcept_engine.infrastructure.models.responses_prefix import complete_with_prefix
+
+            return await complete_with_prefix(self._native_handler, **kwargs)
         module = import_module("litellm")
         function = cast(Callable[..., Awaitable[object]], module.__dict__["acompletion"])
         client = self._client if self._client is not None else self._native_handler

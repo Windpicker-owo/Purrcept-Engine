@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import sqlite3
+import wave
 from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -521,12 +523,13 @@ async def test_sqlite_roundtrip_and_interruption_preserve_attempt_facts(tmp_path
 
 
 @pytest.mark.parametrize(
-    ("configured_effort", "request_effort", "expected_effort", "allow_tool_choice"),
+    ("configured_effort", "request_effort", "expected_effort", "allow_tool_choice", "compat_model"),
     [
-        (None, None, None, False),
-        ("high", None, "high", False),
-        ("high", "low", "low", False),
-        (None, None, None, True),
+        (None, None, None, False, "openai/gemini-4-neon"),
+        (None, None, None, False, "openai/deepseek-v4.1-flash"),
+        ("high", None, "high", False, "openai/gemini-3.8-flash-high"),
+        ("high", "low", "low", False, "openai/gemini-3.8-flash-high"),
+        (None, None, None, True, "openai/gemini-3.8-flash-high"),
     ],
 )
 async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
@@ -535,6 +538,7 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
     request_effort: str | None,
     expected_effort: str | None,
     allow_tool_choice: bool,
+    compat_model: str,
 ) -> None:
     """记录与真实 SDK 最终 HTTP 消息/schema 对比，不凭高层传参数断言等价。"""
     requests: list[httpx.Request] = []
@@ -573,9 +577,7 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
     settings = GenerationModelSettings.model_validate(
         {
             "kind": "generation",
-            "model": (
-                "openai/gpt-6.3-astra" if allow_tool_choice else "openai/gemini-3.8-flash-high"
-            ),
+            "model": ("openai/gpt-6.3-astra" if allow_tool_choice else compat_model),
             "allowed_openai_params": ["tool_choice"] if allow_tool_choice else [],
             "api_key": "synthetic-secret-never-recorded",
             "api_base": "https://generation.invalid/v1",
@@ -584,6 +586,7 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
             "reasoning_effort": configured_effort,
         }
     )
+    assert not settings.responses_developer_prefix
     resource = GenerationResource.create(
         settings,
         reasoning_effort=settings.reasoning_effort,
@@ -612,6 +615,8 @@ async def test_actual_sdk_http_payload_matches_recorded_ordered_materials(
         actual = cast(dict[str, object], json.loads(requests[0].content))
         assert sink.requests[0].materials_json is not None
         expected = cast(dict[str, object], json.loads(sink.requests[0].materials_json)["payload"])
+        assert requests[0].url.path == "/v1/chat/completions"
+        assert "responses_developer_prefix" not in actual
         assert actual["messages"] == expected["messages"]
         assert actual["tools"] == expected["tools"]
         if allow_tool_choice:
@@ -1306,3 +1311,189 @@ def test_core_media_intern_does_not_reuse_existing_damaged_blob() -> None:
         assert connection.execute("SELECT content FROM media").fetchone() == (corrupt,)
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize("scenario", ["text", "tool", "broken", "audio"])
+async def test_responses_developer_prefix_wire(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """仅替换 HTTP，验证指令角色、动态消息、工具往返、用量与断流。"""
+    captured: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        assert request.url.host == "generation.invalid"
+        data: list[dict[str, object]] = []
+        output: list[dict[str, object]] = []
+        if scenario in ("text", "audio"):
+            data.append(
+                {
+                    "type": "response.output_text.delta",
+                    "delta": "ok",
+                    "content_index": 0,
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                }
+            )
+        else:
+            call = {
+                "type": "function_call",
+                "id": "fc_1",
+                "name": "play_action",
+                "call_id": "call_testA1",
+                "arguments": "",
+            }
+            data.append({"type": "response.output_item.added", "output_index": 0, "item": call})
+            for arg in ('{"code":', '"hi"}'):
+                data.append(
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": "fc_1",
+                        "output_index": 0,
+                        "delta": arg,
+                    }
+                )
+            output.append({**call, "arguments": '{"code":"hi"}', "status": "completed"})
+        if scenario != "broken":
+            data.append(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "completed",
+                        "model": "gpt-6.3-astra",
+                        "output": output,
+                        "usage": {
+                            "input_tokens": 2000,
+                            "output_tokens": 2,
+                            "total_tokens": 2002,
+                            "input_tokens_details": {"cached_tokens": 1536},
+                        },
+                    },
+                }
+            )
+        body = "".join(
+            "data: " + json.dumps(dict(event, sequence_number=i)) + "\n\n"
+            for i, event in enumerate(data)
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    transport = httpx.MockTransport(respond)
+
+    def use_mock(client: httpx.AsyncClient, url: httpx.URL) -> httpx.MockTransport:
+        return transport
+
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", use_mock)
+    settings = GenerationModelSettings.model_validate(
+        {
+            "model": "openai/gpt-6.3-astra",
+            "api_base": "https://generation.invalid/v1",
+            "api_key": "test-key",
+            "responses_developer_prefix": True,
+            "allowed_openai_params": ["tool_choice"],
+        }
+    )
+    resource = GenerationResource.create(
+        settings,
+        reasoning_effort="high",
+        allowed_openai_params=settings.allowed_openai_params,
+        responses_developer_prefix=settings.responses_developer_prefix,
+    )
+    req = _request()
+    buffer = io.BytesIO()
+    if scenario == "audio":
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(3200))
+        req = replace(
+            req,
+            messages=(
+                Message(
+                    MessageRole.USER,
+                    content=(
+                        TextBlock("human input"),
+                        AudioBlock(AudioBytes(buffer.getvalue())),
+                        TextBlock("between"),
+                        AudioBlock(AudioBytes(b"ID3-test", "audio/mpeg")),
+                    ),
+                ),
+            ),
+        )
+    req = replace(
+        req,
+        instructions=(*req.instructions, SystemInstruction((TextBlock("fixed B"),), key="second")),
+        settings=ModelSettings(tool_choice=ToolChoice.REQUIRED, max_output_tokens=512),
+    )
+    try:
+        if scenario == "broken":
+            with pytest.raises(ModelError):
+                await resource.generate(req, model=settings.model)
+        else:
+            response = await resource.generate(req, model=settings.model)
+            assert response.usage and response.usage.cached_input_tokens == 1536
+            if scenario in ("text", "audio"):
+                assert response.text == "ok"
+            else:
+                assert response.message.content == (
+                    ToolCallBlock("call_testA1", "play_action", arguments={"code": "hi"}),
+                )
+                followup = replace(
+                    req,
+                    messages=(*req.messages, response.message, Message.tool("call_testA1", "done")),
+                )
+                await resource.generate(followup, model=settings.model)
+    finally:
+        await resource.close()
+    assert len(captured) == (2 if scenario == "tool" else 1)
+    if scenario == "tool":
+        history = json.loads(captured[1].content)["input"]
+        assert history[0] == json.loads(captured[0].content)["input"][0]
+        assert [m["type"] for m in history[2:4]] == ["function_call", "function_call_output"]
+        assert history[2]["call_id"] == history[3]["call_id"] == "call_testA1"
+        assert history[-1]["role"] == "user"
+    assert captured[0].url.path == "/v1/responses"
+    payload = json.loads(captured[0].content)
+    assert "instructions" not in payload and "messages" not in payload
+    expected = [
+        {"type": "message", "role": role, "content": [{"type": "input_text", "text": txt}]}
+        for role, txt in [
+            ("developer", "fixed catalog fixed B"),
+            ("user", "human input"),
+            ("user", "current state"),
+        ]
+    ]
+    if scenario == "audio":
+        expected[1]["content"] = [
+            {"type": "input_text", "text": "human input"},
+            {
+                "type": "input_audio",
+                "audio_url": "data:audio/wav;base64,"
+                + base64.b64encode(buffer.getvalue()).decode("ascii"),
+            },
+            {"type": "input_text", "text": "between"},
+            {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQzLXRlc3Q="},
+        ]
+    assert payload["input"] == expected
+    assert payload["tool_choice"] == "required" and payload["tools"][0]["name"] == "play_action"
+    assert payload["reasoning"]["effort"] == "high" and payload["max_output_tokens"] == 512
+    assert payload["stream"] is True
+    assert "responses_developer_prefix" not in payload
+
+
+def test_responses_audio_passthrough_and_invalid_format() -> None:
+    from purrcept_core.models import ModelRequestError
+
+    from purrcept_engine.infrastructure.models.responses_prefix import responses_audio_part
+
+    for part in (
+        {"type": "input_audio", "file_id": "file-test"},
+        {"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="},
+        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+    ):
+        assert responses_audio_part(dict(part), "test") == part
+    with pytest.raises(ModelRequestError, match="wav/mp3"):
+        responses_audio_part(
+            {"type": "input_audio", "input_audio": {"data": "AA==", "format": "other"}}, "test"
+        )

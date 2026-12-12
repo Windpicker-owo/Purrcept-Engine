@@ -688,6 +688,7 @@ def _apply_visual_update(
                 "max_output_tokens",
                 "reasoning_effort",
                 "allowed_openai_params",
+                "responses_developer_prefix",
             ):
                 if extra_key in entry:
                     del entry[extra_key]
