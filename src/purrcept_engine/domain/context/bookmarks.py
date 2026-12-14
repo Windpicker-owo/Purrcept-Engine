@@ -1,4 +1,4 @@
-"""压缩恢复用有界书签（主体钉选原话 + 自动 LRU 文档锚点）及轮次抽取逻辑。"""
+"""随检查点保存压缩周期状态、主体钉选原话与自动 LRU 文档锚点。"""
 
 from __future__ import annotations
 
@@ -48,6 +48,8 @@ class SessionBookmarks(BaseModel):
     pinned_quotes: tuple[PinnedQuote, ...] = ()
     doc_anchors: tuple[DocAnchor, ...] = ()
     pending_recovery_version: int | None = None
+    # 旧会话缺少此字段时仍有一次主动折叠机会，只有安装新摘要才重置。
+    microcompact_used: bool = False
 
 
 def decode_bookmarks(raw: str | None) -> SessionBookmarks:
@@ -97,7 +99,7 @@ def record_doc_anchor(bookmarks: SessionBookmarks, anchor: DocAnchor) -> Session
 
 
 def advance_compaction(bookmarks: SessionBookmarks, *, compacted_version: int) -> SessionBookmarks:
-    """在摘要安装时递减钉选原话 TTL、淘汰过期项并标记下一轮需执行一次恢复补缺。"""
+    """生成随新摘要原子安装的书签，更新原话 TTL、恢复标记和微压缩额度。"""
     kept_quotes = tuple(
         item.model_copy(update={"compaction_ttl": item.compaction_ttl - 1})
         for item in bookmarks.pinned_quotes
@@ -107,6 +109,7 @@ def advance_compaction(bookmarks: SessionBookmarks, *, compacted_version: int) -
         update={
             "pinned_quotes": kept_quotes,
             "pending_recovery_version": compacted_version,
+            "microcompact_used": False,
         }
     )
 

@@ -1,4 +1,9 @@
-"""历史媒体批量清理、会话上下文摘要计算与请求前自动历史准备。"""
+"""在会话空闲时评估并安装摘要，在真实派发时冻结媒体清理和工具折叠结果。
+
+HistoryPreparation 用未微压缩的请求判断是否需要 HistoryMaintenance，保留用量锚点。
+HistoryToolPruning 只在首请求评估主动折叠收益，硬超限时允许救援。
+ContinuousSession 负责将最终投影与压缩周期书签一起提交，预览不消耗额度。
+"""
 
 from __future__ import annotations
 
@@ -38,7 +43,12 @@ from purrcept_engine.domain.context.bookmarks import (
     decode_bookmarks,
     encode_bookmarks,
 )
-from purrcept_engine.domain.context.capacity import CapacityAssessment, CapacityError, UsageMeter
+from purrcept_engine.domain.context.capacity import (
+    CapacityAssessment,
+    CapacityError,
+    UsageMeter,
+    estimate_tokens,
+)
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint
 from purrcept_engine.domain.context.delivery import CapacityCheck, ToolDeliveryGate
 from purrcept_engine.domain.context.home_note import (
@@ -97,6 +107,8 @@ DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES = 30_000_000
 DEFAULT_TOOL_PRUNE_KEEP_TURNS = 4
 DEFAULT_TOOL_PRUNE_MAX_CHARS = 1500
 DEFAULT_TOOL_PRUNE_TRIGGER_RATIO = 0.65
+DEFAULT_TOOL_PRUNE_TARGET_RATIO = 0.60
+DEFAULT_TOOL_PRUNE_MIN_SAVINGS_RATIO = 0.05
 
 EXPIRED_AUDIO_PROMPT = PromptTemplate("context.expired_audio", "历史语音输入已过期")
 EXPIRED_IMAGE_PROMPT = PromptTemplate("context.expired_image", "历史图片已过期")
@@ -399,7 +411,7 @@ def prune_history_tools(
 
 
 class HistoryToolPruning:
-    """单轮处理内冻结的旧工具文本微压缩控制器，触发后在检查点提交时持久化折叠结果。"""
+    """按轮次冻结旧工具折叠，主动折叠只在首请求且本摘要周期尚未使用时评估。"""
 
     def __init__(
         self,
@@ -408,6 +420,7 @@ class HistoryToolPruning:
         compiler: MaterialCompiler,
         max_chars: int = DEFAULT_TOOL_PRUNE_MAX_CHARS,
         trigger_ratio: float = DEFAULT_TOOL_PRUNE_TRIGGER_RATIO,
+        allow_proactive: bool = True,
     ) -> None:
         if prunable_messages < 0 or max_chars < 256 or not 0 < trigger_ratio <= 1:
             raise ValueError("旧工具微压缩边界或阈值配置无效。")
@@ -415,8 +428,14 @@ class HistoryToolPruning:
         self.compiler = compiler
         self.max_chars = max_chars
         self.trigger_ratio = trigger_ratio
+        self._allow_proactive = allow_proactive
         self._original_prefix: tuple[Message, ...] = ()
         self._pruned_prefix: tuple[Message, ...] | None = None
+
+    @property
+    def applied(self) -> bool:
+        """本轮成功提交时，是否需要随历史一起记录已折叠标记。"""
+        return self._pruned_prefix is not None
 
     def project(self, messages: tuple[Message, ...]) -> tuple[Message, ...]:
         """将已触发的旧工具折叠前缀投影到检查点消息序列。"""
@@ -431,6 +450,14 @@ class HistoryToolPruning:
             raise RuntimeError("已折叠的旧工具历史前缀在轮次中发生变化。")
         return (*self._pruned_prefix, *messages[self.prunable_messages :])
 
+    def _payload(self, request: ModelRequest, model: str) -> JsonObject:
+        """从真实 SDK 布局中提取与派发容量检查相同的计量材料。"""
+        materials, _ = self.compiler(request, model=model)
+        payload = decode_object(materials.encode("utf-8")).get("payload")
+        if not isinstance(payload, dict):
+            raise TypeError("SDK 编译材料必须包含 payload 对象。")
+        return payload
+
     def prepare(
         self,
         request: ModelRequest,
@@ -438,36 +465,75 @@ class HistoryToolPruning:
         model: str,
         capacity: CapacityCheck,
         measured_request: ModelRequest | None = None,
+        project_tail: Callable[[ModelRequest], ModelRequest] | None = None,
     ) -> ModelRequest:
-        """在容量逼近微压缩阈值时确定性折叠旧工具文本；未达阈值或无大文本时不改前缀。"""
-        if self._pruned_prefix is None and self.prunable_messages:
-            target = measured_request or request
-            materials, _ = self.compiler(target, model=model)
-            payload = decode_object(materials.encode("utf-8")).get("payload")
-            if not isinstance(payload, dict):
-                raise TypeError("SDK 编译材料必须包含 payload 对象。")
-            try:
-                assessment = capacity(payload)
-            except CapacityError as error:
-                if error.code != "over_capacity" or error.assessment is None:
-                    raise
-                assessment = error.assessment
-            ratio = assessment.estimate.input_units / assessment.input_budget
-            if ratio >= self.trigger_ratio:
-                older = request.messages[: self.prunable_messages]
-                pruned = tuple(_fold_tool_message(msg, self.max_chars) for msg in older)
-                if pruned != older:
-                    self._original_prefix = older
-                    self._pruned_prefix = pruned
-                    _logger.info(
-                        "[旧工具微压缩] 请求占用 %.1f%%（>= %.1f%%），"
-                        "确定性折叠前 %d 条历史中的超长工具返回。",
-                        ratio * 100.0,
-                        self.trigger_ratio * 100.0,
-                        self.prunable_messages,
-                    )
-        messages = self.project(request.messages)
-        return request if messages is request.messages else replace(request, messages=messages)
+        """只接受能显著回收预算的批量折叠，硬超限时由派发前的最终校验兜底。"""
+        if self.applied or not self.prunable_messages:
+            messages = self.project(request.messages)
+            return request if messages is request.messages else replace(request, messages=messages)
+
+        # 首请求即使未触发也要冻结选择，避免工具循环中途改写已经派发的前缀。
+        proactive = self._allow_proactive
+        self._allow_proactive = False
+        # 固定尾部可直接提供计量请求，按历史去重的动态尾部则需为两份布局分别投影。
+        measured = project_tail(request) if project_tail else measured_request or request
+        payload = self._payload(measured, model)
+        try:
+            assessment = capacity(payload)
+        except CapacityError as error:
+            if error.code != "over_capacity" or error.assessment is None:
+                raise
+            assessment = error.assessment
+
+        emergency = not assessment.within_budget
+        if not emergency and (
+            not proactive or assessment.maintenance_due or assessment.ratio < self.trigger_ratio
+        ):
+            return request
+
+        older = request.messages[: self.prunable_messages]
+        pruned = tuple(_fold_tool_message(msg, self.max_chars) for msg in older)
+        if pruned == older:
+            return request
+        candidate = replace(
+            request, messages=(*pruned, *request.messages[self.prunable_messages :])
+        )
+
+        if not emergency:
+            # 折叠后用量锚点失配，直接相减会把计量方式的偏差误算成收益。
+            # 两份完整材料都用同一算法估算差量，再从原始占用扣除。
+            target = (
+                project_tail(candidate)
+                if project_tail
+                else replace(
+                    measured, messages=(*pruned, *measured.messages[self.prunable_messages :])
+                )
+            )
+            original_units = (
+                assessment.estimate.input_units
+                if assessment.estimate.method == "multimodal-heuristic-v1"
+                else estimate_tokens(payload)
+            )
+            candidate_units = estimate_tokens(self._payload(target, model))
+            saved = original_units - candidate_units
+            projected = assessment.estimate.input_units - saved
+            # 改写前缀后派发校验将退回全量估算，不能让原本可派发的请求变成超限请求。
+            if (
+                candidate_units > assessment.input_budget
+                or saved < assessment.input_budget * DEFAULT_TOOL_PRUNE_MIN_SAVINGS_RATIO
+                or projected > assessment.input_budget * DEFAULT_TOOL_PRUNE_TARGET_RATIO
+            ):
+                return request
+
+        self._original_prefix = older
+        self._pruned_prefix = pruned
+        _logger.info(
+            "[旧工具微压缩] %s，原请求占用 %.1f%%，折叠前 %d 条历史中的超长工具返回。",
+            "硬超限救援" if emergency else "首请求批量折叠",
+            assessment.ratio * 100.0,
+            self.prunable_messages,
+        )
+        return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -946,14 +1012,8 @@ class HistoryPreparation:
             preview = DynamicReminder(tail).apply(preview, material.reminders)
             if observation is not None:
                 preview = replace(preview, messages=(*preview.messages, observation))
-            prunable_boundary = (
-                candidate.history.turn_boundaries[
-                    len(candidate.history.turn_boundaries) - DEFAULT_TOOL_PRUNE_KEEP_TURNS - 1
-                ]
-                if candidate is not None
-                and len(candidate.history.turn_boundaries) > DEFAULT_TOOL_PRUNE_KEEP_TURNS
-                else 0
-            )
+            # 预览折叠会破坏服务端用量锚点，导致低估原始占用并推迟完整摘要。
+            # 摘要前后都按未经工具折叠的历史计量，实际派发再决定是否微压缩。
             return ToolDeliveryGate(compiler=self.compiler).prepare(
                 preview,
                 model=self.model,
@@ -966,10 +1026,6 @@ class HistoryPreparation:
                     else 0,
                     compiler=self.compiler,
                     threshold_bytes=self.context.media_cleanup_threshold_bytes,
-                ),
-                history_tools=HistoryToolPruning(
-                    prunable_boundary,
-                    compiler=self.compiler,
                 ),
             )
 

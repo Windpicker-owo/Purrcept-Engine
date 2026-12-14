@@ -242,23 +242,28 @@ class ToolDeliveryGate:
         history_media: HistoryMedia | None = None,
         history_tools: HistoryToolPruning | None = None,
     ) -> ModelRequest:
-        """执行历史媒体清理、旧工具文本微压缩、工具结果容量决策以及动态尾部调用去重投影。"""
+        """冻结历史投影并优先回退本批工具结果，引用仍超限时才救援旧历史。"""
+
+        def project_tail(candidate: ModelRequest) -> ModelRequest:
+            # 折叠证据正文可能改变回执可见性，候选和原请求各自重算尾部。
+            return self._project_tail(candidate, host_state, reminder_key)
+
         current = replace(request, messages=self.project(request.messages))
         if history_media is not None:
             current = history_media.prepare(
                 current,
                 model=model,
-                measured_request=self._project_tail(current, host_state, reminder_key),
-            )
-        if history_tools is not None:
-            current = history_tools.prepare(
-                current,
-                model=model,
-                capacity=capacity,
-                measured_request=self._project_tail(current, host_state, reminder_key),
+                measured_request=project_tail(current),
             )
         if not self._pending:
-            return self._project_tail(current, host_state, reminder_key)
+            if history_tools is not None:
+                current = history_tools.prepare(
+                    current, model=model, capacity=capacity, project_tail=project_tail
+                )
+            return project_tail(current)
+
+        if history_tools is not None:
+            current = replace(current, messages=history_tools.project(current.messages))
 
         positions: list[int] = []
         search_from = self._sent_prefix
@@ -272,11 +277,7 @@ class ToolDeliveryGate:
                 raise RuntimeError("待交付工具结果不在 Core 的真实下一请求中。")
 
         try:
-            self._check(
-                self._project_tail(current, host_state, reminder_key),
-                model=model,
-                capacity=capacity,
-            )
+            self._check(project_tail(current), model=model, capacity=capacity)
         except CapacityError as error:
             if error.code != "over_capacity":
                 raise
@@ -284,7 +285,7 @@ class ToolDeliveryGate:
         else:
             self._remember_presentations(current, positions)
             self._pending.clear()
-            return self._project_tail(current, host_state, reminder_key)
+            return project_tail(current)
 
         # 容量不足：先将本批待交付工具全部降级为引用回执，再按顺序逐个尝试恢复完整正文。
         selected = list(current.messages)
@@ -299,20 +300,26 @@ class ToolDeliveryGate:
                 name=pending.original.name,
             )
         current = replace(current, messages=tuple(selected))
-        self._check(
-            self._project_tail(current, host_state, reminder_key), model=model, capacity=capacity
-        )
+        try:
+            self._check(project_tail(current), model=model, capacity=capacity)
+        except CapacityError as error:
+            # 只有全部降级仍无法派发时才允许打破已发送的历史前缀。
+            if error.code != "over_capacity" or history_tools is None or history_tools.applied:
+                raise
+            rescued = history_tools.prepare(
+                current, model=model, capacity=capacity, project_tail=project_tail
+            )
+            if rescued is current:
+                raise
+            current = rescued
+            self._check(project_tail(current), model=model, capacity=capacity)
 
         for position, pending in zip(positions, self._pending, strict=True):
             candidate_messages = list(current.messages)
             candidate_messages[position] = pending.original
             candidate = replace(current, messages=tuple(candidate_messages))
             try:
-                self._check(
-                    self._project_tail(candidate, host_state, reminder_key),
-                    model=model,
-                    capacity=capacity,
-                )
+                self._check(project_tail(candidate), model=model, capacity=capacity)
             except CapacityError as error:
                 if error.code != "over_capacity":
                     raise
@@ -325,7 +332,7 @@ class ToolDeliveryGate:
                 self._frozen.append(_FrozenDelivery(position, pending.original, delivered))
         self._remember_presentations(current, positions)
         self._pending.clear()
-        return self._project_tail(current, host_state, reminder_key)
+        return project_tail(current)
 
     def _remember_presentations(self, request: ModelRequest, positions: list[int]) -> None:
         for position, pending in zip(positions, self._pending, strict=True):

@@ -423,6 +423,7 @@ class ContinuousSession:
             settings = ModelSettings(max_output_tokens=output_tokens)
             while True:
                 budget.check()
+                preview_version = previous.version
                 dynamic = await refresh(budget)
                 # 预览和本轮实际派发共享同一份磁盘快照，版本竞争重试时整体刷新。
                 memory = TurnMemory(
@@ -507,6 +508,10 @@ class ContinuousSession:
             history_tools = HistoryToolPruning(
                 prunable_boundary,
                 compiler=self.compiler,
+                # 安装摘要后先派发新布局，避免首轮又改写刚计量过的历史。
+                allow_proactive=(
+                    not bookmarks.microcompact_used and previous.version == preview_version
+                ),
             )
             index = (
                 NotesIndexHistory(dynamic.notes_index_instance, restored)
@@ -605,6 +610,9 @@ class ContinuousSession:
             prev_msg_count = len(restored.history.messages) if restored is not None else 0
             new_turn_messages = checkpoint.history.messages[prev_msg_count:]
             next_bookmarks = mark_recovered(bookmarks) if recovery_applied else bookmarks
+            # 与折叠后的检查点共用一次成功提交，失败或抢占不会消耗压缩额度。
+            if history_tools.applied:
+                next_bookmarks = next_bookmarks.model_copy(update={"microcompact_used": True})
             for anchor in extract_doc_anchors_from_messages(
                 new_turn_messages, turn_index=checkpoint.history.turn_index
             ):
