@@ -79,7 +79,16 @@ class Host:
                 }
                 for idx, (sender, text) in enumerate(self.chats[:limit])
             ],
-            "actions": [],
+            "actions": [
+                {
+                    "replies": [
+                        {"channel": "qq", "state": "confirmed", "text": "群聊回复"},
+                        {"channel": "phone", "state": "confirmed", "text": "手机回复"},
+                        {"channel": "console", "state": "unknown", "text": "投递未确认"},
+                        {"channel": "console", "state": "confirmed", "text": "网页回复"},
+                    ]
+                }
+            ],
             "console_enabled": True,
             "character_name": "杰瑞喵",
             "foreground_busy": False,
@@ -280,6 +289,9 @@ async def test_write_needs_token_and_closed_shape_and_blocks_raw_python_exec() -
         chat_get = await client.get("/api/chat")
         assert chat_get.status_code == 200
         assert chat_get.json()["inputs"][0]["text"] == "你好，杰瑞喵！"
+        assert chat_get.json()["actions"][0]["replies"] == [
+            {"channel": "console", "state": "confirmed", "text": "网页回复"}
+        ]
 
         response = await client.post("/api/controls", json=command(), headers=headers)
         assert response.status_code == 202 and response.json()["state"] == "admitted"

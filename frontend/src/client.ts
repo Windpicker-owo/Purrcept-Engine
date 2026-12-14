@@ -85,7 +85,15 @@ export class HttpError extends Error {
 }
 
 async function responseJson(response: Response): Promise<unknown> {
-  const value: unknown = await response.json();
+  // 旧版宿主缺少可选接口时可能返回空的 404，保留 HTTP 状态，避免把解析器异常展示给用户。
+  let value: unknown;
+  try {
+    value = await response.json();
+  } catch (error) {
+    if (!response.ok) throw new HttpError(response.status, `请求返回 HTTP ${response.status}。`);
+    if (error instanceof SyntaxError) throw new ContractError("JSON");
+    throw error;
+  }
   if (!response.ok) {
     const detail =
       typeof value === "object" && value !== null && "message" in value && typeof value.message === "string"

@@ -1,3 +1,4 @@
+/** 按笔记实例与相对路径读取、编辑 Markdown，保存时校验当前文件的版本。 */
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
     import type { PanelClient } from "../client";
     import type { NotebookFileContent, NotebookFileSummary, NotebooksOverview } from "../model/admin";
@@ -12,12 +13,18 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
       readonly kindLabel: string;
     }
 
+    /** 缺少独立标题时，路径已在副标题显示，文件名只保留可读部分。 */
+    function noteTitle(summary: NotebookFileSummary): string {
+      if (summary.title && summary.title !== summary.path) return summary.title;
+      return summary.path.split("/").pop()?.replace(/\.md$/i, "") || summary.path;
+    }
+
     function classifyScope(path: string, category: string): { scope: FlatNote["scope"]; kindLabel: string } {
       const lower = path.toLowerCase();
-      if (lower.startsWith("memory/") || category === "memory") return { scope: "memory", kindLabel: "整理记忆" };
-      if (lower.startsWith("skills/") || category === "skill") return { scope: "skills", kindLabel: "可执行技能" };
-      if (lower.startsWith("ideas/") || lower.startsWith("blog/")) return { scope: "ideas", kindLabel: "点子/博客" };
-      return { scope: "journal", kindLabel: "亲笔随笔" };
+      if (lower.startsWith("memory/") || category === "memory") return { scope: "memory", kindLabel: "记忆" };
+      if (lower.startsWith("skills/") || category === "skills") return { scope: "skills", kindLabel: "技能" };
+      if (lower.startsWith("ideas/") || lower.startsWith("blog/")) return { scope: "ideas", kindLabel: "灵感" };
+      return { scope: "journal", kindLabel: "随笔" };
     }
 
     function renderInlineNodes(nodes: readonly InlineNode[]): ReactElement[] {
@@ -41,11 +48,13 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
           });
         }
 
-        function MarkdownView({ source }: { source: string }): ReactElement {
+        function MarkdownView({ source, title }: { source: string; title: string }): ReactElement {
           const parsed = useMemo(() => parseNotebookMarkdown(source), [source]);
           return (
             <div className="mem-md-body">
               {parsed.blocks.map((block, i) => {
+                // 标题栏已展示相同标题时，只在阅读视图略去重复的首行，原文仍可完整编辑。
+                if (i === 0 && block.kind === "h1" && block.text === title) return null;
                 switch (block.kind) {
                   case "h1": return <h1 key={i}>{renderInlineNodes(parseInlineMarkdown(block.text))}</h1>;
                   case "h2": return <h2 key={i}>{renderInlineNodes(parseInlineMarkdown(block.text))}</h2>;
@@ -74,7 +83,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
           );
         }
 
-        export function SpreadMemory({
+    /** 按笔记实例与相对路径读取、编辑 Markdown。 */
+    export function SpreadMemory({
       client,
       active,
       onNudge,
@@ -117,16 +127,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         }
       }, [client]);
 
-      useEffect(() => {
-        setOverview(null);
-        setSelectedKey("");
-        setContent(null);
-        void loadList();
-      }, [client, loadList]);
-
-      useEffect(() => {
-        if (active && !overview && !loadingList) void loadList();
-      }, [active, loadList, loadingList, overview]);
+      // 首页只读取目录数量，正文在进入日记后按需加载。失败由刷新按钮重试。
+      useEffect(() => { void loadList(); }, [loadList]);
 
       const flatNotes = useMemo<FlatNote[]>(() => {
         if (!overview) return [];
@@ -161,25 +163,24 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
       const selected = filtered.find((n) => n.key === selectedKey);
 
-      const loadNote = useCallback(async (note: FlatNote): Promise<void> => {
-        setLoadingNote(true);
-        setFeedback(null);
-        try {
-          const res = await client.readNote(note.instanceId, note.summary.path);
-          setContent(res);
-          setDraft(res.content);
-        } catch (err) {
-          setContent(null);
-          setFeedback(err instanceof Error ? err.message : String(err));
-        } finally {
-          setLoadingNote(false);
-        }
-      }, [client]);
-
       useEffect(() => {
-        if (selected) void loadNote(selected);
-        else setContent(null);
-      }, [loadNote, selected]);
+        if (!active || editing || !selected) return;
+        let current = true;
+        setLoadingNote(true);
+        setContent(null);
+        void client.readNote(selected.instanceId, selected.summary.path).then(
+          (note) => {
+            if (!current) return;
+            setContent(note);
+            setDraft(note.content);
+          },
+          (error: unknown) => {
+            if (current) setFeedback(error instanceof Error ? error.message : String(error));
+          },
+        ).finally(() => { if (current) setLoadingNote(false); });
+        // 切走笔记或开始编辑后，之前的请求不能覆盖用户草稿。
+        return () => { current = false; };
+      }, [active, client, selected, editing]);
 
       const handleSave = async (): Promise<void> => {
             if (!selected || !content || saving) return;
@@ -206,7 +207,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
           };
 
           const handleCreate = async (): Promise<void> => {
-            const instId = overview?.instances[0]?.instance_id ?? "notebook";
+            const instId = selected?.instanceId ?? overview?.instances[0]?.instance_id;
+            if (!instId) return;
             const clean = newPath.trim();
             if (!clean || saving) return;
             setSaving(true);
@@ -215,6 +217,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
               const initText = `# ${clean.split("/").pop()?.replace(/\.md$/i, "") || "新随笔"}\n\n`;
               const saved = await client.saveNote(instId, clean, initText, "missing");
               setCreating(false);
+              setScope("all");
+              setQuery("");
               await loadList();
               setSelectedKey(`${instId}:${saved.path}`);
               setContent({
@@ -225,6 +229,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                 updated_at: saved.updated_at,
               });
               setDraft(initText);
+              setLoadingNote(false);
               setEditing(true);
               onCheer();
             } catch (err) {
@@ -241,6 +246,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         try {
           const res = await client.renameNote(selected.instanceId, selected.summary.path, renameTarget.trim());
           setRenaming(false);
+          setScope("all");
+          setQuery("");
           await loadList();
           setSelectedKey(`${selected.instanceId}:${res.path}`);
           setFeedback(`已移动至 ${res.path}`);
@@ -270,30 +277,31 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
       };
 
       return (
-        <section className="spread poster-memory" data-index="2" aria-label="记忆手账">
-          <div className="poster-bg-num right-side" aria-hidden="true">03</div>
+        <section inert={!active} className="spread poster-memory" data-index="2" aria-label="记忆手账">
+
           <div className="spread-frame dense-spread">
             <div className="dense-mem-grid">
               <div className="mem-focal-col">
                 <div className="mem-toolbar">
                   <div className="mem-scopes">
-                    {([["all", "全部"], ["journal", "随笔"], ["memory", "整理记忆"], ["ideas", "点子/博客"], ["skills", "技能"]] as const).map(([id, lbl]) => (
-                      <button key={id} type="button" className={`seg-chip${scope === id ? " active" : ""}`} onClick={() => { setScope(id); onNudge(-0.18, 0.14, 0.9); }}>
+                    {([["all", "全部"], ["journal", "随笔"], ["memory", "记忆"], ["ideas", "灵感"], ["skills", "技能"]] as const).map(([id, lbl]) => (
+                      <button key={id} type="button" className={`seg-chip${scope === id ? " active" : ""}`} disabled={editing || saving} aria-pressed={scope === id} onClick={() => { setScope(id); onNudge(-0.18, 0.14, 0.9); }}>
                         {lbl}
                       </button>
                     ))}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div className="mem-search-row">
                     <div className="mem-search-box">
                       <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth={1.8}>
                         <circle cx="9" cy="9" r="5.5" />
                         <path d="M13.5 13.5 17 17" strokeLinecap="round" />
                       </svg>
-                      <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜标题或路径…" aria-label="搜索记忆笔记" />
+                      <input type="search" disabled={editing || saving} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索标题或路径" aria-label="搜索记忆笔记" />
                     </div>
                     <button
                       type="button"
                       className="ed-btn primary"
+                      disabled={!overview?.instances.length || editing || saving || renaming}
                       onClick={() => {
                         const today = new Date().toISOString().slice(0, 10);
                         setNewPath(`journal/${today}-note.md`);
@@ -307,12 +315,13 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
                 {creating ? (
                   <div className="mem-inline-form">
-                    <input type="text" value={newPath} onChange={(e) => setNewPath(e.target.value)} placeholder="例如 journal/2026-12-14.md 或 ideas/new.md" />
+                    <input type="text" value={newPath} onChange={(e) => setNewPath(e.target.value)} aria-label="新随笔路径" placeholder="journal/new.md" />
                     <button type="button" className="ed-btn primary" disabled={saving} onClick={() => void handleCreate()}>创建</button>
                     <button type="button" className="ed-btn" onClick={() => setCreating(false)}>取消</button>
                   </div>
                 ) : null}
 
+                {feedback && <div className="inline-ok" role="status">{feedback}</div>}
                 {listError ? <div className="inline-error">手账加载失败：{listError}</div> : null}
 
                 <div className="mem-sheets-row dense-sheets">
@@ -321,8 +330,8 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                       <div className="td-input-box">{loadingList ? "正在读取手账目录…" : "没有匹配的笔记。"}</div>
                     ) : (
                       filtered.map((n) => (
-                        <button key={n.key} type="button" className={`mem-item${n.key === selectedKey ? " selected" : ""}`} onClick={() => { setSelectedKey(n.key); setEditing(false); setRenaming(false); onNudge(-0.22, 0.2, 1.3); }}>
-                          <div className="mem-item-title">{(n.summary.title || n.summary.path)}</div>
+                        <button key={n.key} type="button" disabled={editing || saving} aria-pressed={n.key === selectedKey} className={`mem-item${n.key === selectedKey ? " selected" : ""}`} onClick={() => { setFeedback(null); setSelectedKey(n.key); setEditing(false); setRenaming(false); onNudge(-0.22, 0.2, 1.3); }}>
+                          <div className="mem-item-title">{noteTitle(n.summary)}</div>
                           <div className="mem-item-path mono">{n.summary.path}</div>
                           <div className="mem-item-meta">
                             <span className={`mem-kind-tag ${n.scope === "memory" ? "org" : n.scope === "skills" ? "skill" : ""}`}>{n.kindLabel}</span>
@@ -333,26 +342,26 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                     )}
                   </aside>
 
-                  <article className="mem-reader dense-reader" data-inner-scroll="true">
+                  <article key={selectedKey} className="mem-reader dense-reader" data-inner-scroll="true">
                     {!selected ? (
-                      <div className="empty-whisper">在左侧挑选一篇手账阅读或编辑，也支持右上角新建亲笔随笔。</div>
+                      <div className="empty-whisper">{overview && !overview.instances.length ? "当前主体没有可用的笔记本。" : "选择一篇笔记，或写一篇新随笔。"}</div>
                     ) : (
                       <>
                         <div className="mem-reader-head">
                           <div>
-                            <div className="mem-reader-title">{(selected.summary.title || selected.summary.path)}</div>
+                            <div className="mem-reader-title">{noteTitle(selected.summary)}</div>
                             <div className="mem-reader-sub mono">{selected.summary.path} · {selected.kindLabel} · {formatBytes(selected.summary.size_bytes)}</div>
                           </div>
                           <div className="mem-actions-bar">
                             {editing ? (
                               <>
                                 <button type="button" className="ed-btn primary" disabled={saving} onClick={() => void handleSave()}>{saving ? "保存中…" : "保存"}</button>
-                                <button type="button" className="ed-btn" onClick={() => { setEditing(false); if (content) setDraft(content.content); }}>取消</button>
+                                <button type="button" className="ed-btn" disabled={saving} onClick={() => { setEditing(false); if (content) setDraft(content.content); }}>取消</button>
                               </>
                             ) : (
                               <>
-                                <button type="button" className="ed-btn" disabled={!content} onClick={() => { setEditing(true); onNudge(-0.32, 0.22, 2.0); }}>编辑原文</button>
-                                <button type="button" className="ed-btn" onClick={() => { setRenameTarget(selected.summary.path); setRenaming((v) => !v); }}>移动</button>
+                                <button type="button" className="ed-btn" disabled={!content || loadingNote || saving || creating || renaming} onClick={() => { setEditing(true); onNudge(-0.32, 0.22, 2.0); }}>编辑原文</button>
+                                <button type="button" className="ed-btn" disabled={creating || saving} onClick={() => { setRenameTarget(selected.summary.path); setRenaming((v) => !v); }}>移动</button>
                                 <button type="button" className="ed-btn danger" disabled={saving} onClick={() => void handleDelete()}>删除</button>
                               </>
                             )}
@@ -361,21 +370,19 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
                         {renaming ? (
                           <div className="mem-inline-form">
-                            <input type="text" value={renameTarget} onChange={(e) => setRenameTarget(e.target.value)} placeholder="输入新路径…" />
+                            <input type="text" value={renameTarget} onChange={(e) => setRenameTarget(e.target.value)} aria-label="移动到" placeholder="输入新路径…" />
                             <button type="button" className="ed-btn primary" disabled={saving} onClick={() => void handleRename()}>确认移动</button>
                             <button type="button" className="ed-btn" onClick={() => setRenaming(false)}>取消</button>
                           </div>
                         ) : null}
 
-                        {feedback ? <div className="inline-ok" style={{ marginBottom: 10 }}>{feedback}</div> : null}
-
                         {loadingNote ? (
                           <div className="empty-whisper">正在读取正文…</div>
                         ) : content ? (
                           editing ? (
-                            <textarea className="mem-textarea" value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="编辑手账 Markdown 正文" />
+                            <textarea className="mem-textarea" disabled={saving} value={draft} onChange={(e) => setDraft(e.target.value)} aria-label="编辑手账 Markdown 正文" />
                           ) : (
-                            <MarkdownView source={content.content} />
+                            <MarkdownView source={content.content} title={noteTitle(selected.summary)} />
                           )
                         ) : null}
                       </>
@@ -386,10 +393,9 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
               <aside className="poster-hero-col right-aligned dense-mem-aside">
                 <div className="poster-cat-stack right-stack compact-stack">
-                  <div className="cat-anchor" id="slotCat2" style={{ width: 206, height: 206 }} />
+                  <div className="cat-anchor" id="slotCat2" />
                   <h2 className="poster-word dense-word">日记</h2>
                 </div>
-                <p className="poster-whisper right-text compact-whisper">唔…手账摊开给你看可以，别笑里面记的碎碎念和吃食清单。</p>
 
                 <div className="note-dossier-card">
                   <div className="nd-head">
@@ -402,9 +408,9 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                   </div>
                   <div className="nd-prov-box">
                     <div className="nd-prov-lbl">存储实例</div>
-                    <div className="nd-prov-desc">{selected ? `${selected.instanceId} · ${selected.summary.description || selected.summary.path}` : "来自本机 Engine 真实 Markdown 笔记本，支持直接读写与版本校验。"}</div>
+                    <div className="nd-prov-desc">{selected ? selected.instanceId : "尚未选择笔记。"}</div>
                   </div>
-                  <button type="button" className="ed-btn" style={{ width: "100%", marginTop: 6 }} disabled={loadingList} onClick={() => void loadList()}>
+                  <button type="button" className="ed-btn" disabled={loadingList || editing || saving} onClick={() => void loadList()}>
                     {loadingList ? "刷新中…" : "刷新手账目录"}
                   </button>
                 </div>
@@ -414,4 +420,3 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         </section>
       );
     }
-    

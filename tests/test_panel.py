@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,8 @@ from purrcept_engine.domain.controls.models import ControlError
 from purrcept_engine.domain.execution.catalog import CapabilityDeclaration, ObjectDeclaration
 from purrcept_engine.domain.execution.models import CallOutcome as CallState
 from purrcept_engine.domain.execution.providers import CallContext, CallOutcome, FunctionCapability
+from purrcept_engine.domain.inputs.models import InputContext, InputSource, InputSubmission
+from purrcept_engine.infrastructure.sqlite.inputs import PeerAdmission
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system.contracts import (
     PluginBlueprint,
@@ -22,6 +25,35 @@ from purrcept_engine.plugin_system.contracts import (
     typed_factory,
 )
 from purrcept_engine.plugin_system.panels import DevicePanel, PanelControl, PreviewFrame
+
+
+async def test_chat_keeps_stimulus_signals_without_private_context(tmp_path: Path) -> None:
+    """验证空闲心跳和任意插件输入都能分级，私有上下文不随信号投影。"""
+    store = await Store.open(tmp_path / "stimuli.sqlite3")
+    now = datetime.now(UTC)
+    try:
+        for source, kind, context, peer in (
+            ("subject.idle", "subject.idle", InputContext(minimum_wake=True), None),
+            ("garden", "soil", InputContext('{"value":1}', interrupt_generation=True), None),
+            ("peer", "message", InputContext(), PeerAdmission("friend")),
+        ):
+            await store.admit(
+                InputSubmission(
+                    InputSource(source, "test", "room", kind), "内容", now, now, context=context
+                ),
+                peer=peer,
+            )
+        feed = await store.chat_projection()
+        inputs = feed["inputs"]
+        assert isinstance(inputs, list)
+        assert [
+            (item["event_kind"], item["minimum_wake"], item["disposition"])
+            for item in inputs
+            if isinstance(item, dict)
+        ] == [("subject.idle", True, None), ("soil", True, None), ("message", False, "observe")]
+        assert "value" not in str(inputs)
+    finally:
+        await store.close()
 
 
 async def test_chat_projects_only_confirmed_expressions(tmp_path: Path) -> None:

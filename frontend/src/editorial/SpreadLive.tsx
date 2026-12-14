@@ -1,264 +1,313 @@
-import { useMemo, type ReactElement } from "react";
-    import type { ChatFeed } from "../model/admin";
-    import type { AgentView } from "../model/agent";
-    import { ActionNodeCard } from "./ActionNodeCard";
-    import type { TraceSummaryCounts } from "./SpreadTrace";
-    import { formatHHMM, type SubjectSummary } from "./spreads";
+/**
+ * 首页和对话共用一份草稿及输入框。聊天记录只展示宿主返回的消息，
+ * 发送失败时保留草稿，后台刷新只在用户仍在读末尾时跟随新消息。
+ */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
+import type { PanelClient, PanelState } from "../client";
+import type { ChatFeed } from "../model/admin";
+import type { AgentView } from "../model/agent";
+import type { AttentionItem } from "../model/attention";
+import { blocked } from "../model/controls";
+import { routeHref } from "../model/routes";
+import { chatTimeline, type ChatFilter } from "../model/chat-timeline";
+import { ChatStream } from "./ChatStream";
+import { useDaylight } from "./daylight";
+import { Landscape } from "./Landscape";
+import { PanelIcon } from "./PanelIcon";
+import type { SubjectSummary } from "./spreads";
 
-    export interface SpreadLiveProps {
-      displayName: string;
-      agent: AgentView;
-      liveMode: "stage" | "agent";
-      multiSubject: boolean;
-      subjectInfos: readonly SubjectSummary[];
-      currentSubjectId: string | null;
-      currentSubIdx: number;
-      nextSubject: SubjectSummary | undefined;
-      chatFeed: ChatFeed | null;
-      sendErr: string | null;
-      traceCounts: TraceSummaryCounts;
-      noteCount: number;
-      senseStats: string;
-      usageHitText: string;
-      onArrowHover: (hover: boolean) => void;
-      onSwitchSubject: (subjectId: string, dir: 1 | -1) => void;
-      onGotoSpread: (idx: number, subMode?: "stage" | "agent") => void;
-      onRefreshChat: () => void;
-      onNudge: (dx: number, dy: number, roll: number) => void;
+export interface SpreadLiveProps {
+  client: PanelClient;
+  state: PanelState;
+  active: boolean;
+  isChat: boolean;
+  reduceMotion: boolean;
+  displayName: string;
+  drafts: Map<string, string>;
+  agent: AgentView;
+  attention: readonly AttentionItem[];
+  subjectInfos: readonly SubjectSummary[];
+  subjectIndex: number;
+  noteCount: number | null;
+  senseStats: string;
+  usageText: string;
+  onSwitchSubject: (index: number) => void;
+  onNudge: (dx: number, dy: number, roll: number) => void;
+}
+
+/** 首页从快照读取状态，对话按时间合并输入、文字回复与操作回执。 */
+export function SpreadLive({
+  client, state, active, isChat, reduceMotion, displayName, agent, attention, subjectInfos, subjectIndex,
+  drafts, noteCount, senseStats, usageText, onSwitchSubject, onNudge,
+}: SpreadLiveProps): ReactElement {
+  const [chatFeed, setChatFeed] = useState<ChatFeed | null>(null);
+  const draftKey = client.subjectId ?? "";
+  const [draft, setDraft] = useState(() => drafts.get(draftKey) ?? "");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const request = useRef(0);
+  const scroll = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const composer = useRef<HTMLFormElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const lastPosition = useRef<DOMRect | null>(null);
+  const light = useDaylight(active && !isChat);
+  const longName = Array.from(displayName).length > 4;
+  const reason = !state.snapshot && !state.error ? agent.headline : blocked(state);
+  const toReview = attention.filter((item) => item.needsUser);
+  const traceCount = state.snapshot?.recent_actions.length;
+  const statusLink = agent.focus === "attention" && toReview[0] ? routeHref(toReview[0].route) : "#/reviews";
+
+  const loadChat = useCallback(async (manual = false): Promise<void> => {
+    // 发送回执触发的读取可能赶在轮询之前完成，旧响应不能覆盖新消息。
+    const version = ++request.current;
+    if (manual) setRefreshing(true);
+    try {
+      const feed = await client.chatFeed(40);
+      if (version !== request.current) return;
+      setChatFeed(feed);
+      setReadError(null);
+    } catch (error) {
+      if (version === request.current) setReadError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (version === request.current) setRefreshing(false);
     }
+  }, [client]);
 
-    export function SpreadLive({
-      displayName,
-      agent,
-      liveMode,
-      multiSubject,
-      subjectInfos,
-      currentSubjectId,
-      currentSubIdx,
-      nextSubject,
-      chatFeed,
-      sendErr,
-      traceCounts,
-      noteCount,
-      senseStats,
-      usageHitText,
-      onArrowHover,
-      onSwitchSubject,
-      onGotoSpread,
-      onRefreshChat,
-      onNudge,
-    }: SpreadLiveProps): ReactElement {
-      const statusAccent = agent.state === "acting" || agent.state === "reasoning" || agent.state === "perceiving";
+  useEffect(() => {
+    if (!active || !state.online) return;
+    void loadChat();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadChat();
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+      request.current++;
+    };
+  }, [active, loadChat, state.online]);
 
-      const chatTimeline = useMemo(() => {
-        const rows: Array<
-          | { kind: "input"; id: string; time: number; sender: string; text: string; isConsole: boolean }
-          | { kind: "action"; id: string; time: number; action: NonNullable<ChatFeed["actions"][number]> }
-        > = [];
-        for (const inp of chatFeed?.inputs ?? []) {
-          const t = Date.parse(inp.received_at || inp.occurred_at) || 0;
-          rows.push({
-            kind: "input",
-            id: inp.input_id,
-            time: t,
-            sender: inp.display_name || inp.adapter_id,
-            text: inp.text,
-            isConsole: inp.adapter_id === "console",
-          });
-        }
-        for (const act of chatFeed?.actions ?? []) {
-          rows.push({ kind: "action", id: act.action_id, time: act.created_at * 1000, action: act });
-        }
-        rows.sort((a, b) => a.time - b.time);
-        return rows;
-      }, [chatFeed]);
+  const [filter, setFilter] = useState<ChatFilter>("calm");
+  const rows = useMemo(() => chatTimeline(chatFeed, filter), [chatFeed, filter]);
+  const tail = rows.at(-1);
+  const lastItem = tail && `${tail.kind}-${tail.id}-${tail.time}`;
 
-      return (
-        <section className="spread spread-live poster-live" data-index="0" aria-label="现场">
-          <div className="top-veil" id="topVeil" aria-hidden="true" />
+  useLayoutEffect(() => {
+    const form = composer.current;
+    if (!form || !active) {
+      lastPosition.current = null;
+      return;
+    }
+    // 只在首页与对话之间移动同一个表单，输入法焦点、选区和草稿都留在原处。
+    const previous = lastPosition.current;
+    const next = form.getBoundingClientRect();
+    if (previous && next.width && !reduceMotion) {
+      const dx = previous.left + previous.width / 2 - next.left - next.width / 2;
+      form.animate([
+        { transform: `translate(${dx}px, ${previous.top - next.top}px) scaleX(${previous.width / next.width})` },
+        { transform: "none" },
+      ], { duration: 410, easing: "cubic-bezier(.2,.85,.24,1)" });
+    }
+    lastPosition.current = next;
+    const remember = (): void => {
+      if (!form.getAnimations().length) lastPosition.current = form.getBoundingClientRect();
+    };
+    const observer = new ResizeObserver(remember);
+    observer.observe(form);
+    window.addEventListener("resize", remember);
+    if (isChat) {
+      follow.current = true;
+      setAwayFromEnd(false);
+    }
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", remember);
+      form.getAnimations().forEach((animation) => animation.cancel());
+    };
+  }, [active, isChat, reduceMotion]);
 
-          <div className="agent-dock-stage" id="agentDockStage" aria-hidden={liveMode !== "agent"}>
-            <div className="dock-cat-slot" id="dockCatSlot" />
-            <div className="dock-name-slot" id="dockNameSlot" />
-            <div className={`dock-status-pill ${statusAccent ? "accent" : ""}`}>
-              <i className="live-dot" />
-              <span className="dock-word">{agent.headline}</span>
-              <span className="dock-sep">·</span>
-              <span className="dock-line">{agent.detail}</span>
-            </div>
-          </div>
+  useLayoutEffect(() => {
+    const node = scroll.current;
+    if (!node || !isChat) return;
+    const followLatest = (): void => {
+      if (follow.current) node.scrollTop = node.scrollHeight;
+    };
+    followLatest();
+    const observer = new ResizeObserver(followLatest);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isChat, lastItem, filter]);
 
-          {multiSubject && nextSubject ? (
-            <button
-              type="button"
-              className="subject-chevron next"
-              id="subjectSwitchNext"
-              aria-label={`切换到主体 ${nextSubject.name}`}
-              onMouseEnter={() => onArrowHover(true)}
-              onMouseLeave={() => onArrowHover(false)}
-              onClick={() => onSwitchSubject(nextSubject.subjectId, 1)}
-            >
-              <span className="sub-chev-hint">
-                <span>{nextSubject.name}</span>
-                <i className={`sub-dot ${nextSubject.phase === "paused" ? "resting" : ""}`} />
-              </span>
-              <svg viewBox="0 0 24 44" width={22} height={40} fill="none" stroke="currentColor" strokeWidth={1.65} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M8 6 18 22 8 38" />
+  const jumpToLatest = (): void => {
+    const node = scroll.current;
+    if (!node) return;
+    // 长对话跨越多屏时跳过中间历史，只给最后一条消息一个短暂的到达反馈。
+    const distance = node.scrollHeight - node.clientHeight - node.scrollTop;
+    const far = distance > node.clientHeight * 1.5;
+    follow.current = true;
+    node.scrollTo({ top: node.scrollHeight, behavior: reduceMotion || far ? "instant" : "smooth" });
+    if (far && !reduceMotion) {
+      node.querySelector(".stream > :last-child")?.animate(
+        [{ opacity: 0.55, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }],
+        { duration: 260, easing: "cubic-bezier(.22,1,.36,1)" },
+      );
+    }
+  };
+
+  const send = async (event: FormEvent): Promise<void> => {
+    event.preventDefault();
+    const text = draft.trim();
+    if (!text || sending || reason) return;
+    setSending(true);
+    setSendError(null);
+    if (!isChat) window.location.hash = "#/chat";
+    textarea.current?.focus({ preventScroll: true });
+    onNudge(0, -0.25, 0.95);
+    try {
+      await client.sendChat(text);
+      // 如果等回执时已经开始下一句话，不能把新输入一并清除。
+      if (drafts.get(draftKey) === draft) drafts.delete(draftKey);
+      setDraft((current) => current === draft ? "" : current);
+      follow.current = true;
+      await loadChat();
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const status = (
+    <>
+      <span className="agent-state" data-state={agent.state}><i />{agent.headline}</span>
+      {agent.detail && <span className="status-detail">{agent.detail}</span>}
+    </>
+  );
+
+  return (
+    <section className="spread spread-live" data-chat={isChat} data-period={isChat ? undefined : light.period}
+      data-season={light.season} data-index="0" inert={!active} aria-label={isChat ? "对话" : "首页"}>
+      {!isChat && <Landscape season={light.season} night={light.period === "night"} />}
+      <div className="live-content">
+        {!isChat ? (
+          <div className="hero-stage">
+            <div className="sunrise">
+              <div className="sun-disc" style={{ translate: `${light.x}% ${light.y}%` }} aria-hidden="true" />
+              <div className="cat-anchor" id="slotCat0" />
+              <svg className="glints" style={{ translate: `${light.x * 0.6}% 0` }}
+                viewBox="0 0 300 180" fill="currentColor" aria-hidden="true">
+                <path d="M38 50Q39 66 51 67Q39 68 38 83Q37 68 25 67Q37 66 38 50Z" />
+                <path d="M263 93Q265 110 278 111Q265 113 263 129Q261 113 248 111Q261 110 263 93Z" />
+                <path d="M282 75Q283 84 290 85Q283 86 282 95Q281 86 274 85Q281 84 282 75Z" />
               </svg>
-            </button>
-          ) : null}
-
-          <div className="hero-stage" id="heroStage">
-            <div className="hero-inner">
-              <div className="cover-slots" aria-hidden="true">
-                <div className="stage-cat-slot" id="slotCat0" />
-                <div className="stage-name-slot" id="stageNameSlot" />
-              </div>
-
-              <div className="status-ribbon">
-                <span className={`status-badge ${statusAccent ? "accent" : ""}`}>
-                  <i className="badge-dot" />
-                  <span>{agent.headline}</span>
-                </span>
-                <span className="status-sep" aria-hidden="true">·</span>
-                <span className="status-sub">{agent.detail}</span>
-              </div>
-
-              <div className="stage-composer-slot" id="stageComposerSlot" aria-hidden="true" />
-
-              <div className="stage-footer-bar">
-                {multiSubject ? (
-                  <div className="subject-dots" aria-label="多主体切换指示">
-                    {subjectInfos.map((sub, idx) => (
-                      <button
-                        key={sub.subjectId}
-                        type="button"
-                        className={`subject-dot ${sub.subjectId === currentSubjectId ? "active" : ""}`}
-                        title={`${sub.name}（${sub.subjectId}）`}
-                        aria-label={`切换到 ${sub.name}`}
-                        onClick={() => onSwitchSubject(sub.subjectId, idx >= currentSubIdx ? 1 : -1)}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-
-                <div className="home-pulse-strip">
-                  <button type="button" className="pulse-chip" onClick={() => onGotoSpread(1)}>
-                    <i className="p-dot orange" />
-                    <span>{traceCounts.attention > 0 ? `${traceCounts.attention} 项待核对` : `${traceCounts.total} 条近期轨迹`}</span>
-                  </button>
-                  <button type="button" className="pulse-chip" onClick={() => onGotoSpread(2)}>
-                    <i className="p-dot blush" />
-                    <span>{noteCount > 0 ? `${noteCount} 篇手账` : "记忆手账"}</span>
-                  </button>
-                  <button type="button" className="pulse-chip" onClick={() => onGotoSpread(3)}>
-                    <i className="p-dot green" />
-                    <span>{senseStats}</span>
-                  </button>
-                  <button type="button" className="pulse-chip" onClick={() => onGotoSpread(4)}>
-                    <i className="p-dot blue" />
-                    <span>{usageHitText}</span>
-                  </button>
-                </div>
-
-                <div className="stage-bottom-row">
-                  <button type="button" className="resume-pill" onClick={() => onGotoSpread(0, "agent")}>
-                    <span>展开对话流</span>
-                    <span className="mono">{chatTimeline.length}</span>
-                    <span>→</span>
-                  </button>
-                  <button type="button" className="scroll-cue-btn" onClick={() => onGotoSpread(1)}>
-                    <span>滚轮进入 02 轨迹</span>
-                    <svg viewBox="0 0 16 16" width={13} height={13} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round">
-                      <path d="M4 6.5 8 10.5 12 6.5" />
-                    </svg>
-                  </button>
-                </div>
+            </div>
+            <h1 className={longName ? "cover-name long-name" : "cover-name"} key={displayName}>{light.greeting}，我是<span title={displayName}>{displayName}</span><i /></h1>
+            {agent.focus ? (
+              <a className="status-ribbon" href={statusLink}>
+                {status}<PanelIcon name="next" size={14} />
+              </a>
+            ) : <div className="status-ribbon">{status}</div>}
+          </div>
+        ) : (
+          <div className="agent-layer">
+            <div className="agent-header">
+              <div className="cat-anchor" id="dockCatSlot" />
+              <div className="dock-status">
+                <h1 title={displayName}>{displayName}</h1>
+                <div className="status-ribbon">{status}</div>
               </div>
             </div>
-          </div>
-
-          <div className="agent-layer" id="agentLayer">
-            <div className="agent-scroll" id="agentScroll" data-inner-scroll="true">
-              <div className="agent-head-strip">
-                <div className="head-left-group">
-                  <button type="button" className="ghost-mini-btn" onClick={() => onGotoSpread(0, "stage")}>
-                    ← 封面
-                  </button>
-                  <span className="compare-pill">
-                    <i className="cmp-dot" />
-                    <span>三层降噪现场流</span>
-                  </span>
-                </div>
-                <button type="button" className="mini-chip" onClick={onRefreshChat}>
-                  刷新消息
-                </button>
+            <div className="chat-toolbar">
+              <a className="back-link" href="#/home" aria-label="返回首页" title="返回首页 (Esc)">
+                <PanelIcon name="back" size={15} />首页
+              </a>
+              <div className="chat-filters" role="group" aria-label="刺激筛选">
+                {([["calm", "三层降噪"], ["dialogue", "仅对话"], ["all", "全部刺激"]] as const).map(([id, label]) => (
+                  <button type="button" key={id} aria-pressed={filter === id} onClick={() => {
+                    follow.current = true;
+                    setAwayFromEnd(false);
+                    setFilter(id);
+                  }}>{label}</button>
+                ))}
               </div>
-
-              {sendErr ? <div className="inline-error" style={{ marginBottom: 10 }}>{sendErr}</div> : null}
-
-              <div className="stream">
-                {chatTimeline.length === 0 ? (
-                  <div className="empty-whisper">
-                    {chatFeed?.console_enabled === false
-                      ? "当前主体未开启 Web 控制台对话通道，可在 06 设置启用。"
-                      : `直接在下方输入框和 ${displayName} 说话吧～`}
-                  </div>
+              <button type="button" className="icon-btn" aria-label="刷新消息" title="刷新消息" disabled={!state.online || refreshing}
+                onClick={() => void loadChat(true)}><PanelIcon name="refresh" /></button>
+            </div>
+            <div className="agent-scroll" ref={scroll} data-inner-scroll="true"
+              onScroll={(event) => {
+                const el = event.currentTarget;
+                follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 54;
+                setAwayFromEnd(!follow.current);
+              }}>
+              <div className="stream" role="log" aria-label="近期消息">
+                {rows.length === 0 ? (
+                  <div className="empty-whisper">{readError || !state.online ? "暂无对话记录" : chatFeed ? `还没有消息，和${displayName}打个招呼吧。` : "正在读取对话记录…"}</div>
                 ) : (
-                  chatTimeline.map((row) =>
-                    row.kind === "input" ? (
-                      row.isConsole ? (
-                        <div key={`in-${row.id}`} className="msg-row user">
-                          <div className="msg-bubble user">
-                            <div>{row.text}</div>
-                            <div className="msg-meta mono">{row.sender} · {formatHHMM(row.time)}</div>
-                          </div>
-                        </div>
-                      ) : (
-                        <div key={`in-${row.id}`} className="sense-strip">
-                          <span className="sense-tag">{row.sender}</span>
-                          <span className="sense-text">{row.text}</span>
-                          <span className="sense-time mono">{formatHHMM(row.time)}</span>
-                        </div>
-                      )
-                    ) : (
-                      <div key={`act-${row.id}`} className="msg-row agent">
-                        {row.action.replies.length > 0 ? (
-                          <div className="msg-bubble agent">
-                            {row.action.replies.map((rep) => (
-                              <div key={rep.call_id}>{rep.text}</div>
-                            ))}
-                            <div className="msg-meta mono">{displayName} · {formatHHMM(row.time)}</div>
-                          </div>
-                        ) : null}
-                        {row.action.calls.length > 0 ? (
-                          <ActionNodeCard
-                            data={{
-                              actionId: row.action.action_id,
-                              state: row.action.state,
-                              dur: row.action.finished_at
-                                ? `${Math.max(0, row.action.finished_at - row.action.created_at).toFixed(2)}s`
-                                : "运行中",
-                              error: row.action.error,
-                              calls: row.action.calls.map((c) => ({
-                                callId: c.call_id,
-                                path: c.path,
-                                state: c.state,
-                                detail: c.error ?? undefined,
-                              })),
-                            }}
-                            onInteract={() => onNudge(0.18, 0.05, 0.8)}
-                          />
-                        ) : null}
-                      </div>
-                    ),
-                  )
+                  <ChatStream key={filter} rows={rows} displayName={displayName} expanded={filter === "all"} onNudge={onNudge} />
                 )}
               </div>
             </div>
-            <div className="agent-composer-slot" id="agentComposerSlot" aria-hidden="true" />
+            {awayFromEnd && (
+              <button type="button" className="scroll-end" aria-label="回到最新消息"
+                onClick={jumpToLatest}>
+                <PanelIcon name="up" />
+              </button>
+            )}
           </div>
-        </section>
-      );
-    }
-    
+        )}
+
+        {chatFeed?.console_enabled === false && (
+          <a href="#/system" className="channel-note">网页文字回复已关闭，前往设置<PanelIcon name="next" size={14} /></a>
+        )}
+        {isChat && readError && <div className="inline-error" role="alert">对话刷新失败，{readError}</div>}
+        {sendError && <div className="inline-error" role="alert">{sendError}</div>}
+        <form className="composer-shell" ref={composer} onSubmit={(event) => void send(event)} autoComplete="off">
+          <textarea ref={textarea} aria-label={`向${displayName}发送消息`} rows={1} value={draft} maxLength={8000}
+            placeholder={reason || (longName ? "输入消息…" : `给${displayName}发消息…`)}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              drafts.set(draftKey, event.target.value);
+              setSendError(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }} />
+          <div className="composer-tools">
+            {!isChat && (
+              <a href="#/chat" className="history-link"><PanelIcon name="history" size={17} />对话记录</a>
+            )}
+            {subjectInfos.length > 1 && (
+              <label className="subject-picker">
+                <span>{displayName}</span><PanelIcon name="switch" size={16} />
+                <select aria-label="切换主体" value={subjectIndex} onChange={(event) => onSwitchSubject(Number(event.target.value))}>
+                  {subjectInfos.map((item, index) => (
+                    <option value={index} key={item.subjectId}>{item.name}{item.phase === "paused" ? " · 已暂停" : ""}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <small className="compose-hint">{sending ? "正在发送…" : "Shift + Enter 换行"}</small>
+            <button type="submit" className="send-btn" disabled={!!reason || sending || !draft.trim()}
+              aria-label="发送" aria-busy={sending} title={reason ?? "发送 (Enter)"}>
+              <PanelIcon name={sending ? "refresh" : "up"} size={22} />
+            </button>
+          </div>
+        </form>
+        {!isChat && (
+          <div className="quick-links">
+            <a href={toReview.length ? "#/attention" : "#/reviews"}><PanelIcon name="trace" />
+              {toReview.length ? `${toReview.length} 项待核对` : traceCount ? `${traceCount} 条轨迹` : "行动轨迹"}</a>
+            <a href="#/memory"><PanelIcon name="memory" />{noteCount ? `${noteCount} 篇日记` : "记忆手账"}</a>
+            <a href="#/devices"><PanelIcon name="senses" />{state.snapshot && senseStats ? senseStats : "感官设备"}</a>
+            <a href="#/model-usage"><PanelIcon name="usage" />{usageText || "模型用量"}</a>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

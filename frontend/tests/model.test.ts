@@ -6,6 +6,7 @@ import { parseChatFeed, parseConfigView, parseNotebooksOverview, parseStorageCle
 import { parseInlineMarkdown, parseNotebookMarkdown } from "../src/model/markdown";
 import { agentView } from "../src/model/agent";
 import { attentionItems } from "../src/model/attention";
+import { chatTimeline, stimulusPreview } from "../src/model/chat-timeline";
 import { deviceSummary } from "../src/model/devices";
 import { summarizePath } from "../src/model/home-path";
 import { capabilityName } from "../src/model/names";
@@ -220,6 +221,44 @@ describe("voice device facts", () => {
 });
 
 describe("routes and admin contracts", () => {
+  it("按每条刺激的唤醒信号降噪，全部展开也不展示其他目的地的外发正文", () => {
+    const stamp = "2026-11-15T00:00:00Z";
+    const input = {
+      adapter_id: "garden", conversation_id: "room", event_kind: "soil",
+      text: "读数", received_at: stamp, occurred_at: stamp, stage: "processed", minimum_wake: false,
+    };
+    const reply = { state: "confirmed", channel: "console", path: "me.console.output", text: "收到", truncated: false };
+    const feed = parseChatFeed({
+      character_name: "小咕", foreground_busy: false, can_process: true, console_enabled: true,
+      inputs: [
+        { ...input, input_id: "a", stage: "foreground", reason: "trusted.batch_wake" },
+        { ...input, input_id: "b", adapter_id: "mic", event_kind: "speech_started", minimum_wake: true },
+        { ...input, input_id: "c", disposition: "observe", minimum_wake: true },
+        { ...input, input_id: "d", disposition: "wake" },
+        { ...input, input_id: "e", minimum_wake: true },
+        { ...input, input_id: "f", adapter_id: "console", conversation_id: "web-admin" },
+      ],
+      actions: [{
+        ...action("completed", [["me.qq.send", "confirmed"]], "one", Date.parse(stamp) / 1000 + 1),
+        replies: [
+          { ...reply, call_id: "web" },
+          { ...reply, call_id: "attempt", state: "unknown" },
+          { ...reply, call_id: "out", path: "me.qq.send", channel: "qq", text: "外发" },
+          { ...reply, call_id: "voice", path: "me.microphone.speak", channel: "voice", text: "语音" },
+        ],
+      }],
+    });
+    expect(feed.actions[0]!.replies.map((item) => item.call_id)).toEqual(["web"]);
+    const calm = chatTimeline(feed, "calm");
+    expect(calm.map((row) => row.kind)).toEqual(["ambient", "notice", "user", "action"]);
+    expect(calm[0]).toMatchObject({ count: 3, groups: [{ source: "room" }, { channel: "收音" }] });
+    expect(calm[1]).toMatchObject({ group: { items: [{ input_id: "d" }, { input_id: "e" }] } });
+    expect(calm[3]).toMatchObject({ action: { calls: [] } });
+    expect(chatTimeline(feed, "dialogue").map((row) => row.kind)).toEqual(["user", "action"]);
+    expect(chatTimeline(feed, "all")).toHaveLength(7);
+    expect(stimulusPreview({ ...feed.inputs[0]!, event_kind: "clock.alarm.fired", text: '{"message":"喝水"}' })).toBe("喝水");
+  });
+
   it("解析与生成可往返的深链（含对话、记忆与调音室子路由）", () => {
     const route = { page: "devices" as const, id: "qq:main/1" };
     expect(parseRoute(routeHref(route))).toEqual(route);

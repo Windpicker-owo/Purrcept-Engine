@@ -1,4 +1,6 @@
+/** 连接当前主体、快照与页面路由。配置预览和显示偏好由外壳共享。 */
 import { useCallback, useEffect, useState, useSyncExternalStore, type ReactElement } from "react";
+    import { flushSync } from "react-dom";
     import { normalizeVariant, type MascotVariant } from "./cat3d/engine";
     import { isSnapshotDelayed, PanelClient } from "./client";
     import { EditorialDeck } from "./editorial/EditorialDeck";
@@ -14,16 +16,22 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
       readonly placeholderWarnings: readonly string[];
     }
 
-    function useRoute(): [Route, (route: Route) => void] {
+    function useRoute(): Route {
       const [route, setRoute] = useState(() => parseRoute(window.location.hash));
       useEffect(() => {
         const changed = (): void => setRoute(parseRoute(window.location.hash));
+        // 历史记录同时改变主体查询参数和片段时，浏览器可能只触发 popstate。
         window.addEventListener("hashchange", changed);
-        return () => window.removeEventListener("hashchange", changed);
+        window.addEventListener("popstate", changed);
+        return () => {
+          window.removeEventListener("hashchange", changed);
+          window.removeEventListener("popstate", changed);
+        };
       }, []);
-      return [route, (next) => { window.location.hash = routeHref(next); }];
+      return route;
     }
 
+    /** 按主体切换客户端，维护可见页面所需的快照与角色信息。 */
     export function App({
       client: initialClient,
       subjects = [],
@@ -37,7 +45,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
     }): ReactElement {
       const [activeClient, setActiveClient] = useState<PanelClient>(initialClient);
       const state = useSyncExternalStore(activeClient.subscribe, activeClient.getState);
-      const [route] = useRoute();
+      const route = useRoute();
 
       const normalizedInfos: readonly SubjectSummary[] =
         subjectInfos.length > 0
@@ -54,17 +62,31 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
       const [dark, setDark] = useState<boolean>(() => {
         try { return window.localStorage.getItem("purrcept.ui.dark") === "1"; } catch { return false; }
       });
-      const [reduceMotion, setReduceMotion] = useState<boolean>(() => {
-        try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch { return false; }
-      });
+      const [reduceMotion, setReduceMotion] = useState(() =>
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+      useEffect(() => {
+        const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+        const syncMotion = (): void => setReduceMotion(query.matches);
+        query.addEventListener("change", syncMotion);
+        return () => query.removeEventListener("change", syncMotion);
+      }, []);
 
       const toggleDark = useCallback((): void => {
-        setDark((prev) => {
-          const next = !prev;
-          try { window.localStorage.setItem("purrcept.ui.dark", next ? "1" : "0"); } catch {}
-          return next;
-        });
-      }, []);
+        const next = !dark;
+        try {
+          window.localStorage.setItem("purrcept.ui.dark", next ? "1" : "0");
+        } catch {
+          // 隐私模式下仍允许本次会话切换配色。
+        }
+
+        if (reduceMotion || !document.startViewTransition) {
+          setDark(next);
+          return;
+        }
+        // 在浏览器采集新画面前同步提交配色，避免揭开动画中出现两套主题混色。
+        document.startViewTransition(() => flushSync(() => setDark(next)));
+      }, [dark, reduceMotion]);
 
       const toggleReduceMotion = useCallback((): void => { setReduceMotion((prev) => !prev); }, []);
 
@@ -88,6 +110,19 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
           window.location.assign(url);
         }
       }, [createClient, normalizedInfos]);
+
+      useEffect(() => {
+        if (!createClient || normalizedInfos.length < 2) return;
+        // 前进和后退可能同时恢复旧的查询参数与页面，切换客户端后才能向该主体提交控制。
+        const followHistory = (): void => {
+          const requested = new URL(window.location.href).searchParams.get("subject") ?? initialClient.subjectId;
+          if (requested && requested !== currentSubjectId && normalizedInfos.some((info) => info.subjectId === requested)) {
+            switchSubject(requested);
+          }
+        };
+        window.addEventListener("popstate", followHistory);
+        return () => window.removeEventListener("popstate", followHistory);
+      }, [createClient, currentSubjectId, initialClient, normalizedInfos, switchSubject]);
 
       useEffect(() => {
         void activeClient.refresh();
@@ -140,7 +175,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
         agent = {
           state: failed ? "failed" : "waiting-external",
           headline: failed ? "启动失败" : "Engine 正在启动",
-          detail: failed ? "请查看终端日志或前往「06 设置」检查配置。" : "配置与设备准备完成后即可接收新的工作。",
+          detail: failed ? "请查看终端日志或前往「设置」检查配置。" : "配置与设备准备完成后即可接收新的工作。",
           focus: null,
         };
       }
@@ -168,4 +203,3 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
         />
       );
     }
-    

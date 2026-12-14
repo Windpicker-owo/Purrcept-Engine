@@ -1,14 +1,23 @@
 /**
      * 3D 活猫头 React 组件（按需 rAF 自动休眠、6 款同源变体、拖拽与点击互动）
      */
-    import { useEffect, useRef, type PointerEvent as ReactPointerEvent, type ReactElement } from "react";
+    import { useEffect, useImperativeHandle, useRef, type PointerEvent as ReactPointerEvent, type ReactElement, type Ref } from "react";
     import { VolumetricCatEngine, type CatMood, type CatRenderFrame, type HostPose, type MascotVariant } from "./engine";
 
+    /** 页面只触发表情反馈，姿态与动画帧仍由同一个猫头实例维护。 */
+    export interface CatReactions {
+      /** 轻推头部和耳朵，响应列表与筛选操作。 */
+      nudge: (dx: number, dy: number, roll: number) => void;
+      /** 沿主体切换方向转身，保存成功时默认向右。 */
+      spin: (direction?: number) => void;
+    }
+
     export interface CatHeadProps {
+      ref?: Ref<CatReactions>;
       variant: MascotVariant;
       mood: CatMood;
       pose?: HostPose | null;
-      size?: number;
+      size?: number | "100%";
       cutoutWidth?: number;
       cutoutColor?: string;
       interactive?: boolean;
@@ -21,7 +30,9 @@
       ariaLabel?: string;
     }
 
+    /** 保持同一份投影与拖拽状态，在姿态变化或用户互动时唤醒渲染。 */
     export function CatHead({
+      ref,
       variant, mood, pose = null, size = 180, cutoutWidth = 0, cutoutColor = "var(--ed-ground)",
       interactive = true, trackPointer = true, reduceMotion = false, spinSignal = 0,
       gazeOverride = null, onSleepChange, className = "", ariaLabel = "Purrcept 3D 活猫头",
@@ -48,6 +59,17 @@
       const wakeRef = useRef<() => void>(() => {});
       const cutoutWidthRef = useRef(cutoutWidth);
       cutoutWidthRef.current = cutoutWidth;
+
+      useImperativeHandle(ref, () => ({
+        nudge(dx, dy, roll) {
+          engineRef.current!.nudge(dx, dy, Math.abs(roll) + 1.2);
+          wakeRef.current();
+        },
+        spin(direction = 1) {
+          engineRef.current!.triggerSpin(direction);
+          wakeRef.current();
+        },
+      }), []);
 
       const paintFrame = (frame: CatRenderFrame): void => {
         if (rootGRef.current) rootGRef.current.setAttribute("transform", `translate(${frame.tx.toFixed(2)} ${frame.ty.toFixed(2)})`);
@@ -91,29 +113,51 @@
       useEffect(() => {
         const engine = engineRef.current!;
         let rafId: number | null = null, lastTs = performance.now(), lastWake = performance.now(), sleeping = false;
+        let blinkTimer = 0;
         const setSleeping = (next: boolean): void => { if (sleeping !== next) { sleeping = next; onSleepChange?.(next); } };
         const tick = (now: number): void => {
           rafId = null;
           const dt = Math.min((now - lastTs) / 1000, 0.06); lastTs = now;
           engine.step(dt);
           paintFrame(engine.computeFrame(cutoutWidthRef.current));
-          if (engine.isActive() || now - lastWake < 1450) rafId = window.requestAnimationFrame(tick);
-          else setSleeping(true);
+          if (!engine.reduceMotion && (engine.isActive() || now - lastWake < 1450)) rafId = window.requestAnimationFrame(tick);
+          else {
+            setSleeping(true);
+            // 空闲时只安排下一次眨眼，停留在后台或减少动态时不再唤醒。
+            if (!engine.reduceMotion && !document.hidden) {
+              blinkTimer = window.setTimeout(() => {
+                if (document.hidden || engine.reduceMotion) return;
+                engine.blinkOnce();
+                wake();
+              }, 3200 + 1400 * Math.sin(engine.time) ** 2);
+            }
+          }
         };
         const wake = (): void => {
+          window.clearTimeout(blinkTimer);
           lastWake = performance.now(); setSleeping(false);
           if (rafId === null) { lastTs = performance.now(); rafId = window.requestAnimationFrame(tick); }
         };
         wakeRef.current = wake;
         paintFrame(engine.computeFrame(cutoutWidthRef.current));
         wake();
-        return () => { if (rafId !== null) window.cancelAnimationFrame(rafId); };
+        document.addEventListener("visibilitychange", wake);
+        return () => {
+          window.clearTimeout(blinkTimer);
+          document.removeEventListener("visibilitychange", wake);
+          if (rafId !== null) window.cancelAnimationFrame(rafId);
+        };
       }, [onSleepChange]);
 
       useEffect(() => { const e = engineRef.current!; e.setVariant(variant); e.nudge(0.28, -0.12, 1.8); wakeRef.current(); }, [variant]);
-      useEffect(() => { engineRef.current!.setMood(mood); wakeRef.current(); }, [mood]);
-      useEffect(() => { engineRef.current!.setHostPose(pose); wakeRef.current(); }, [pose]);
-      useEffect(() => { engineRef.current!.setReduceMotion(reduceMotion); wakeRef.current(); }, [reduceMotion]);
+      useEffect(() => {
+        const engine = engineRef.current!;
+        engine.setReduceMotion(reduceMotion);
+        if (reduceMotion) engine.setPointer(0, 0, false);
+        engine.setMood(mood, reduceMotion);
+        engine.setHostPose(pose);
+        wakeRef.current();
+      }, [mood, pose, reduceMotion]);
       useEffect(() => { if (spinSignal > 0) { engineRef.current!.triggerSpin(1, 1); wakeRef.current(); } }, [spinSignal]);
       useEffect(() => {
         const e = engineRef.current!;
@@ -133,8 +177,17 @@
           engineRef.current!.setPointer(nx * 0.72, ny * 0.58, true);
           wakeRef.current();
         };
+        const reset = (): void => {
+          if (gazeOverride) return;
+          engineRef.current!.setPointer(0, 0, false);
+          wakeRef.current();
+        };
         window.addEventListener("pointermove", onMove, { passive: true });
-        return () => window.removeEventListener("pointermove", onMove);
+        document.addEventListener("pointerleave", reset);
+        return () => {
+          window.removeEventListener("pointermove", onMove);
+          document.removeEventListener("pointerleave", reset);
+        };
       }, [trackPointer, reduceMotion, gazeOverride]);
 
       const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>): void => {
@@ -188,4 +241,3 @@
         </div>
       );
     }
-    

@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
+/** 按行动、轮次或调用浏览审查材料，待处理入口也沿用宿主提供的目标和路由。 */
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
     import type { PanelClient, PanelState } from "../client";
     import { reviewTarget, type Action, type Review, type ReviewItem } from "../contracts";
     import type { AttentionItem } from "../model/attention";
     import { ActionNodeCard, type ActionCardData } from "./ActionNodeCard";
     import { formatDateTime, formatHHMM } from "./spreads";
 
-    export interface TraceSummaryCounts {
-      total: number;
-      issues: number;
-      attention: number;
-    }
+    import { routeHref, type Route } from "../model/routes";
+    import { submitAndCheck, targetReason } from "../model/controls";
+    import { mark } from "../semantics";
 
     function actionDuration(a: Action): string {
       if (a.finished_at === null) return "运行中";
@@ -40,29 +39,32 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
       };
     }
 
+    /** 按行动、轮次或调用浏览审查材料。 */
     export function SpreadTrace({
       client,
       state,
       attention,
       active,
-      initialActionId,
+      route,
       onNudge,
       onCheer,
-      onCountsChange,
     }: {
       client: PanelClient;
       state: PanelState;
       attention: readonly AttentionItem[];
       active: boolean;
-      initialActionId: string | null;
+      route: Route;
       onNudge: (dx: number, dy: number, roll: number) => void;
       onCheer: () => void;
-      onCountsChange?: (counts: TraceSummaryCounts) => void;
     }): ReactElement {
+      const initialActionId = route.page === "timeline" || route.page === "reviews" ? route.id : null;
       const [filter, setFilter] = useState<"all" | "issues" | "attention">("all");
       const [kind, setKind] = useState<"action" | "turn" | "call">("action");
       const [remoteItems, setRemoteItems] = useState<ReviewItem[]>([]);
       const [nextCursor, setNextCursor] = useState<string | null>(null);
+      const listVersion = useRef(0);
+      const detailVersion = useRef(0);
+      const [listError, setListError] = useState<string | null>(null);
       const [loadingList, setLoadingList] = useState(false);
       const [selectedId, setSelectedId] = useState<string>(initialActionId ?? "");
       const [detail, setDetail] = useState<Review | null>(null);
@@ -80,15 +82,18 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
       const loadTargets = useCallback(
         async (cursor: string | null = null, append = false): Promise<void> => {
           if (!state.online) return;
+          const version = ++listVersion.current;
           setLoadingList(true);
+          setListError(null);
           try {
             const res = await client.reviewTargets(kind, cursor);
+            if (version !== listVersion.current) return;
             setRemoteItems((prev) => (append ? [...prev, ...res.items] : res.items));
             setNextCursor(res.next_cursor);
-          } catch {
-            // fallback gracefully
+          } catch (error) {
+            if (version === listVersion.current) setListError(error instanceof Error ? error.message : String(error));
           } finally {
-            setLoadingList(false);
+            if (version === listVersion.current) setLoadingList(false);
           }
         },
         [client, kind, state.online],
@@ -96,20 +101,27 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
       useEffect(() => {
         setRemoteItems([]);
-        setSelectedId("");
-        setDetail(null);
-      }, [client]);
+        setNextCursor(null);
+        setListError(null);
+      }, [kind]);
 
       useEffect(() => {
-        if (active && state.online) void loadTargets(null, false);
+        if (active && state.online) void loadTargets();
+        return () => { listVersion.current++; };
       }, [active, state.online, kind, loadTargets]);
 
       useEffect(() => {
-        if (initialActionId) {
-          setSelectedId(initialActionId);
+        if (!active) return;
+        if (route.page === "attention" || route.page === "activities" || initialActionId?.startsWith("control:")) {
+          setFilter("attention");
+        } else {
           setFilter("all");
+          if (initialActionId) {
+            setKind(initialActionId.startsWith("turn:") ? "turn" : initialActionId.startsWith("call:") ? "call" : "action");
+            setSelectedId(initialActionId);
+          }
         }
-      }, [initialActionId]);
+      }, [active, route.page, initialActionId]);
 
       interface UnifiedTraceRow {
         id: string;
@@ -133,7 +145,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
               reviewId: a.action_id,
               kind: "action",
               title: actionTitle(a),
-              source: "play_action",
+              source: "行动",
               state: a.state,
               time: formatHHMM(a.created_at),
               dur: actionDuration(a),
@@ -143,6 +155,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
           }
         }
         for (const item of remoteItems) {
+          if (item.target_kind !== kind) continue;
           const rid = item.target_kind === "action" ? item.target_id : `${item.target_kind}:${item.target_id}`;
           if (!map.has(rid)) {
             map.set(rid, {
@@ -150,7 +163,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
               reviewId: rid,
               kind: item.target_kind,
               title: item.label || item.target_id,
-              source: item.target_kind === "turn" ? "思考轮次" : item.target_kind === "call" ? "单步调用" : "play_action",
+              source: item.target_kind === "turn" ? "思考轮次" : item.target_kind === "call" ? "单步调用" : "行动",
               state: item.state,
               time: formatHHMM(item.created_at),
               dur: "",
@@ -161,11 +174,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         return Array.from(map.values());
       }, [kind, remoteItems, snapshotActions]);
 
-      const issueRows = useMemo(() => rows.filter((r) => r.state !== "completed" && r.state !== "confirmed"), [rows]);
-
-      useEffect(() => {
-        onCountsChange?.({ total: rows.length, issues: issueRows.length, attention: attention.length });
-      }, [attention.length, issueRows.length, onCountsChange, rows.length]);
+      const issueRows = useMemo(() => rows.filter((r) => ["failed", "unknown", "interrupted", "timed_out", "cancelled"].includes(r.state) || r.beads.includes("unknown")), [rows]);
 
       const filteredRows = filter === "issues" ? issueRows : rows;
 
@@ -179,91 +188,107 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         async (rid: string): Promise<void> => {
           if (!rid || !state.online) return;
           setLoadingDetail(true);
+          const version = ++detailVersion.current;
           setDetailError(null);
-          setSubmitMsg(null);
           try {
             const res = await client.review(rid);
-            setDetail(res);
+            if (version === detailVersion.current) setDetail(res);
           } catch (err) {
+            if (version !== detailVersion.current) return;
             setDetail(null);
             setDetailError(err instanceof Error ? err.message : String(err));
           } finally {
-            setLoadingDetail(false);
+            if (version === detailVersion.current) setLoadingDetail(false);
           }
         },
         [client, state.online],
       );
 
-      useEffect(() => {
-        if (active && filter !== "attention" && selectedId && state.online) void loadDetail(selectedId);
-      }, [active, filter, loadDetail, selectedId, state.online]);
-
       const selectedRow = filteredRows.find((r) => r.reviewId === selectedId);
+      const reviewId = filter !== "attention" ? selectedRow?.reviewId : undefined;
+      useEffect(() => {
+        setDetail(null);
+        setRating(null);
+        setComment("");
+        setDetailError(null);
+        setSubmitMsg(null);
+      }, [reviewId]);
+
+      useEffect(() => {
+        // 选中项改变后，较慢的旧回执不能再替换材料或参与新评价。
+        if (active && reviewId && state.online) void loadDetail(reviewId);
+        return () => { detailVersion.current++; };
+      }, [active, loadDetail, reviewId, state.online, selectedRow?.state]);
+
+      const reviewBlocked = loadingDetail || !detail || detailError !== null ||
+        ["running", "started", "prepared"].includes(detail.target.state) ||
+        !!targetReason(state, reviewTarget(selectedId), "review");
 
       const handleSubmitReview = async (): Promise<void> => {
-        if (!detail || !rating || submitting || !state.online) return;
+        if (!detail || !rating || submitting || reviewBlocked) return;
+        const version = detailVersion.current;
         setSubmitting(true);
         setSubmitMsg(null);
         try {
-          await client.submit(
+          const finished = await submitAndCheck(client,
             reviewTarget(selectedId),
             "review",
             detail.revision,
             { rating, comment: comment.trim() },
             `行为评价：${rating === "good" ? "夸一下" : "再改改"}`,
           );
-          setSubmitMsg("人工评价已提交至本机引擎。");
+          if (version !== detailVersion.current) return;
+          if (!finished) {
+            setSubmitMsg("已提交，正在等待评价回执。");
+            return;
+          }
+          setSubmitMsg("评价已保存。");
+          setRating(null);
           setComment("");
           if (rating === "good") onCheer();
           else onNudge(-0.45, 0.2, -1.6);
           void loadDetail(selectedId);
         } catch (err) {
-          setSubmitMsg(err instanceof Error ? err.message : String(err));
+          if (version === detailVersion.current) setSubmitMsg(err instanceof Error ? err.message : String(err));
         } finally {
           setSubmitting(false);
         }
       };
 
-      const whisper = useMemo(() => {
-        if (filter === "attention") {
-          return attention.length > 0 ? `当前有 ${attention.length} 项待处理事项，点右边可直接查看详情。` : "全部事项清清爽爽，没有卡住或待确认的条目喵。";
-        }
-        if (!selectedRow) return "眯眼盯着右边每步回执——点击任意行动链路复盘或审查。";
-        if (selectedRow.state === "unknown") return "咦，这轮有超时未知状态——先核对事实再决定要不要重跑。";
-        if (selectedRow.state === "failed") return "这步踩到报错啦，点开节点看看原始回执和源码。";
-        return "这条链路已落盘，右边可以展开每步参数、看原始刺激或留人工审查评价。";
-      }, [attention.length, filter, selectedRow]);
-
       return (
-        <section className="spread poster-trace" data-index="1" aria-label="轨迹与审查">
-          <div className="poster-bg-num" aria-hidden="true">02</div>
+        <section inert={!active} className="spread poster-trace" data-index="1" aria-label="轨迹与审查">
+
           <div className="spread-frame dense-spread">
             <div className="dense-trace-grid">
               <aside className="poster-hero-col left-aligned dense-rail">
                 <div className="poster-cat-stack compact-stack">
-                  <div className="cat-anchor" id="slotCat1" style={{ width: 204, height: 204 }} />
+                  <div className="cat-anchor" id="slotCat1" />
                   <h2 className="poster-word dense-word">轨迹</h2>
                 </div>
-                <p className="poster-whisper compact-whisper">{whisper}</p>
 
                 <div className={`activity-mini-strip${runningActivities.length > 0 ? " running" : ""}`}>
                   <i className="act-banner-dot" />
                   <span className="act-mini-text">
                     {runningActivities.length > 0
-                      ? `${runningActivities[0]!.definition} · ${runningActivities.length} 个活动进行中`
-                      : `后台空闲 · ${activities.length} 活动 · ${attention.length} 待处理`}
+                      ? `${runningActivities.length} 个活动 · ${mark(runningActivities[0]!.state).label}`
+                      : `共 ${activities.length} 个活动`}
                   </span>
-                  <button type="button" className="tiny-link-btn" onClick={() => { void loadTargets(null, false); onNudge(0.2, -0.1, 1.0); }}>刷新</button>
+                  <button type="button" className="tiny-link-btn" disabled={!state.online || loadingList} onClick={() => {
+                    void client.refresh();
+                    void loadTargets();
+                    if (reviewId) void loadDetail(reviewId);
+                    onNudge(0.2, -0.1, 1.0);
+                  }}>刷新</button>
                 </div>
 
                 <div className="ws-filters dense-filters">
-                  <button type="button" className={`seg-chip${filter === "all" ? " active" : ""}`} onClick={() => { setFilter("all"); onNudge(0.18, 0.04, 0.9); }}>
+                  <button type="button" aria-pressed={filter === "all"} className={`seg-chip${filter === "all" ? " active" : ""}`} onClick={() => { setFilter("all"); onNudge(0.18, 0.04, 0.9); }}>
                     全部 <span className="mono f-cnt">{rows.length}</span>
                   </button>
-                  <button type="button" className={`seg-chip${filter === "issues" ? " active" : ""}`} onClick={() => { setFilter("issues"); onNudge(-0.18, 0.06, -0.9); }}>
+                  <button type="button" aria-pressed={filter === "issues"} className={`seg-chip${filter === "issues" ? " active" : ""}`} onClick={() => { setFilter("issues"); onNudge(-0.18, 0.06, -0.9); }}>
                     异常 <span className="mono f-cnt">{issueRows.length}</span>
                   </button>
-                  <button type="button" className={`seg-chip${filter === "attention" ? " active" : ""}`} onClick={() => { setFilter("attention"); onNudge(0.24, 0.06, 1.1); }}>
+                  <button type="button" aria-pressed={filter === "attention"} className={`seg-chip${filter === "attention" ? " active" : ""}`} onClick={() => { setFilter("attention"); onNudge(0.24, 0.06, 1.1); }}>
                     待处理 <span className="mono f-cnt">{attention.length}</span>
                   </button>
                 </div>
@@ -271,39 +296,40 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                 {filter !== "attention" ? (
                   <div className="ws-filters dense-filters">
                     {(["action", "turn", "call"] as const).map((k) => (
-                      <button key={k} type="button" className={`seg-chip${kind === k ? " active" : ""}`} onClick={() => setKind(k)}>
+                      <button key={k} type="button" aria-pressed={kind === k} className={`seg-chip${kind === k ? " active" : ""}`} onClick={() => setKind(k)}>
                         {k === "action" ? "行动" : k === "turn" ? "轮次" : "单步调用"}
                       </button>
                     ))}
                   </div>
                 ) : null}
 
+                {listError && filter !== "attention" && <div role="alert" className="inline-error">历史记录读取失败，{listError}</div>}
                 <div className="trace-list dense-list" data-inner-scroll="true">
                   {filter === "attention" ? (
                     attention.length === 0 ? (
                       <div className="td-input-box">当前没有需要人工介入的异常、未知回执或待核对活动。</div>
                     ) : (
                       attention.map((item) => (
-                        <div key={item.id} className="trace-item selected">
+                        <a key={item.id} href={routeHref(item.route)} className="trace-item">
                           <div className="trace-item-top">
-                            <span className="trace-src-pill">{item.needsUser ? "需你核对" : item.state}</span>
+                            <span className="trace-src-pill">{item.needsUser ? "需你核对" : "等待处理"}</span>
                             <span className="trace-rev-tag bad">待处理</span>
                           </div>
                           <div className="trace-item-title">{item.title}</div>
-                          <div className="trace-item-foot"><span>{item.impact}</span></div>
-                        </div>
+                          <div className="trace-item-foot"><span>{item.next}</span></div>
+                        </a>
                       ))
                     )
                   ) : filteredRows.length === 0 ? (
-                    <div className="td-input-box">{loadingList ? "正在读取真实执行轨迹…" : "当前筛选下还没有记录。"}</div>
+                    <div className="td-input-box">{loadingList ? "正在读取行动轨迹…" : "当前筛选下还没有记录。"}</div>
                   ) : (
                     <>
                       {filteredRows.map((row) => (
-                        <button key={row.reviewId} type="button" className={`trace-item${row.reviewId === selectedId ? " selected" : ""}`} onClick={() => { setSelectedId(row.reviewId); onNudge(0.28, 0.08, 1.4); }}>
+                        <button key={row.reviewId} type="button" aria-pressed={selectedId === row.reviewId} className={`trace-item${row.reviewId === selectedId ? " selected" : ""}`} onClick={() => { setSelectedId(row.reviewId); onNudge(0.28, 0.08, 1.4); }}>
                           <div className="trace-item-top">
                             <span className="trace-src-pill">{row.source}</span>
                             <span className={`trace-rev-tag ${row.state === "completed" || row.state === "confirmed" ? "good" : row.state === "failed" || row.state === "unknown" ? "bad" : "pending"}`}>
-                              {row.state === "completed" || row.state === "confirmed" ? "已确认" : row.state === "failed" ? "失败" : row.state === "unknown" ? "未知" : row.state}
+                              {mark(row.state).label}
                             </span>
                           </div>
                           <div className="trace-item-title">{row.title}</div>
@@ -327,39 +353,39 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                 </div>
               </aside>
 
-              <div className="trace-workbench" data-inner-scroll="true">
+              <div key={reviewId ?? filter} className="trace-workbench" data-inner-scroll="true">
                 {filter === "attention" ? (
                   <div className="tw-graph-zone">
                     <div className="tw-head">
                       <div>
-                        <div className="tw-title">待处理与后台活动总览</div>
-                        <div className="tw-meta-row mono"><span>{attention.length} 项待处理</span><span>·</span><span>{activities.length} 个局部活动</span></div>
+                        <div className="tw-title">待处理与后台活动</div>
+                        <div className="tw-meta-row mono"><span>{attention.length} 项待处理</span><span>·</span><span>{activities.length} 个活动</span></div>
                       </div>
                     </div>
-                    {attention.length === 0 && activities.length === 0 ? <div className="empty-whisper">全部运行平滑，没有挂起、失败或待核对的局部活动。</div> : null}
+                    {attention.length === 0 && activities.length === 0 ? <div className="empty-whisper">暂无待处理事项或后台活动。</div> : null}
                     {attention.map((item) => (
                       <div key={item.id} className="tw-trigger-strip">
-                        <span className="tw-trigger-lbl">{item.needsUser ? "需你核对" : item.state}</span>
+                        <span className="tw-trigger-lbl">{item.needsUser ? "需你核对" : "等待处理"}</span>
                         <span><strong>{item.title}</strong> — {item.impact}</span>
                       </div>
                     ))}
                     {activities.length > 0 ? (
                       <>
-                        <div className="td-section-label">局部活动（me.activity）</div>
+                        <div className="td-section-label">后台活动</div>
                         {activities.map((act) => (
                           <div key={act.activity_id} className="rv-history-item">
                             <div>
                               <strong>{act.definition}</strong> · {act.goal}
                               <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>{act.activity_id} · {act.state} · 剩余 {Math.round(act.remaining_seconds)}s</div>
                             </div>
-                            <span className="trace-rev-tag pending">{act.state}</span>
+                            <span className="trace-rev-tag pending">{mark(act.state).label}</span>
                           </div>
                         ))}
                       </>
                     ) : null}
                   </div>
                 ) : !selectedRow ? (
-                  <div className="empty-whisper">选中左侧任意一条行动、轮次或单步调用，即可在这里展开完整触发刺激、Git 执行节点图、原始脚本与人工审查面板。</div>
+                  <div className="empty-whisper">选择一条记录查看执行详情。</div>
                 ) : (
                   <>
                     <div className="tw-head">
@@ -370,7 +396,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                           {selectedRow.dur ? (<><span>·</span><span>{selectedRow.dur}</span></>) : null}
                         </div>
                       </div>
-                      <span className={`tw-badge ${selectedRow.state === "completed" || selectedRow.state === "confirmed" ? "completed" : selectedRow.state === "unknown" ? "unknown" : "partial"}`}>{selectedRow.state}</span>
+                      <span className={`tw-badge ${selectedRow.state === "completed" || selectedRow.state === "confirmed" ? "completed" : selectedRow.state === "unknown" ? "unknown" : "partial"}`}>{mark(selectedRow.state).label}</span>
                     </div>
 
                     {detailError ? <div className="inline-error">审查材料读取失败：{detailError}</div> : null}
@@ -378,11 +404,11 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
                     {detail && detail.stimuli.length > 0 ? (
                       <div className="tw-graph-zone">
-                        <div className="td-section-label">触发刺激（{detail.stimuli.length} 条）</div>
-                        {detail.stimuli.slice(0, 6).map((st) => (
+                        <div className="td-section-label">触发消息（{detail.stimuli.length} 条）</div>
+                        {detail.stimuli.map((st) => (
                           <div key={st.input_id} className="tw-trigger-strip" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
                             <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>{st.adapter_id} · {st.display_name || "系统"} · {formatDateTime(st.occurred_at)}</div>
-                            <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{st.text.length > 420 ? `${st.text.slice(0, 420)}…` : st.text}</div>
+                            <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{st.text}</div>
                             {st.media.length > 0 ? (
                               <div className="rv-media-grid">
                                 {st.media.filter((m) => m.media_type.startsWith("image/")).slice(0, 4).map((m) => (
@@ -396,7 +422,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                     ) : null}
 
                     <div className="tw-graph-zone">
-                      <div className="td-section-label">执行节点图（点击卡片切换简略/节点图，点单步查看真实参数与回执）</div>
+                      <div className="td-section-label">执行步骤</div>
                       {detail && (detail.action || detail.actions.length > 0) ? (
                         (detail.action ? [detail.action] : detail.actions).map((ra) => (
                           <ActionNodeCard
@@ -417,24 +443,18 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                         <ActionNodeCard defaultView="graph" onInteract={() => onNudge(0.18, 0.05, 0.8)} data={toCardDataFromAction(selectedRow.action)} />
                       ) : null}
 
-                      {detail?.action?.source ? (
-                        <>
-                          <div className="td-section-label" style={{ marginTop: 6 }}>play_action 原始脚本快照</div>
-                          <pre className="tw-code-pre mono">{detail.action.source}</pre>
-                        </>
-                      ) : null}
                     </div>
 
                     {detail ? (
                       <div className="rv-feedback-card">
-                        <div className="td-section-label" style={{ margin: 0 }}>人工行为审查（source=human_feedback）</div>
+                        <div className="td-section-label" style={{ margin: 0 }}>行动评价</div>
                         <div className="rv-rating-row">
-                          <button type="button" className={`rv-rate-btn good${rating === "good" ? " active" : ""}`} onClick={() => setRating("good")}>夸一下 (good)</button>
-                          <button type="button" className={`rv-rate-btn bad${rating === "bad" ? " active" : ""}`} onClick={() => setRating("bad")}>再改改 (bad)</button>
-                          <button type="button" className="ed-btn primary" disabled={!rating || submitting || !state.online} onClick={() => void handleSubmitReview()}>{submitting ? "提交中…" : "提交人工评价"}</button>
+                          <button type="button" aria-pressed={rating === "good"} className={`rv-rate-btn good${rating === "good" ? " active" : ""}`} onClick={() => setRating("good")}>做得好</button>
+                          <button type="button" aria-pressed={rating === "bad"} className={`rv-rate-btn bad${rating === "bad" ? " active" : ""}`} onClick={() => setRating("bad")}>需改进</button>
+                          <button type="button" className="ed-btn primary" disabled={!rating || submitting || reviewBlocked} onClick={() => void handleSubmitReview()}>{submitting ? "提交中…" : "提交评价"}</button>
                         </div>
-                        <textarea className="rv-textarea" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="留一句具体原因或改进建议（可选，提交后真实交付给主脑）…" maxLength={4000} />
-                        {submitMsg ? <div className="inline-ok">{submitMsg}</div> : null}
+                        <textarea className="rv-textarea" aria-label="评价建议" disabled={submitting} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="补充原因或建议（选填）" maxLength={4000} />
+                        {submitMsg ? <div className="inline-ok" role="status">{submitMsg}</div> : null}
                         {detail.feedback.length > 0 ? (
                           <div className="rv-history-list">
                             {detail.feedback.map((fb) => (
@@ -455,4 +475,3 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
         </section>
       );
     }
-    

@@ -107,7 +107,24 @@ def admin_routes(
         if request.method == "GET":
             limit_param = request.query_params.get("limit", "40")
             limit = int(limit_param) if limit_param.isdigit() else 40
-            return _json(await host.query_chat(limit=limit))
+            feed = await host.query_chat(limit=limit)
+            # 存储投影保留所有渠道的投递事实。网页只接收明确投向控制台且已确认的正文，
+            # 不按触发本轮的输入来源判断，因为同一次行动可能同时回复多个渠道。
+            actions = feed.get("actions")
+            if isinstance(actions, list):
+                for action in actions:
+                    if not isinstance(action, dict):
+                        continue
+                    replies = action.get("replies")
+                    if isinstance(replies, list):
+                        action["replies"] = [
+                            reply
+                            for reply in replies
+                            if isinstance(reply, dict)
+                            and reply.get("channel") == "console"
+                            and reply.get("state") == "confirmed"
+                        ]
+            return _json(feed)
         try:
             body = _ChatPost.model_validate(await _read_json(request, max_bytes=32 * 1024))
         except (ActionProtocolError, ValidationError) as err:

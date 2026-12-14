@@ -9,6 +9,9 @@ export interface ChatInputItem {
   readonly input_id: string;
   readonly adapter_id: string;
   readonly conversation_id: string;
+  readonly event_kind?: string;
+  readonly minimum_wake?: boolean;
+  readonly disposition?: string | null;
   readonly display_name: string | null;
   readonly text: string;
   readonly occurred_at: string;
@@ -381,6 +384,9 @@ export function parseChatFeed(raw: unknown): ChatFeed {
         input_id: str(r.input_id, "input_id"),
         adapter_id: str(r.adapter_id, "adapter_id"),
         conversation_id: str(r.conversation_id, "conversation_id"),
+        event_kind: typeof r.event_kind === "string" ? r.event_kind : undefined,
+        minimum_wake: typeof r.minimum_wake === "boolean" ? r.minimum_wake : undefined,
+        disposition: optStr(r.disposition, "disposition"),
         display_name: optStr(r.display_name, "display_name"),
         text: str(r.text, "text"),
         occurred_at: str(r.occurred_at, "occurred_at"),
@@ -402,6 +408,7 @@ export function parseChatFeed(raw: unknown): ChatFeed {
         created_at: num(r.created_at, "created_at"),
         finished_at: r.finished_at === null ? null : num(r.finished_at, "finished_at"),
         error: previewError(r.error),
+        // 旧版宿主可能混发 QQ、语音与手机回执，切换降噪模式也不能恢复这些正文。
         replies: repliesRaw.map((rep, rIdx) => {
           const rr = record(rep, `replies[${rIdx}]`);
           return {
@@ -412,7 +419,7 @@ export function parseChatFeed(raw: unknown): ChatFeed {
             text: str(rr.text, "text"),
             truncated: bool(rr.truncated, "truncated"),
           };
-        }),
+        }).filter((reply) => reply.channel === "console" && reply.state === "confirmed"),
         calls: callsRaw.map((c, cIdx) => {
           const cr = record(c, `calls[${cIdx}]`);
           return {

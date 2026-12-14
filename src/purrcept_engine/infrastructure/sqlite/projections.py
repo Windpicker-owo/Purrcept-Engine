@@ -84,9 +84,13 @@ def chat_feed(connection: sqlite3.Connection, *, limit: int = 40) -> JsonObject:
     bounded = max(1, min(limit, 80))
     input_rows: list[tuple[object, ...]] = connection.execute(
         "SELECT i.input_id, i.adapter_id, i.conversation_id, i.display_name, i.text, "
-        "i.occurred_at, i.received_at, p.stage, p.reason "
+        # 处理结束后 stage 只表示结果。保留来源声明的唤醒信号，无需把完整上下文传给网页。
+        "i.occurred_at, i.received_at, p.stage, p.reason, i.event_kind, "
+        "(json_extract(i.context_json, '$.minimum_wake') OR "
+        "json_extract(i.context_json, '$.interrupt_generation') OR "
+        "json_extract(i.context_json, '$.speech_started')), peer.disposition "
         "FROM inputs i LEFT JOIN input_processing p USING(input_id) "
-        "WHERE i.adapter_id != 'subject.idle' "
+        "LEFT JOIN peer_inputs peer USING(input_id) "
         "ORDER BY i.rowid DESC LIMIT ?",
         (bounded,),
     ).fetchall()
@@ -115,6 +119,9 @@ def chat_feed(connection: sqlite3.Connection, *, limit: int = 40) -> JsonObject:
             "received_at": as_text(row[6]),
             "stage": as_opt_text(row[7]) or "unknown",
             "reason": as_opt_text(row[8]),
+            "event_kind": as_text(row[9]),
+            "minimum_wake": row[10] == 1,
+            "disposition": as_opt_text(row[11]),
             "turn_id": turn_by_input.get(as_text(row[0])),
         }
         for row in input_rows

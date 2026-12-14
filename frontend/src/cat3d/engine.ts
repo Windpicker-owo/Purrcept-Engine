@@ -15,7 +15,7 @@
       | "done"
       | "resting";
 
-    export type EyeKey = "calm" | "focused" | "happy" | "sleep" | "curious" | "inspect" | "shy";
+    export type EyeKey = "calm" | "focused" | "happy" | "sleep" | "curious" | "inspect" | "shy" | "pensive";
 
     export interface VariantMeta {
       readonly id: MascotVariant;
@@ -316,7 +316,8 @@
       sleep: [makeSleepArcEye(10.8, 4.2, 3.6), makeSleepArcEye(10.8, 4.2, 3.6)],
       curious: [makeCapsuleEye(9.6, 13.8, 0.03, 0.02), makeCapsuleEye(9.6, 13.8, 0.03, 0.02)],
       inspect: [makeSquintEye(9.6, 8.2, 1), makeSquintEye(9.6, 8.2, -1)],
-      shy: [makeCapsuleEye(8.0, 10.6, 0.08, 0.03), makeCapsuleEye(8.0, 10.6, 0.08, 0.03)],
+      shy: [makeSquintEye(8.8, 7.4, -1.3), makeSquintEye(8.8, 7.4, 1.3)],
+      pensive: [makeSquintEye(9.8, 5.7, -1.3), makeSquintEye(9.8, 7.2, 0.65)],
     };
     const MOOD_EYE: Record<CatMood, EyeKey> = {
       idle: "calm", thinking: "focused", humming: "happy", loading: "focused",
@@ -395,6 +396,12 @@
         this.squash.v += 1.9; this.ty.v -= 22; this.earBack.v += 2.2;
       }
       poke(): void { this.triggerSpin(1, 1); }
+      /** 休眠后沿用运动中的眨眼曲线，无需持续计算空闲帧。 */
+      blinkOnce(): void {
+        if (!this.reduceMotion && this.eyeToKey !== "sleep" && this.eyeToKey !== "happy") {
+          this.blinkPhase = 0;
+        }
+      }
       private currentEyePolys(): [EyePoly, EyePoly] {
         const t = smoothstep(this.eyeMorph.x), to = EYE_SHAPES[this.eyeToKey];
         if (t >= 0.999) return to;
@@ -429,7 +436,7 @@
               if (this.blinkPhase >= 1) { this.blinkPhase = -1; this.blink.t = 1; this.nextBlinkAt = this.time + 3.2 + ((this.time * 1.73) % 2.6); }
               else this.blink.t = 1 - Math.sin(this.blinkPhase * Math.PI) * 0.94;
             } else if (this.time >= this.nextBlinkAt) this.blinkPhase = 0;
-          } else this.blink.t = 1;
+          } else { this.blinkPhase = -1; this.blink.t = 1; }
 
           const hp = this.hostPose;
           let tYaw = 0, tPitch = 0, tRoll = 0, tTy = 0, tGazeX = 0, tGazeY = 0;
@@ -446,7 +453,11 @@
             tRoll = (hp?.roll ?? 0) + this.pointer.sx * 0.08 * ps;
             tGazeX = (hp?.gazeX ?? 0) + this.pointer.sx * 0.42 * ps;
             tGazeY = (hp?.gazeY ?? 0) + this.pointer.sy * 0.32 * ps;
-            tEarL = hp?.earL ?? 0.12; tEarR = hp?.earR ?? 0.12; tEarBack = hp?.earBack ?? 0; tEarSplay = hp?.earSplay ?? 0;
+            // 耳朵先于头部偏向关注点，页面保留各自的耳位基线。
+            tEarL = (hp?.earL ?? 0.12) - (this.pointer.sx * 0.28 + this.pointer.sy * 0.2) * ps;
+            tEarR = (hp?.earR ?? 0.12) + (this.pointer.sx * 0.28 - this.pointer.sy * 0.2) * ps;
+            tEarBack = hp?.earBack ?? 0;
+            tEarSplay = hp?.earSplay ?? 0;
           }
           this.yaw.t = tYaw; this.pitch.t = tPitch; this.roll.t = tRoll; this.ty.t = tTy; this.squash.t = 1;
           this.gazeX.t = clamp(tGazeX, -0.65, 0.65); this.gazeY.t = clamp(tGazeY, -0.55, 0.55);
@@ -485,7 +496,8 @@
         }) as [EyeFrame, EyeFrame];
         const blushAmt = clamp(this.blush.x, 0, 1);
         const blushes: BlushFrame[] = blushAmt > 0.01 ? [0, 1].map((side) => {
-          const sign = side === 0 ? -1 : 1, lon = sign * 0.54 + gLon * 0.35, lat = 0.31 + gLat * 0.25;
+          // 腮红随面颊投影，低头读日记时也给眼睛留出独立的轮廓。
+          const sign = side === 0 ? -1 : 1, lon = sign * 0.55 + gLon * 0.25, lat = 0.46 + gLat * 0.35;
           const clat = Math.cos(lat), slat = Math.sin(lat), clon = Math.cos(lon), slon = Math.sin(lon);
           const ux = clat * slon, uy = slat, uz = clat * clon;
           const pR = applyMat(m, ux * Rx, 8 + uy * Ry, uz * Rz), nR = applyMat(m, ux, uy, uz);
@@ -520,4 +532,3 @@
         return { tx: this.tx.x, ty: this.ty.x, silPath, eyes, blushes, thinkDots, ribbons, cutoutWidth };
       }
     }
-    

@@ -1,4 +1,6 @@
+/** 对话与轨迹共用同一份行动回执，折叠状态只影响当前卡片。 */
 import { useState, type ReactElement } from "react";
+    import { mark } from "../semantics";
     import { formatCallParts } from "./spreads";
 
     export interface NodeCallItem {
@@ -34,7 +36,7 @@ import { useState, type ReactElement } from "react";
         case "prepared":
           return "执行中";
         default:
-          return state;
+          return mark(state).label;
       }
     }
 
@@ -61,11 +63,12 @@ import { useState, type ReactElement } from "react";
             .join(", ");
         }
       } catch {
-        // plain text
+        // 部分插件提供纯文本参数，保留原文摘要。
       }
       return trimmed.length > 72 ? `${trimmed.slice(0, 72)}…` : trimmed;
     }
 
+    /** 在紧凑摘要与逐步回执间切换，提供键盘可达的源码和明细入口。 */
     export function ActionNodeCard({
       data,
       defaultView = "compact",
@@ -115,19 +118,20 @@ import { useState, type ReactElement } from "react";
                   <path d="M4 5.2v5.6M5.6 12.2c2.8 0 4.8-1.4 5.6-2.8" />
                 </svg>
               </span>
-              <span className="ac-label">play_action</span>
+              <span className="ac-label">行动</span>
               <span className="ac-id mono">{data.actionId.slice(0, 10)}</span>
               <span className={`ac-overall ${overallCls}`}>{stateLabel(data.state)}</span>
               {data.dur ? <span className="ac-dur mono">{data.dur}</span> : null}
             </div>
             <div className="ac-actions">
-              <span className="ac-hint-tag mono">
-                {calls.length} 步 · {view === "compact" ? "展开节点图" : "收起"}
-              </span>
+              <button type="button" className="ac-hint-tag" aria-expanded={view === "graph"} onClick={toggleView}>
+                {calls.length} 步 · {view === "compact" ? "展开" : "收起"}
+              </button>
               {data.code ? (
                 <button
                   type="button"
                   className="ac-btn"
+                  aria-expanded={showCode}
                   onClick={(e) => {
                     e.stopPropagation();
                     setShowCode((v) => !v);
@@ -192,6 +196,7 @@ import { useState, type ReactElement } from "react";
                           <button
                             type="button"
                             className="git-sig-btn"
+                            aria-expanded={isOpen}
                             onClick={(e) => {
                               e.stopPropagation();
                               setOpenCallId(isOpen ? null : c.callId);
@@ -228,9 +233,9 @@ import { useState, type ReactElement } from "react";
           {showCode && data.code ? (
             <div className="ac-code-drawer">
               <pre className="tw-code-pre mono">{data.code}</pre>
+              {data.output && <pre className="tw-code-pre mono">{data.output}</pre>}
             </div>
           ) : null}
         </div>
       );
     }
-    
