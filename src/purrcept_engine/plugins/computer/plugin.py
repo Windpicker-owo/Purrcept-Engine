@@ -1,4 +1,4 @@
-"""电脑纯配置与八项稳定模型能力，真实驱动只由显式connect创建。
+"""电脑纯配置与连接、感知、文本文件及命令能力，真实驱动只由显式connect创建。
 
 电脑是主体下的设备父节点，浏览器作为独立子应用由自己的工厂装配。react
 及旧宿主租约/内部配置入口不进入目录。测试通过make_factory注入离线驱动，
@@ -36,6 +36,14 @@ from purrcept_engine.plugins.computer.command import (
     CommandTaskParameters,
 )
 from purrcept_engine.plugins.computer.driver import ComputerDriver, ProcessDriver
+from purrcept_engine.plugins.computer.files import (
+    EditFile,
+    FileParameters,
+    ListDir,
+    ReadFile,
+    SearchFiles,
+    WriteFile,
+)
 from purrcept_engine.plugins.computer.models import ComputerError, Target
 from purrcept_engine.plugins.computer.runtime import ComputerRuntime, load_policy
 
@@ -104,7 +112,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             _Empty,
             25.0,
             f"await {path}.connect()",
-            "必须显式调用后才能读取前台或截图。重复连接不创建新采集进程。",
+            "必须显式调用后才能操作文件、执行命令、读取前台或截图。重复连接不创建新采集进程。",
         )
         disconnect = CapabilityDeclaration(
             instance_id + ":computer.disconnect",
@@ -114,7 +122,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             _Empty,
             20.0,
             f"await {path}.disconnect()",
-            "停止感知并终止本插件在途命令及全部后台托管命令的进程树，不关闭其他电脑应用。",
+            "停止感知，撤销未发布的文件写入并终止在途及后台托管命令的进程树。",
             control=True,
         )
         foreground = CapabilityDeclaration(
@@ -150,6 +158,69 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             "start创建新观察代次；pause暂停；status不采集。失败后须明确start继续。",
             control=True,
         )
+        file_usage = "需先连接，按当前账号权限访问本机绝对路径或相对主配置目录的路径。"
+        read_file = CapabilityDeclaration(
+            instance_id + ":computer.read_file",
+            object_id,
+            "read_file",
+            "分段读取文本，返回原文 content、整文件 SHA-256 版本 version 和 bytes。",
+            ReadFile,
+            30.0,
+            f'file = await {path}.read_file(path="config.toml")',
+            file_usage + "单文件最多 8 MiB，默认 UTF-8，自动识别 BOM。limit 按行计，单页至多 "
+            "131072 字符。truncated 时用 next_offset 和 next_column 续读。"
+            "行动内可用 file.content 做判断，显式 return 查看正文。",
+        )
+        write_file = CapabilityDeclaration(
+            instance_id + ":computer.write_file",
+            object_id,
+            "write_file",
+            "新建或按版本完整覆盖文本文件，返回 created、changed、bytes 和新 version。",
+            WriteFile,
+            30.0,
+            f'await {path}.write_file(path="result.txt", content="完成")',
+            file_usage + "父目录须存在。省略 expected_version 仅新建，覆盖需先读取并传入版本。"
+            "完整写入采用指定编码和正文中的换行，局部修改优先 edit_file。",
+            concurrency="target_serial",
+        )
+        edit_file = CapabilityDeclaration(
+            instance_id + ":computer.edit_file",
+            object_id,
+            "edit_file",
+            "按读取版本精确替换文本，保留原编码和换行，返回 changed、replacements 和新 version。",
+            EditFile,
+            30.0,
+            f'file = await {path}.read_file(path="config.toml")\n'
+            'if "debug = true" in file.content:\n'
+            f'    return await {path}.edit_file(path=file.path, old_text="debug = true", '
+            'new_text="debug = false", expected_version=file.version)',
+            file_usage + "old_text 必须非空、含原始空白和换行，多个匹配须明确 replace_all=True。"
+            "非默认编码传读取时的 encoding，版本冲突后重新读取。",
+            concurrency="target_serial",
+        )
+        list_dir = CapabilityDeclaration(
+            instance_id + ":computer.list_dir",
+            object_id,
+            "list_dir",
+            "列出目录直接子项 entries，含 path、name、type、bytes。",
+            ListDir,
+            30.0,
+            f'return await {path}.list_dir(path=".")',
+            file_usage + "offset 从 0 开始，按 next_offset 翻页。skipped 表示跳过数，"
+            "scan_limit_reached 表示扫描不完整。",
+        )
+        search_files = CapabilityDeclaration(
+            instance_id + ":computer.search_files",
+            object_id,
+            "search_files",
+            "递归按文件名通配符和可选字面量查找，返回 matches，内容命中含行号 line 和 snippet。",
+            SearchFiles,
+            30.0,
+            f'return await {path}.search_files(path="src", pattern="*.py", query="def ")',
+            file_usage + "pattern 匹配文件名，默认忽略大小写。line 从 1 开始。"
+            "按 next_offset 续查。跳过链接和不可读项，skipped 为跳过数。"
+            "扫描上限 2 万项或 64 MiB，scan_limit_reached 时缩小路径。复杂匹配可读后用 re。",
+        )
         command = CapabilityDeclaration(
             instance_id + ":computer.command",
             object_id,
@@ -158,6 +229,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             CommandParameters,
             310.0,
             f'await {path}.command(command="pwd", shell="wsl", distro="Ubuntu", cwd="~")',
+            "文件读写、修改和查找优先用内置文件能力，构建和运行程序可用命令。"
             "具备当前账号的真实文件、程序和网络权限，继承宿主环境。"
             '省略 shell 时执行 PowerShell，例如 command="Get-ChildItem"。shell="wsl" 使用 Bash，'
             "可用 distro 指定已安装的发行版，省略时使用 WSL 默认发行版。"
@@ -246,6 +318,13 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     raise CapabilityInputError(str(error)) from error
                 return CallOutcome("confirmed", computer.receipt())
 
+            async def run_file(parameters: FileParameters, context: CallContext) -> CallOutcome:
+                """五种操作共享连接资格与文件错误边界。"""
+                try:
+                    return await computer.file_operation(parameters, context.deadline)
+                except ComputerError as error:
+                    raise CapabilityInputError(str(error)) from error
+
             async def run_command(
                 parameters: CommandParameters, context: CallContext
             ) -> CallOutcome:
@@ -286,6 +365,11 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     FunctionCapability(foreground, run_foreground),
                     FunctionCapability(screenshot, run_screenshot),
                     FunctionCapability(observe, run_observe),
+                    FunctionCapability(read_file, run_file),
+                    FunctionCapability(write_file, run_file),
+                    FunctionCapability(edit_file, run_file),
+                    FunctionCapability(list_dir, run_file),
+                    FunctionCapability(search_files, run_file),
                     FunctionCapability(command, run_command),
                     FunctionCapability(command_task, run_command_task),
                 ),
@@ -322,7 +406,21 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     object_id, settings.computer_id, settings.label.strip(), "subject"
                 ),
             ),
-            (status, connect, disconnect, foreground, screenshot, observe, command, command_task),
+            (
+                status,
+                connect,
+                disconnect,
+                foreground,
+                screenshot,
+                observe,
+                read_file,
+                write_file,
+                edit_file,
+                list_dir,
+                search_files,
+                command,
+                command_task,
+            ),
             build,
             required_modules=("PIL",),
         )

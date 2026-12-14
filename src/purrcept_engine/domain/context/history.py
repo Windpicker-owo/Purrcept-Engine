@@ -258,6 +258,7 @@ def _fold_play_action_payload(payload: JsonObject, original_chars: int) -> str |
                 "path",
                 "state",
                 "receipt_revision",
+                "summary_only",
                 "started_at",
                 "finished_at",
                 "error_type",

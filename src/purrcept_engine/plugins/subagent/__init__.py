@@ -419,7 +419,8 @@ class Driver:
             ),
             seconds,
         )
-        receipt = encode_json(action_receipt(action)).decode()
+        # 子代理直接消费获授权的结构化工具，没有行动脚本可用 return 选择正文。
+        receipt = encode_json(action_receipt(action, summarize_files=False)).decode()
         unknown = any(item.state == "unknown" for item in action.calls)
         failed = action.state != "completed" or any(
             item.state != "confirmed" for item in action.calls

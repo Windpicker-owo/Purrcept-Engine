@@ -66,6 +66,10 @@ _DENIED = (
     ),
 )
 _HIGH_RISK = (
+    *(
+        "me.computer." + name
+        for name in ("read_file", "write_file", "edit_file", "list_dir", "search_files")
+    ),
     "me.computer.command",
     "me.computer.command_task",
     "me.computer.codex.*",

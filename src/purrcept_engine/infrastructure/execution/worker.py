@@ -8,23 +8,17 @@ Note:
 from __future__ import annotations
 
 import asyncio
-import base64
 import builtins
 import hashlib
 import io
-import itertools
-import json
-import math
 import msvcrt
 import os
-import re
-import statistics
 import sys
 import threading
 from collections.abc import Coroutine, Iterator, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
 from types import CodeType, ModuleType
 from typing import Protocol, TypeGuard, cast
@@ -48,6 +42,7 @@ def _install_package_namespace() -> None:
 try:
     if __name__ == "__main__":
         _install_package_namespace()
+    from purrcept_engine.domain.execution.imports import MODULE_LIST, MODULE_MEMBERS
     from purrcept_engine.domain.execution.validation import validate_source
     from purrcept_engine.infrastructure.execution.protocol import FrameChannel
     from purrcept_engine.values import (
@@ -493,15 +488,20 @@ class _ActionProcedure(Protocol):
     def __call__(self) -> Coroutine[object, object, object]: ...
 
 
-def _module(source: ModuleType, names: tuple[str, ...]) -> ModuleType:
-    facade = ModuleType(source.__name__)
-    facade.__dict__.update({name: getattr(source, name) for name in names})
-    return facade
+class _ActionModule(ModuleType):
+    """受限模块只在成员缺失时列出实际可用名字，不向原模块回退。"""
+
+    def __getattr__(self, name: str) -> object:
+        """保留导入机制对 __path__ 等私有属性的正常缺失判断。"""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        allowed = " ".join(key for key in self.__dict__ if not key.startswith("_"))
+        raise AttributeError(f"{self.__name__} 不提供 {name}，可用成员为 {allowed}。")
 
 
 def _safe_modules(client: _WorkerClient) -> dict[str, ModuleType]:
-    """构造行动脚本允许导入的 8 个白名单模块（world + 受限标准库子集）。"""
-    world_module = ModuleType("world")
+    """按共享清单逐成员构造独立模块，world 另绑定当次行动的宿主代理。"""
+    world_module = _ActionModule("world")
     world_module.__dict__.update(
         {
             **{name: _NamespaceProxy(client, ("world", name)) for name in client.peer_names},
@@ -511,197 +511,51 @@ def _safe_modules(client: _WorkerClient) -> dict[str, ModuleType]:
             "RemoteCapabilityError": RemoteCapabilityError,
         }
     )
-    asyncio_module = ModuleType("asyncio")
-    asyncio_module.__dict__.update(
-        {
-            "gather": asyncio.gather,
-            "sleep": asyncio.sleep,
-            "wait_for": asyncio.wait_for,
-            "as_completed": asyncio.as_completed,
-            "TimeoutError": TimeoutError,
-        }
-    )
-    datetime_module = ModuleType("datetime")
-    datetime_module.__dict__.update(
-        {
-            "date": date,
-            "datetime": datetime,
-            "time": time,
-            "timedelta": timedelta,
-            "timezone": timezone,
-        }
-    )
-    re_module = _module(
-        re,
-        (
-            "compile",
-            "escape",
-            "findall",
-            "finditer",
-            "fullmatch",
-            "match",
-            "search",
-            "split",
-            "sub",
-            "subn",
-            "error",
-        ),
-    )
-    re_module.__dict__.update(
-        {
-            name: int(getattr(re, name))
-            for name in (
-                "ASCII",
-                "IGNORECASE",
-                "LOCALE",
-                "MULTILINE",
-                "DOTALL",
-                "UNICODE",
-                "VERBOSE",
-            )
-        }
-    )
-    return {
-        "world": world_module,
-        "asyncio": asyncio_module,
-        "base64": _module(
-            base64,
-            ("b64encode", "b64decode", "urlsafe_b64encode", "urlsafe_b64decode"),
-        ),
-        "datetime": datetime_module,
-        "json": _module(json, ("dumps", "loads", "JSONDecodeError")),
-        "itertools": _module(
-            itertools,
-            (
-                "accumulate",
-                "batched",
-                "chain",
-                "combinations",
-                "combinations_with_replacement",
-                "compress",
-                "count",
-                "cycle",
-                "dropwhile",
-                "filterfalse",
-                "groupby",
-                "islice",
-                "pairwise",
-                "permutations",
-                "product",
-                "repeat",
-                "starmap",
-                "takewhile",
-                "tee",
-                "zip_longest",
-            ),
-        ),
-        "math": _module(
-            math,
-            (
-                "acos",
-                "acosh",
-                "asin",
-                "asinh",
-                "atan",
-                "atan2",
-                "atanh",
-                "ceil",
-                "comb",
-                "copysign",
-                "cos",
-                "cosh",
-                "degrees",
-                "dist",
-                "e",
-                "erf",
-                "erfc",
-                "exp",
-                "exp2",
-                "expm1",
-                "fabs",
-                "factorial",
-                "floor",
-                "fmod",
-                "frexp",
-                "fsum",
-                "gamma",
-                "gcd",
-                "hypot",
-                "inf",
-                "isclose",
-                "isfinite",
-                "isinf",
-                "isnan",
-                "isqrt",
-                "lcm",
-                "ldexp",
-                "lgamma",
-                "log",
-                "log10",
-                "log1p",
-                "log2",
-                "modf",
-                "nan",
-                "nextafter",
-                "perm",
-                "pi",
-                "pow",
-                "prod",
-                "radians",
-                "remainder",
-                "sin",
-                "sinh",
-                "sqrt",
-                "tan",
-                "tanh",
-                "tau",
-                "trunc",
-                "ulp",
-            ),
-        ),
-        "re": re_module,
-        "statistics": _module(
-            statistics,
-            (
-                "mean",
-                "fmean",
-                "geometric_mean",
-                "harmonic_mean",
-                "median",
-                "median_low",
-                "median_high",
-                "median_grouped",
-                "mode",
-                "multimode",
-                "quantiles",
-                "pstdev",
-                "pvariance",
-                "stdev",
-                "variance",
-                "correlation",
-                "covariance",
-                "linear_regression",
-                "NormalDist",
-                "StatisticsError",
-            ),
-        ),
-    }
+    modules: dict[str, ModuleType] = {"world": world_module}
+    for name, members in MODULE_MEMBERS.items():
+        source = import_module(name)
+        facade = _ActionModule(name)
+        for member in members.split():
+            value = getattr(source, member)
+            # 保持历史行为，正则标志只交付整数。
+            if name == "re" and member.isupper():
+                value = int(value)
+            facade.__dict__[member] = value
+        modules[name] = facade
+    return modules
 
 
 def _safe_builtins(modules: dict[str, ModuleType]) -> dict[str, object]:
     """构造行动脚本的白名单内建函数与受限 ``__import__``。"""
 
+    # import urllib.parse（包括 as 别名）需要父命名空间；from 则直接取子模块。
+    # 父对象只承载 parse，不注册为可导入模块，也不借用 sys.modules 的真实包。
+    urllib = _ActionModule("urllib")
+    urllib.__dict__["parse"] = modules["urllib.parse"]
+
     def safe_import(
         name: str,
         globals: object = None,
         locals: object = None,
-        fromlist: tuple[str, ...] = (),
+        fromlist: tuple[str, ...] | list[str] | None = None,
         level: int = 0,
     ) -> ModuleType:
-        del globals, locals, fromlist
+        # CPython 3.12 的 datetime 在 today/strftime/strptime 内部通过
+        # PyImport_Import 请求依赖，传入同一命名空间和空列表，再从 sys.modules
+        # 获取结果。源码 import 传 None 或元组，两种内部依赖都不交给行动脚本。
+        if not level and globals is locals and fromlist == [] and name in ("time", "_strptime"):
+            import_module(name)
+            return ModuleType(name)
         if level or name not in modules:
-            raise ImportError("只允许受限表面中的顶层模块。")
-        return modules[name]
+            raise ImportError(f"不允许导入 {name}，允许的模块为 {MODULE_LIST}。")
+        if name == "urllib.parse" and not fromlist:
+            return urllib
+        module = modules[name]
+        for member in fromlist or ():
+            if member.startswith("_") or member not in module.__dict__:
+                allowed = " ".join(key for key in module.__dict__ if not key.startswith("_"))
+                raise ImportError(f"{name} 不提供 {member}，可用成员为 {allowed}。")
+        return module
 
     names = (
         "Exception",

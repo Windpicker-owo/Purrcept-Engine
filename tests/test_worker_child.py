@@ -313,6 +313,19 @@ async def test_host_failure_is_a_catchable_data_error(tmp_path: Path) -> None:
     [
         "import os\nreturn None",
         "import json.codecs\nreturn None",
+        "import time",
+        "import _strptime",
+        "import urllib",
+        "import urllib.request",
+        "import urllib.parse as url\nreturn url.sys",
+        "import urllib.parse\nreturn urllib.request",
+        "import asyncio\nreturn asyncio.create_subprocess_exec",
+        "import fnmatch\nreturn fnmatch.os",
+        "import calendar\nreturn calendar.sys",
+        "import uuid\nreturn uuid.getnode",
+        "import hashlib\nreturn hashlib.file_digest",
+        "import string\nreturn string.Formatter",
+        "from pathlib import Path",
         "import json\nreturn json.codecs",
         "return (1).__class__",
         'return "{0.__class__}".format(1)',
@@ -464,3 +477,50 @@ async def test_worker_allows_safe_base64_module(tmp_path: Path) -> None:
     finally:
         await child.close()
     assert child.process.poll() == 0
+
+
+async def test_worker_computes_with_every_allowed_module(tmp_path: Path) -> None:
+    """每个声明的模块都须能在 -I 真实进程导入并执行代表性计算。"""
+    from purrcept_engine.domain.execution.imports import MODULE_MEMBERS
+
+    child = _Child.start(tmp_path)
+    try:
+        await child.execute(
+            "".join(f"import {name}\n" for name in MODULE_MEMBERS)
+            + """from world import me
+import urllib.parse as url
+from urllib.parse import urlsplit
+from collections import Counter
+await asyncio.sleep(0)
+assert urllib.parse.unquote(url.quote("你好")) == "你好"
+assert urlsplit("https://example.org/a").path == "/a"
+assert textwrap.dedent("  example") == "example"
+assert string.capwords("hello world") == "Hello World"
+assert difflib.SequenceMatcher(None, "abc", "abc").ratio() == 1
+assert fnmatch.fnmatchcase("foo.py", "*.py")
+assert unicodedata.normalize("NFC", "a") == "a"
+assert next(csv.DictReader(["a,b", "1,2"]))["a"] == "1"
+assert tomllib.loads("v=42")["v"] == 42
+assert html.unescape("&lt;") == "<"
+assert re.findall("x", "XX", re.IGNORECASE) == ["X", "X"]
+assert json.loads(json.dumps([1])) == [1]
+assert binascii.hexlify(base64.b64decode("WA==")) == b"58"
+assert Counter("aaa")["a"] == 3 and collections.deque([1]).pop() == 1
+assert list(itertools.pairwise("xy")) == [("x","y")]
+assert functools.reduce(lambda a,b: a+b, [1,2]) == 3
+assert bisect.bisect_left([1,3], 2) == 1 and heapq.nlargest(1,[4,5]) == [5]
+assert copy.deepcopy({"k":[3]})["k"] == [3]
+assert datetime.date(2024,2,29).isoformat() == "2024-02-29"
+assert datetime.datetime.strptime("2024", "%Y").strftime("%Y") == "2024"
+assert datetime.date.today().year > 2000
+assert calendar.monthrange(2024,2)[1] == 29
+assert math.isclose(statistics.mean([1,2]), 1.5)
+assert decimal.Decimal("1.0") == 1 and random.choice(["x"]) == "x"
+assert len(hashlib.sha256(b"abc").hexdigest()) == 64
+assert uuid.uuid4().version == 4
+return True"""
+        )
+        result = await child.receive()
+        assert result["kind"] == "completed" and result["value"] is True, result
+    finally:
+        await child.close()

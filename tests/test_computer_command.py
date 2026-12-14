@@ -1119,3 +1119,48 @@ async def test_long_command_uses_temp_file_utf8_and_cleans_up(
     finally:
         await runner.stop()
     assert _list_temp_ps1(temp_dir) == set()
+
+
+async def test_worker_searches_branches_and_edits_files_without_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实隔离 Worker 在一次行动中读取完整结果，按版本修改再复核。"""
+
+    async def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("文件能力不应借用宿主命令。")
+
+    monkeypatch.setattr(CommandRunner, "run", forbidden)
+    host = _host(tmp_path)
+    await host.start()
+    try:
+        denied = await host.execute(
+            'from world import me\nreturn await me.computer.write_file(path="a", content="x")'
+        )
+        assert denied.calls[0].state == "failed" and not (tmp_path / "a").exists()
+        action = await host.execute(
+            """from world import me
+import tomllib
+await me.computer.connect()
+await me.computer.write_file(path="配置.toml", content="debug = true")
+listing = await me.computer.list_dir()
+hits = await me.computer.search_files(pattern="*.toml", query="debug", recursive=False)
+file = await me.computer.read_file(path=hits.matches[0].path)
+if listing.count and tomllib.loads(file.content)["debug"]:
+    updated = await me.computer.edit_file(
+        path=file.path, old_text="debug = true", new_text="debug = false",
+        expected_version=file.version
+    )
+    check = await me.computer.read_file(path=file.path)
+    return {"changed": updated.changed, "ok": check.version == updated.version}
+"""
+        )
+        assert action.state == "completed", action.error
+        assert action.result_json and decode_object(action.result_json.encode()) == {
+            "changed": True,
+            "ok": True,
+        }
+        assert (tmp_path / "配置.toml").read_bytes() == b"debug = false"
+        assert len(action.calls) == 7
+        assert all(c.state == "confirmed" for c in action.calls)
+    finally:
+        await host.close()

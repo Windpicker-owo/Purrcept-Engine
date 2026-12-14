@@ -22,6 +22,7 @@ from purrcept_engine.domain.context.presentation import (
     action_timeline,
     audio_text_view,
     evidence_text_view,
+    summarize_file_call,
 )
 from purrcept_engine.domain.evidence.models import (
     EvidenceInputError,
@@ -31,6 +32,7 @@ from purrcept_engine.domain.evidence.models import (
 )
 from purrcept_engine.domain.evidence.ports import EvidenceStore
 from purrcept_engine.domain.execution.catalog import Catalog
+from purrcept_engine.domain.execution.imports import IMPORT_GUIDE
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.execution.validation import ActionSourceError
 from purrcept_engine.domain.inputs.models import MediaReference
@@ -122,7 +124,9 @@ class ForegroundTools:
         self._on_pin_quote = on_pin_quote
         registered: list[FunctionTool] = [
             FunctionTool(
-                self._deliver_action, name="play_action", description=self.play_action.__doc__
+                self._deliver_action,
+                name="play_action",
+                description=f"{self.play_action.__doc__}\n{IMPORT_GUIDE}",
             ),
             FunctionTool(
                 self._deliver_evidence,
@@ -145,7 +149,9 @@ class ForegroundTools:
         直接写顶层 await 和 return，可用局部 def 和 lambda 复用逻辑。dotted_path 是调用路径。
         用 from world import RemoteCapabilityError 和 try/except RemoteCapabilityError as error
         处理单个可选能力的失败，可查看 error.error_type 和 str(error)，然后继续独立步骤。
-        return 返回继续查看的结果，print 只输出调试。禁止反射、文件、网络和类定义。
+        return 返回继续查看的结果，print 只输出调试。禁止反射、直接读写文件、联网和类定义。
+        本机文件优先用目录中的 me.computer 文件能力。读、列目录、搜索的中间回执仅显示摘要，
+        脚本可直接使用完整分段做判断，想查看正文请显式 return 所需内容。
         失败后按回执纠正，不猜测已经完成，也不重放 UNKNOWN。
         """
         return (await self._action_result(action_code)).result
@@ -208,7 +214,9 @@ class ForegroundTools:
             presented_calls=frozenset(
                 call.call_id
                 for call in result.calls
-                if call.state == "confirmed" and call.result_json is not None
+                if call.state == "confirmed"
+                and call.result_json is not None
+                and not summarize_file_call(result, call)
             ),
         )
 

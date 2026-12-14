@@ -83,7 +83,15 @@ def test_permissions_include_frozen_declarations_and_resist_aliases() -> None:
         "x:bed": ("rest",),
         "console": ("output",),
         "phone": ("tap", "swipe", "input_text", "key", "open_app"),
-        "x:computer": ("command", "command_task"),
+        "x:computer": (
+            "command",
+            "command_task",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "search_files",
+        ),
         "x:codex": ("run",),
         "x:notebook": (
             "search",
@@ -156,7 +164,7 @@ def test_permissions_include_frozen_declarations_and_resist_aliases() -> None:
         if any(
             x in p
             for x in (
-                "command",
+                "alias_computer",
                 "alias_codex",
                 "phone.",
                 "alias_microphone",
@@ -173,6 +181,7 @@ def test_permissions_include_frozen_declarations_and_resist_aliases() -> None:
     admin = Settings(
         allowed_high_risk_capabilities=[
             "me.alias_computer.command",
+            "me.alias_computer.read_file",
             "me.phone.tap",
             "me.alias_qq.send",
             "me.activity",
@@ -180,6 +189,7 @@ def test_permissions_include_frozen_declarations_and_resist_aliases() -> None:
     )
     assert allowed("custom", admin.allowed_high_risk_capabilities, admin) == {
         "me.alias_computer.command",
+        "me.alias_computer.read_file",
         "me.phone.tap",
     }
     assert allowed("custom", paths, profile=Profile(capabilities=["me.view_image"])) == {

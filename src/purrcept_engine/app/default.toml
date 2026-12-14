@@ -200,7 +200,7 @@ level = "INFO"
 # certificate = ".purrcept/phone/phone-cert.pem" # [必填] TLS 证书路径
 # private_key = ".purrcept/phone/phone-key.pem"  # [必填] TLS 私钥路径
 
-# --- [插件 7/13] Computer：宿主电脑前台窗口感知、截屏与受控 PowerShell ---
+# --- [插件 7/13] Computer：宿主电脑前台窗口感知、截屏、文本文件操作与命令执行 ---
 # [[plugins]]
 # instance_id = "computer"
 # entry = "computer"

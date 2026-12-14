@@ -987,3 +987,89 @@ async def test_legacy_audio_receipt_is_projected_before_sdk_delivery_and_origina
     text = encode(page)
     assert "音频编码未交付" in text and encoded[:200] not in text
     assert await store.get_action("legacy-audio") == original
+
+
+@pytest.mark.parametrize("return_read", [False, True])
+async def test_file_intermediates_preserve_evidence_and_explicit_return(
+    store: Store, return_read: bool
+) -> None:
+    """摘要不能标成全文交付，直接返回整个读回执时正文恰好展示一次。"""
+    now = datetime.now(UTC)
+    admission = await store.admit(
+        InputSubmission(
+            InputSource("test", "test", "test", "text", "file-work"),
+            "检查文件",
+            now,
+            now,
+            context=InputContext(minimum_wake=True),
+        )
+    )
+    # 仅未决工作会进入动态尾部，保留关联输入以同时检查结果交付标记。
+    await store.evidence.plan_wakeup(
+        WakeupPlan(
+            id="file-plan", due=time.time() + 1000, reason="复核文件", evidence=admission.input_id
+        )
+    )
+    records = {
+        "read_file": {"content": "unique-file-content", "version": "v1"},
+        "list_dir": {"entries": [{"name": "private-entry"}], "count": 1},
+        "search_files": {"matches": [{"snippet": "private-snippet"}], "count": 1},
+    }
+
+    class FilePorts(Ports):
+        async def play_action(self, source: str) -> ActionRecord:
+            await store.begin_action(
+                "files", catalog_version="catalog", source=source, input_id=admission.input_id
+            )
+            for sequence, (name, value) in enumerate(records.items()):
+                await store.begin_call(
+                    name,
+                    action_id="files",
+                    sequence=sequence,
+                    path="me.workstation." + name,
+                    target_id="alias:computer",
+                    arguments_json="{}",
+                )
+                await store.mark_call_started(name)
+                await store.record_call_result(
+                    name, state="confirmed", result_json=encode(value), error_type=None, error=None
+                )
+            await store.finish_action(
+                "files",
+                state="completed",
+                output="",
+                error=None,
+                result_json=encode(records["read_file"] if return_read else {"found": True}),
+            )
+            action = await store.get_action("files")
+            assert action
+            return action
+
+    gate = ToolDeliveryGate(compiler=compile_materials)
+    tools = foreground(store, gate, FilePorts(store))
+    result, transport = await run(
+        store,
+        tools.tools,
+        gate,
+        ((ToolCallBlock("files", "play_action", arguments={"action_code": "code"}),), "结束"),
+        refresh_state=lambda budget: actual_work_state(store, budget),
+        foreground_input=admission.input_id,
+        window=32_000,
+    )
+    receipt = payload(delivered(result)[0])
+    transmitted = encode(transport.payloads[1]["messages"])
+    assert "private-snippet" not in transmitted and "private-entry" not in transmitted
+    assert transmitted.count("unique-file-content") == int(return_read)
+    assert gate.presented_call_ids == ({"read_file"} if return_read else set())
+    assert tail_text(transport.payloads[1]).count('"details_presented": false') == 3 - int(
+        return_read
+    )
+    if return_read:
+        assert receipt["result_equals_call"] == "read_file"
+    else:
+        assert receipt["result"] == {"found": True}
+    original = await store.evidence.get_evidence("action_result:files")
+    assert original and "unique-file-content" in original.text and "private-entry" in original.text
+    assert "private-snippet" in original.text
+    description = encode(transport.payloads[0]["tools"])
+    assert "urllib.parse" in description and "gather" in description and "tomllib" in description

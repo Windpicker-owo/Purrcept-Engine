@@ -759,6 +759,11 @@ async def test_actual_host_worker_persists_native_screenshot_receipt(
             "me.computer.foreground",
             "me.computer.screenshot",
             "me.computer.observe",
+            "me.computer.read_file",
+            "me.computer.write_file",
+            "me.computer.edit_file",
+            "me.computer.list_dir",
+            "me.computer.search_files",
             "me.computer.command",
             "me.computer.command_task",
         }
@@ -766,3 +771,44 @@ async def test_actual_host_worker_persists_native_screenshot_receipt(
         if sending is not None:
             await asyncio.gather(sending, return_exceptions=True)
         await host.close()
+
+
+@pytest.mark.parametrize("driver_lost", [False, True])
+async def test_connection_loss_revokes_staged_file(
+    store: Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver_lost: bool
+) -> None:
+    """在暂存落盘时断开，未发布文件应当撤销且断开需收回工作线程。"""
+    from purrcept_engine.plugins.computer.files import WriteFile
+
+    runtime, driver, _ = await controlled(store, tmp_path, monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_for_disconnect(fd: int) -> None:
+        del fd
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(os, "fsync", wait_for_disconnect)
+    writing = asyncio.create_task(
+        runtime.file_operation(
+            WriteFile(path="pending", content="x"), asyncio.get_running_loop().time() + 15
+        )
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        if driver_lost:
+            await driver.close()
+            release.set()
+        else:
+            closing = asyncio.create_task(runtime.disconnect())
+            await asyncio.sleep(0)
+            assert not closing.done()
+            release.set()
+            await closing
+        with pytest.raises(ComputerError, match="已断开" if driver_lost else "撤销"):
+            await writing
+        assert not (tmp_path / "pending").exists()
+        assert not await asyncio.to_thread(lambda: list(tmp_path.glob(".purrcept-*.tmp")))
+    finally:
+        release.set()
+        await runtime.close()

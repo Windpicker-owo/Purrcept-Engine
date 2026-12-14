@@ -275,11 +275,12 @@ private_key = ".purrcept/phone/phone-key.pem\"""",
     ),
     PluginGuideEntry(
         entry="computer",
-        title="宿主电脑感知与命令行 (Computer)",
+        title="宿主电脑感知、文件与命令行 (Computer)",
         capability_prefix="me.computer.*",
         extra=None,
         summary=(
-            "显式连接宿主 Windows 桌面，读取前台窗口信息、截取屏幕画面或执行受控 PowerShell 命令。"
+            "显式连接宿主 Windows 桌面，读取前台窗口、截图，以当前账户权限读写和搜索本机文本文件。"
+            "构建和运行程序可用 PowerShell 或 WSL 命令。"
         ),
         toml_snippet="""[[plugins]]
 instance_id = "computer"

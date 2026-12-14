@@ -29,7 +29,7 @@ from purrcept_core.models import (
 from purrcept_engine.domain.context.capacity import ENGINE_STATE_REMINDER_KEY
 from purrcept_engine.domain.context.recovery import TurnMemory
 from purrcept_engine.domain.evidence.models import EvidencePage
-from purrcept_engine.domain.execution.models import ActionRecord
+from purrcept_engine.domain.execution.models import ActionRecord, CallRecord
 from purrcept_engine.serialization import encode, render_field_tree, render_yaml
 from purrcept_engine.values import JsonObject, JsonValue, decode_object
 
@@ -160,7 +160,18 @@ def _utc_iso(timestamp: float | None) -> str | None:
     return None if timestamp is None else datetime.fromtimestamp(timestamp, UTC).isoformat()
 
 
-def action_receipt(action: ActionRecord) -> JsonObject:
+def summarize_file_call(action: ActionRecord, call: CallRecord) -> bool:
+    """仅精简电脑读操作的中间结果，直接 return 整份回执时保留原有去重语义。"""
+    return (
+        call.target_id.endswith(":computer")
+        and call.path.rpartition(".")[2] in {"read_file", "list_dir", "search_files"}
+        and call.state == "confirmed"
+        and call.result_json is not None
+        and call.result_json != action.result_json
+    )
+
+
+def action_receipt(action: ActionRecord, *, summarize_files: bool = True) -> JsonObject:
     """构造面向模型的精简行动回执，省去源码回显与重复历史。"""
     calls: list[JsonValue] = []
     for call in action.calls:
@@ -173,7 +184,16 @@ def action_receipt(action: ActionRecord) -> JsonObject:
             "finished_at": _utc_iso(call.finished_at),
         }
         if call.result_json is not None:
-            entry["result"] = cast(JsonValue, json.loads(audio_text_view(call.result_json)))
+            value = cast(JsonValue, json.loads(audio_text_view(call.result_json)))
+            if summarize_files and isinstance(value, dict) and summarize_file_call(action, call):
+                # 使用独立标记，让历史回放和当前请求都能区分摘要与完整阅读。
+                entry["summary_only"] = True
+                value = {
+                    key: item
+                    for key, item in value.items()
+                    if key not in ("content", "entries", "matches")
+                }
+            entry["result"] = value
         if call.error_type is not None:
             entry["error_type"] = call.error_type
         if call.error is not None:

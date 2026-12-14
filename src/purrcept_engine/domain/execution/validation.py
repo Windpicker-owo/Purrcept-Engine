@@ -3,11 +3,9 @@
 import ast
 import textwrap
 
+from purrcept_engine.domain.execution.imports import ALLOWED_MODULES, MODULE_LIST, MODULE_MEMBERS
 from purrcept_engine.errors import EngineError
 
-ALLOWED_MODULES = frozenset(
-    {"asyncio", "base64", "datetime", "itertools", "json", "math", "re", "statistics", "world"}
-)
 _BANNED_CALLS = frozenset(
     {
         "breakpoint",
@@ -117,11 +115,19 @@ def _rejection(node: ast.AST) -> str | None:
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         if isinstance(node, ast.ImportFrom):
             if node.level or node.module not in ALLOWED_MODULES:
-                return "只允许已声明的顶层模块"
-            if any(alias.name == "*" or alias.name.startswith("_") for alias in node.names):
-                return "不允许星号或私有成员导入"
-        elif any(alias.name not in ALLOWED_MODULES for alias in node.names):
-            return "只允许已声明的顶层模块"
+                return (
+                    f"不允许导入 {'.' * node.level}{node.module or ''}，允许的模块为 {MODULE_LIST}"
+                )
+            for alias in node.names:
+                if alias.name == "*" or alias.name.startswith("_"):
+                    return "不允许星号或私有成员导入"
+                members = MODULE_MEMBERS.get(node.module)
+                if members is not None and alias.name not in members.split():
+                    return f"{node.module} 不提供 {alias.name}，可用成员为 {members}"
+        else:
+            for alias in node.names:
+                if alias.name not in ALLOWED_MODULES:
+                    return f"不允许导入 {alias.name}，允许的模块为 {MODULE_LIST}"
         if any(alias.asname is not None and alias.asname.startswith("_") for alias in node.names):
             return "不允许私有导入别名"
     return None

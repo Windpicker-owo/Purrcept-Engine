@@ -1,4 +1,4 @@
-"""电脑插件运行时：管理桌面采集驱动、屏幕变化观察、截图持久化与宿主命令执行。"""
+"""电脑插件运行时：管理桌面采集驱动、屏幕变化观察、截图持久化、宿主文件与命令执行。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,6 +35,12 @@ from purrcept_engine.plugins.computer.command import (
     CommandTaskParameters,
 )
 from purrcept_engine.plugins.computer.driver import ComputerDriver
+from purrcept_engine.plugins.computer.files import (
+    EditFile,
+    FileParameters,
+    WriteFile,
+    run_file_operation,
+)
 from purrcept_engine.plugins.computer.models import (
     ChangeDetector,
     ComputerError,
@@ -98,7 +105,7 @@ class _Candidate:
 
 
 class ComputerRuntime:
-    """电脑插件运行时：管理显式连接、持续屏幕采样、单次截图与宿主命令。"""
+    """电脑插件运行时：管理显式连接、持续屏幕采样、单次截图、文件与宿主命令。"""
 
     def __init__(
         self,
@@ -117,6 +124,8 @@ class ComputerRuntime:
         self._inputs, self._evidence = inputs, evidence
         self.policy, self._preferences = policy, preferences
         self._screenshot_dir = screenshot_dir.absolute()
+        self._file_base = command_base_dir.absolute()
+        self._file_jobs: dict[asyncio.Task[JsonObject], threading.Event] = {}
         self._commands = CommandRunner(
             command_base_dir,
             on_background_exit=self._notify_background_command_exit,
@@ -162,6 +171,41 @@ class ComputerRuntime:
         if not self._driver.alive:
             raise ComputerError("宿主电脑采集进程已断开。")
         return self._driver
+
+    async def file_operation(self, parameters: FileParameters, deadline: float) -> CallOutcome:
+        """只接管当前连接的文件工作，等待取消时撤销尚未发布的写入。"""
+        self._require_driver()
+        if self._stopping:
+            raise HostStateError("电脑已停止接管文件操作。")
+        revoked = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        async def verify_writer() -> None:
+            """驱动还可能自行离线，只有所属事件循环可以查询实际连接。"""
+            self._require_driver()
+
+        def check() -> None:
+            """目录扫描只查撤销信号，写入还须在发布前交回事件循环复核连接。"""
+            if not revoked.is_set() and isinstance(parameters, (WriteFile, EditFile)):
+                asyncio.run_coroutine_threadsafe(verify_writer(), loop).result()
+            if revoked.is_set() or loop.time() >= deadline:
+                raise ComputerError("文件操作已撤销或超时。")
+
+        task = asyncio.create_task(
+            asyncio.to_thread(run_file_operation, self._file_base, parameters, check)
+        )
+        self._file_jobs[task] = revoked
+        task.add_done_callback(self._file_jobs.pop)
+        try:
+            result = await self._own(task)
+        except asyncio.CancelledError:
+            revoked.set()
+            raise
+        except UnicodeError as error:
+            raise ComputerError("文本编码不匹配，请检查 encoding 和文件格式。") from error
+        except OSError as error:
+            raise ComputerError(f"文件操作失败：{error}") from error
+        return CallOutcome("confirmed", result)
 
     async def command(self, parameters: CommandParameters, deadline: float) -> CallOutcome:
         """在已连接电脑上运行脚本，默认 PowerShell，传 shell="wsl" 可在指定 distro 中运行 Bash。
@@ -659,8 +703,10 @@ class ComputerRuntime:
         return result
 
     async def stop_inputs(self) -> None:
-        """撤新采样，不撤销实际接管提交，观察者取消仍等待同一收尾。"""
+        """撤销新采样及未发布文件，不撤回已接管的观察输入。"""
         self._stopping, self._observing = True, False
+        for revoked in self._file_jobs.values():
+            revoked.set()
         self._generation += 1
         self._wake.set()
         if self._stop_task is None:
@@ -675,9 +721,11 @@ class ComputerRuntime:
         """先撤连接代次，再让驱动结束阻塞采集。
 
         Note:
-            终止本插件在途命令的进程树；不关闭其他电脑应用。
+            撤销未发布的文件写入并终止在途命令的进程树，不关闭其他电脑应用。
         """
         self._connection, self._observing = None, False
+        for revoked in self._file_jobs.values():
+            revoked.set()
         self._generation += 1
         self._latest, self._candidate = None, None
         self._wake.set()
@@ -695,6 +743,9 @@ class ComputerRuntime:
             await self._commands.stop()
         except BaseException as error:
             failures.append(error)
+        # 可能已有线程进入原子发布，断开完成与再次连接必须排在它之后。
+        if self._file_jobs:
+            await asyncio.gather(*tuple(self._file_jobs), return_exceptions=True)
         driver = self._driver
         try:
             if driver is not None:

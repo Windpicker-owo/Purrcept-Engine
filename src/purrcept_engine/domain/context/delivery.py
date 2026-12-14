@@ -174,7 +174,7 @@ def _add_call_keys(target: set[tuple[str, int]], calls: JsonValue) -> None:
     if not isinstance(calls, list):
         return
     for item in calls:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("summary_only") is True:
             continue
         call_id = item.get("call_id")
         revision = item.get("receipt_revision")
