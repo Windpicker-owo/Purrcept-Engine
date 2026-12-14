@@ -15,7 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.items import AoT, Array, Comment, InlineTable, Item, Table, Trivia, Whitespace
 
-from purrcept_engine.app.config import CURRENT_SCHEMA_VERSION, EngineConfig, StorageSettings
+from purrcept_engine.app.config import (
+    CURRENT_SCHEMA_VERSION,
+    MASCOT_VARIANTS,
+    EngineConfig,
+    MascotVariant,
+    StorageSettings,
+)
 from purrcept_engine.app.config_migration import detect_schema_version, save_toml_atomic
 from purrcept_engine.app.onboarding import PLUGIN_GUIDES, find_config_placeholders
 from purrcept_engine.errors import ConfigError
@@ -65,6 +71,7 @@ class CharacterPayload(BaseModel):
     relationship: str = ""
     speech_style: str = ""
     notes: str = ""
+    mascot_variant: MascotVariant = "classic"
 
 
 class GeneralPayload(BaseModel):
@@ -253,6 +260,11 @@ def _read_storage_view(raw_data: Mapping[str, object]) -> JsonObject:
     }
 
 
+def _read_mascot_variant(char_dict: Mapping[str, object]) -> str:
+    raw = str(char_dict.get("mascot_variant", "classic") or "classic")
+    return raw if raw in MASCOT_VARIANTS else "classic"
+
+
 def read_config_view(config_path: Path | None) -> JsonObject:
     """读取并生成供 WebUI 双模配置编辑器使用的脱敏视图（含校验状态、占位警告与 13 插件向导）。"""
     if config_path is None or not config_path.is_file():
@@ -419,6 +431,7 @@ def read_config_view(config_path: Path | None) -> JsonObject:
                 "relationship": str(char_dict.get("relationship", "") or ""),
                 "speech_style": str(char_dict.get("speech_style", "") or ""),
                 "notes": str(char_dict.get("notes", "") or ""),
+                "mascot_variant": _read_mascot_variant(char_dict),
             },
         },
         "storage": _read_storage_view(raw_data),
@@ -714,6 +727,7 @@ def _apply_visual_update(
     char_tbl["relationship"] = payload.subject.character.relationship
     char_tbl["speech_style"] = payload.subject.character.speech_style
     char_tbl["notes"] = payload.subject.character.notes
+    char_tbl["mascot_variant"] = payload.subject.character.mascot_variant
 
     _update_plugins(doc, payload.plugins)
     return tomlkit.dumps(doc)

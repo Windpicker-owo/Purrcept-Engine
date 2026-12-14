@@ -9,7 +9,7 @@
     "build": "node ../scripts/build_web.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node run-tests.mjs",
-    "styles": "python node_modules/@purrcept/cel/scripts/lint_styles.py src index.html"
+    "styles": "python node_modules/@purrcept/cel/scripts/lint_styles.py src/styles.css index.html"
   },
   "dependencies": {
     "@purrcept/cel": "file:vendor/purrcept-cel.tgz",

@@ -6,6 +6,7 @@
 import { useEffect, useState, type FormEvent, type ReactElement } from "react";
 import { Button, Feedback, Field, Switch } from "@purrcept/cel";
 import type { ConfigAlert } from "../App";
+import { CAT_VARIANTS, type MascotVariant } from "../cat3d/engine";
 import type { PanelClient, PanelState } from "../client";
 import { jsonObject } from "../contracts";
 import {
@@ -67,12 +68,14 @@ export function System({
   state,
   client,
   onBotNameChange,
+  onMascotVariantChange,
   onConfigAlertChange,
   go,
 }: {
   state: PanelState;
   client: PanelClient;
   onBotNameChange?: (name: string) => void;
+  onMascotVariantChange?: (variant: MascotVariant) => void;
   onConfigAlertChange?: (alert: ConfigAlert | null) => void;
   go: (route: Route) => void;
 }): ReactElement {
@@ -115,6 +118,7 @@ export function System({
     setPluginJsonDrafts(drafts);
     setRawToml(res.raw_toml);
     onBotNameChange?.(res.subject.character.name.trim());
+    onMascotVariantChange?.(res.subject.character.mascot_variant);
     if (res.validation_error || res.placeholder_warnings.length > 0) {
       onConfigAlertChange?.({
         validationError: res.validation_error,
@@ -464,7 +468,7 @@ export function System({
                         {...control}
                         type="text"
                         value={subject.character.name}
-                        onChange={(e) => setSubject({ ...subject, character: { ...subject.character, name: e.target.value } })}
+                        onChange={(e) => { setSubject({ ...subject, character: { ...subject.character, name: e.target.value } }); onBotNameChange?.(e.target.value.trim()); }}
                       />
                     )}
                   </Field>
@@ -478,6 +482,33 @@ export function System({
                       />
                     )}
                   </Field>
+                </div>
+                <div className="ed-variant-field">
+                  <div className="ed-variant-field-head">
+                    <span className="ed-variant-label">3D 猫头形象变体（mascot_variant）</span>
+                    <span className="ed-variant-hint">写入 purrcept.toml，多主体切换与手机端 App 自动同步</span>
+                  </div>
+                  <div className="ed-variant-pills" role="radiogroup" aria-label="猫头形象变体">
+                    {CAT_VARIANTS.map((v) => {
+                      const active = subject.character.mascot_variant === v.id;
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`ed-seg-chip ${active ? "active" : ""}`}
+                          title={v.note}
+                          onClick={() => {
+                            setSubject({ ...subject, character: { ...subject.character, mascot_variant: v.id } });
+                            onMascotVariantChange?.(v.id);
+                          }}
+                        >
+                          {v.name}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
                 <div className="config-grid">
                   <Field label="性格与行事习惯（persona）">

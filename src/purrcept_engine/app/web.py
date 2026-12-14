@@ -37,6 +37,20 @@ if TYPE_CHECKING:
 _MODEL_USAGE_WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 
 
+def _subject_profile(key: str, current: EngineHost, process: ProcessConfig | None) -> JsonObject:
+    """提取主体的角色展示名与吉祥物形象变体（兼容精简测试替身）。"""
+    cfg = getattr(current, "config", None)
+    if cfg is None and process is not None:
+        cfg = process.subjects.get(key)
+    if cfg is None:
+        return {"name": "", "mascot_variant": "classic"}
+    char = cfg.subject.character
+    return {
+        "name": char.name or "",
+        "mascot_variant": char.mascot_variant,
+    }
+
+
 def create_app(
     host: EngineHost | Mapping[str, EngineHost],
     *,
@@ -76,6 +90,10 @@ def create_app(
                         {"subject_id": key, "phase": current.query_health().get("phase")}
                         for key, current in hosts.items()
                     ],
+                    "profiles": {
+                        key: _subject_profile(key, current, process)
+                        for key, current in hosts.items()
+                    },
                     "default": default,
                     "manifest": process is not None
                     and process.subjects[default].manifest_dir is not None,

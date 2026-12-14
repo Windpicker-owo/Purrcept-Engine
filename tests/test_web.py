@@ -850,3 +850,41 @@ async def test_v2_config_storage_maintenance_and_notebook_rename_delete_endpoint
         )
         assert deleted.status_code == 200 and deleted.json()["ok"] is True
         assert not (tmp_path / "notes" / "journal" / "new-note.md").exists()
+
+
+def test_mascot_variant_persists_in_config_and_subjects(tmp_path: Path) -> None:
+    """角色猫头变体默认回退 classic，可视化保存写入 purrcept.toml 后可稳定读回。"""
+    from purrcept_engine.app.config import load_config
+
+    config = tmp_path / "purrcept.toml"
+    config.write_text(
+        '[models.main]\nmodel = "openai/model"\napi_key = "synthetic"\n'
+        '[subject]\nforeground = "main"\n[subject.character]\nname = "杰瑞喵"\n',
+        encoding="utf-8",
+    )
+    view = read_config_view(config)
+    subj = view["subject"]
+    assert isinstance(subj, dict)
+    char = subj["character"]
+    assert isinstance(char, dict)
+    assert char["mascot_variant"] == "classic"
+    payload = VisualSave.model_validate(
+        {
+            "mode": "visual",
+            "revision": view["revision"],
+            "general": view["general"],
+            "subject": {
+                "foreground": "main",
+                "character": {**char, "mascot_variant": "flop"},
+            },
+            "models": [{"name": "main", "model": "openai/model"}],
+        }
+    )
+    saved = save_config_file(config, payload, owner_data_dir=None)
+    saved_subj = saved["subject"]
+    assert isinstance(saved_subj, dict)
+    saved_char = saved_subj["character"]
+    assert isinstance(saved_char, dict)
+    assert saved_char["mascot_variant"] == "flop"
+    loaded = load_config(config)
+    assert loaded.subject.character.mascot_variant == "flop"

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BUILTIN_PLUGIN_ENTRIES",
     "CURRENT_SCHEMA_VERSION",
+    "MASCOT_VARIANTS",
     "ActivitySettings",
     "CharacterSettings",
     "ContextSettings",
@@ -59,6 +60,7 @@ __all__ = [
     "HostSettings",
     "LogLevel",
     "LoggingSettings",
+    "MascotVariant",
     "ModelSettings",
     "PluginSettings",
     "RetrySettings",
@@ -406,8 +408,12 @@ ModelSettings = Annotated[
 ]
 
 
+MASCOT_VARIANTS: tuple[str, ...] = ("classic", "fold", "ahoge", "round", "flop", "lynx")
+MascotVariant = Literal["classic", "fold", "ahoge", "round", "flop", "lynx"]
+
+
 class CharacterSettings(_Settings):
-    """角色身份设定六要素（空字符串自动视为未设置）。"""
+    """角色身份设定与吉祥物形象变体（空字符串自动视为未设置/默认）。"""
 
     name: str | None = None
     one_line: str | None = None
@@ -415,6 +421,7 @@ class CharacterSettings(_Settings):
     relationship: str | None = None
     speech_style: str | None = None
     notes: str | None = None
+    mascot_variant: MascotVariant = "classic"
 
     @field_validator(
         "name", "one_line", "persona", "relationship", "speech_style", "notes", mode="before"
@@ -422,6 +429,13 @@ class CharacterSettings(_Settings):
     @classmethod
     def _empty_to_none(cls, value: object) -> object:
         return None if value == "" else value
+
+    @field_validator("mascot_variant", mode="before")
+    @classmethod
+    def _default_mascot_variant(cls, value: object) -> object:
+        if value is None or value == "":
+            return "classic"
+        return value
 
     def record(self) -> dict[str, str | None]:
         """导出固定顺序的角色卡字典。"""
