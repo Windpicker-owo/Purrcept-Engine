@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
     import { App, type SubjectSummary } from "./App";
-    import { normalizeVariant } from "./cat3d/engine";
+    import { normalizePalette, normalizeVariant } from "./cat3d/engine";
     import { PanelClient } from "./client";
     import "./editorial.css";
 
@@ -15,7 +15,7 @@ import { createRoot } from "react-dom/client";
 
     interface RawSubjectsResponse {
       subjects: { subject_id: string; phase?: string }[];
-      profiles?: Record<string, { name?: string; mascot_variant?: string }>;
+      profiles?: Record<string, { name?: string; mascot_variant?: string; mascot_palette?: string }>;
       default: string;
       manifest?: boolean;
     }
@@ -40,6 +40,7 @@ import { createRoot } from "react-dom/client";
               subjectId: item.subject_id,
               name: prof?.name?.trim() || item.subject_id,
               mascotVariant: normalizeVariant(prof?.mascot_variant),
+              mascotPalette: normalizePalette(prof?.mascot_palette),
               phase: item.phase ?? "running",
             };
           });

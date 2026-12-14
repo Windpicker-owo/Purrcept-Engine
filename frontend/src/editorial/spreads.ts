@@ -1,5 +1,5 @@
 /** 六个工作区共享路由、猫的姿态和数据格式，交互状态由页面维护。 */
-import type { CatMood, HostPose, MascotVariant } from "../cat3d/engine";
+import type { CatMood, HostPose, MascotPalette, MascotVariant } from "../cat3d/engine";
 import type { Snapshot } from "../contracts";
 import type { AgentView } from "../model/agent";
 import type { PanelIconName } from "./PanelIcon";
@@ -33,7 +33,7 @@ export const SPREADS: readonly SpreadDef[] = [
     id: "memory",
     label: "日记",
     defaultPage: "memory",
-    pose: { yaw: -0.26, pitch: 0.09, roll: -0.13, gazeX: -0.26, gazeY: 0.1, eyeKey: "shy", blush: 1, earL: -0.65, earR: -0.45, earBack: 0.85, earSplay: 1.22, pointerScale: 0.14 },
+    pose: { yaw: -0.34, pitch: 0.14, roll: -0.1, gazeX: -0.32, gazeY: 0.16, eyeKey: "shy", blush: 1, earL: -0.22, earR: -0.14, earBack: 0.42, earSplay: 0.48, pointerScale: 0.18 },
   },
   {
     index: 3,
@@ -62,6 +62,7 @@ export interface SubjectSummary {
   readonly subjectId: string;
   readonly name: string;
   readonly mascotVariant: MascotVariant;
+  readonly mascotPalette: MascotPalette;
   readonly phase: string;
 }
 

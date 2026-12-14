@@ -1,4 +1,4 @@
-import { normalizeVariant, type MascotVariant } from "../cat3d/engine";
+import { normalizePalette, normalizeVariant, type MascotPalette, type MascotVariant } from "../cat3d/engine";
 /**
  * 真后台管理接口的前端数据契约与运行时窄化校验。
  * 与后端 config.py / admin_api.py 严格对齐，不向组件暴露未校验的 unknown 字段。
@@ -55,6 +55,7 @@ export interface ChatFeed {
   readonly console_enabled: boolean;
   readonly character_name: string;
   readonly mascot_variant: MascotVariant;
+  readonly mascot_palette: MascotPalette;
   readonly foreground_busy: boolean;
   readonly can_process: boolean;
 }
@@ -67,6 +68,7 @@ export interface ConfigCharacter {
   speech_style: string;
   notes: string;
   mascot_variant: MascotVariant;
+  mascot_palette: MascotPalette;
 }
 
 export interface ConfigGeneral {
@@ -376,6 +378,7 @@ export function parseChatFeed(raw: unknown): ChatFeed {
     console_enabled: bool(root.console_enabled, "chat.console_enabled"),
     character_name: str(root.character_name, "chat.character_name"),
     mascot_variant: normalizeVariant(root.mascot_variant),
+    mascot_palette: normalizePalette(root.mascot_palette),
     foreground_busy: bool(root.foreground_busy, "chat.foreground_busy"),
     can_process: bool(root.can_process, "chat.can_process"),
     inputs: rawInputs.map((item, idx) => {
@@ -519,6 +522,7 @@ export function parseConfigView(raw: unknown): ConfigView {
         speech_style: str(char.speech_style, "speech_style"),
         notes: str(char.notes, "notes"),
         mascot_variant: normalizeVariant(char.mascot_variant),
+        mascot_palette: normalizePalette(char.mascot_palette),
       },
     },
     storage: parseStorageConfig(root.storage),

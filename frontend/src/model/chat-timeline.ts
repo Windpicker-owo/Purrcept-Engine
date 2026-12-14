@@ -15,7 +15,7 @@ export interface StimulusGroup {
 }
 
 export type ChatRow =
-  | { kind: "user"; id: string; time: number; text: string }
+  | { kind: "user"; id: string; time: number; text: string; sender: string }
   | { kind: "action"; id: string; time: number; action: ChatActionItem }
   | { kind: "notice"; id: string; time: number; group: StimulusGroup }
   | { kind: "ambient"; id: string; time: number; groups: StimulusGroup[]; count: number };
@@ -89,7 +89,7 @@ export function chatTimeline(feed: ChatFeed | null, filter: ChatFilter): ChatRow
       // 回复已由契约层按目标渠道过滤。投递动作也不重复绘制为工具卡片，
       // 尤其不能通过失败回执把外发内容重新带回对话。
       const calls = filter === "dialogue" ? [] : action.calls.filter((call) => !/\.(send|speak|output)$/.test(call.path));
-      if (!action.replies.length && !calls.length) continue;
+      if (!action.replies.length && !calls.length && !action.error) continue;
       rows.push({ kind: "action", id: action.action_id, time, action: { ...action, calls } });
       continue;
     }
@@ -97,7 +97,7 @@ export function chatTimeline(feed: ChatFeed | null, filter: ChatFilter): ChatRow
     const input = event.input;
     const id = input.input_id;
     if (input.adapter_id === "console" && input.conversation_id === "web-admin") {
-      rows.push({ kind: "user", id, time, text: input.text });
+      rows.push({ kind: "user", id, time, text: input.text, sender: input.display_name?.trim() || "你" });
       continue;
     }
     if (filter === "dialogue") continue;

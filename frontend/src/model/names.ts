@@ -15,7 +15,24 @@ const NAMESPACES: Readonly<Record<string, string>> = {
   activities: "活动", qzone: "QQ 空间", phone: "手机", view_image: "看图", listen_audio: "听音频", rest: "休息", leave: "结束休息",
 };
 /** 应用保留的主体资源身份，不属于用户可配置的设备类别。 */
-const SUBJECT_RESOURCES: Readonly<Record<string, string>> = { image: "图片读取", audio_file: "音频读取" };
+const SUBJECT_RESOURCES: Readonly<Record<string, string>> = {
+  image: "图片读取",
+  audio_file: "音频读取",
+  video_file: "视频读取",
+  stickers: "贴纸库",
+  console: "网页对话",
+  clock: "时钟闹铃",
+  browser: "内置浏览器",
+  bed: "休息状态",
+  notebook: "记忆手账",
+  live_stage: "舞台调度",
+  meme: "梗百科",
+  maicraft: "Minecraft",
+  bilibili: "B 站",
+  gpt_image: "图像创作",
+  codex: "Codex 编程",
+  subagent: "后台子代理",
+};
 const STAGES: Readonly<Record<string, string>> = {
   attention: "等待判断", priority: "等待提交", assessing: "正在判断", submitted: "已收下，等待后续思考", claimed: "正在准备处理", foreground: "等待回应", processing: "正在处理",
   processed: "已处理", failed: "处理失败",

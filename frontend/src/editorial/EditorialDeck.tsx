@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { CatHead, type CatReactions } from "../cat3d/CatHead";
-import type { HostPose, MascotVariant } from "../cat3d/engine";
+import type { HostPose, MascotPalette, MascotVariant } from "../cat3d/engine";
 import type { PanelClient, PanelState } from "../client";
 import type { AgentView } from "../model/agent";
 import type { AttentionItem } from "../model/attention";
@@ -29,6 +29,7 @@ export interface EditorialDeckProps {
   route: Route;
   botName: string;
   mascotVariant: MascotVariant;
+  mascotPalette: MascotPalette;
   subjectInfos: readonly SubjectSummary[];
   currentSubjectId: string | null;
   dark: boolean;
@@ -36,6 +37,7 @@ export interface EditorialDeckProps {
   alertBanner: string | null;
   onBotNamePreview: (name: string) => void;
   onVariantPreview: (variant: MascotVariant) => void;
+  onPalettePreview: (palette: MascotPalette) => void;
   onSwitchSubject: (subjectId: string) => void;
   onToggleDark: () => void;
   onToggleReduceMotion: () => void;
@@ -74,11 +76,19 @@ function useWheelNavigation(index: number, livePage: "home" | "chat", dialogOpen
         if (!fresh) wheel.until = Math.max(wheel.until, now + 140);
         return;
       }
+      // 鼠标位于任意页面内可滚动容器（聊天流、列表、阅读器、表单等）中时，滚轮只归容器自身，移出后再触发整页翻页。
       for (let node: Element | null = event.target; node; node = node.parentElement) {
-        const max = node.scrollHeight - node.clientHeight;
-        if (max < 2 || !["auto", "scroll"].includes(getComputedStyle(node).overflowY)) continue;
-        if (delta > 0 ? node.scrollTop < max - 1 : node.scrollTop > 1) {
-          wheel.scrolling = true;
+        if (node.hasAttribute("data-inner-scroll")) return;
+        if (node.classList.contains("spread")) {
+          const max = node.scrollHeight - node.clientHeight;
+          if (max >= 2 && (delta > 0 ? node.scrollTop < max - 1 : node.scrollTop > 1)) {
+            wheel.scrolling = true;
+            return;
+          }
+          break;
+        }
+        const overflowY = getComputedStyle(node).overflowY;
+        if ((overflowY === "auto" || overflowY === "scroll") && node.scrollHeight - node.clientHeight >= 2) {
           return;
         }
       }
@@ -153,7 +163,7 @@ interface Command {
 /** 保持各页的表情特征，用版面和当前操作决定眼神偏向。设备状态由感官页单独接管。 */
 function usePagePose(index: number, chat: boolean): HostPose {
   const compact = useMediaQuery("(max-width: 820px)");
-  const diaryHeader = useMediaQuery("(max-width: 1210px)");
+  const diaryHeader = useMediaQuery("(max-width: 900px)");
   const [target, setTarget] = useState<Element | null>(null);
   useLayoutEffect(() => {
     setTarget(null);
@@ -268,8 +278,8 @@ function CommandPalette({ commands, onClose }: { commands: Command[]; onClose: (
 
 /** 按当前主体挂载工作区，跨页保留编辑状态和猫的互动反馈。 */
 export function EditorialDeck({
-  client, state, agent, attention, route, botName, mascotVariant, subjectInfos, currentSubjectId,
-  dark, reduceMotion, alertBanner, onBotNamePreview, onVariantPreview, onSwitchSubject,
+  client, state, agent, attention, route, botName, mascotVariant, mascotPalette, subjectInfos, currentSubjectId,
+  dark, reduceMotion, alertBanner, onBotNamePreview, onVariantPreview, onPalettePreview, onSwitchSubject,
   onToggleDark, onToggleReduceMotion, onRefresh,
 }: EditorialDeckProps): ReactElement {
   const pageIndex = routeToSpreadIndex(route);
@@ -286,6 +296,7 @@ export function EditorialDeck({
   const [senseStats, setSenseStats] = useState("");
   const [usageText, setUsageText] = useState("");
   const [tourPose, setTourPose] = useState<HostPose | null>(null);
+  const [arrowPeek, setArrowPeek] = useState(false);
   const displayName = botName.trim() || (currentSubjectId !== "default" && currentSubjectId) || "Purrcept";
   const multiSubject = subjectInfos.length > 1;
   const subjectIndex = subjectInfos.findIndex((subject) => subject.subjectId === currentSubjectId);
@@ -307,6 +318,7 @@ export function EditorialDeck({
   const switchSubject = useCallback((index: number): void => {
     const target = subjectInfos[index];
     if (!target || index === subjectIndex) return;
+    setArrowPeek(false);
     cat.current?.spin(index > subjectIndex ? 1 : -1);
     setNoteCount(null);
     setSenseStats("");
@@ -416,7 +428,7 @@ export function EditorialDeck({
           <SpreadLive
             client={client} state={state} active={pageIndex === 0} isChat={livePage === "chat"} reduceMotion={reduceMotion}
             displayName={displayName} agent={agent} attention={attention} subjectInfos={subjectInfos}
-            subjectIndex={subjectIndex} onSwitchSubject={switchSubject}
+            subjectIndex={subjectIndex} onSwitchSubject={switchSubject} onArrowHover={setArrowPeek}
             drafts={drafts} noteCount={noteCount} senseStats={senseStats} usageText={usageText} onNudge={nudge}
           />
           <SpreadTrace client={client} state={state} attention={attention} active={pageIndex === 1} route={route}
@@ -426,12 +438,15 @@ export function EditorialDeck({
             onTourGuide={setTourPose} onSenseStatsChange={setSenseStats} />
           <SpreadUsage client={client} state={state} active={pageIndex === 4} onNudge={nudge} onHitRateChange={setUsageText} />
           <SpreadSettings client={client} state={state} active={pageIndex === 5} botName={displayName}
-            mascotVariant={mascotVariant} subjectCount={subjectInfos.length} onBotNamePreview={onBotNamePreview}
-            onVariantPreview={onVariantPreview} onGotoSpread={(idx) => navigate(SPREADS[idx]!.defaultPage)} />
+            mascotVariant={mascotVariant} mascotPalette={mascotPalette} subjectCount={subjectInfos.length} onBotNamePreview={onBotNamePreview}
+            onVariantPreview={onVariantPreview} onPalettePreview={onPalettePreview} onGotoSpread={(idx) => navigate(SPREADS[idx]!.defaultPage)} />
         </div>
         <div className="cat-plane">
           <div className="living-cat" ref={placement} data-expression={pose?.eyeKey ?? mood}>
-            <CatHead ref={cat} variant={mascotVariant} mood={mood} size="100%" reduceMotion={reduceMotion}
+            <CatHead ref={cat} variant={mascotVariant} palette={mascotPalette} dark={dark} mood={mood} size="100%" reduceMotion={reduceMotion}
+              cutoutWidth={isChat ? 10 : pageIndex === 5 ? 0 : 15}
+              cutoutColor="var(--ground)"
+              gazeOverride={arrowPeek && pageIndex === 0 && !isChat ? { x: 0.88, y: -0.06 } : null}
               pose={pose}
               ariaLabel={`${displayName}，点击互动，拖动转头`} />
           </div>

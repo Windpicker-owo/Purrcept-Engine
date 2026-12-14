@@ -98,6 +98,7 @@ class HostQueries:
             "console_enabled": self.state.config.console,
             "character_name": self.state.config.subject.character.name or "主体",
             "mascot_variant": self.state.config.subject.character.mascot_variant,
+            "mascot_palette": self.state.config.subject.character.mascot_palette,
             "foreground_busy": bool(fg and fg.get("busy")),
             "can_process": bool(self.query_health().get("can_process")),
         }

@@ -278,7 +278,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
 
       return (
         <section inert={!active} className="spread poster-memory" data-index="2" aria-label="记忆手账">
-
+          <div className="poster-bg-num right-side" aria-hidden="true">03</div>
           <div className="spread-frame dense-spread">
             <div className="dense-mem-grid">
               <div className="mem-focal-col">
@@ -350,7 +350,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                         <div className="mem-reader-head">
                           <div>
                             <div className="mem-reader-title">{noteTitle(selected.summary)}</div>
-                            <div className="mem-reader-sub mono">{selected.summary.path} · {selected.kindLabel} · {formatBytes(selected.summary.size_bytes)}</div>
+                            <div className="mem-reader-sub mono"><span>{selected.summary.path}</span> · <span>{selected.kindLabel}</span> · <span className="nowrap">{formatBytes(selected.summary.size_bytes)}</span></div>
                           </div>
                           <div className="mem-actions-bar">
                             {editing ? (
@@ -396,6 +396,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactElement } from "re
                   <div className="cat-anchor" id="slotCat2" />
                   <h2 className="poster-word dense-word">日记</h2>
                 </div>
+                <p className="poster-whisper right-text compact-whisper">手账摊开给你看可以，别笑里面记的碎碎念和吃食清单。</p>
 
                 <div className="note-dossier-card">
                   <div className="nd-head">

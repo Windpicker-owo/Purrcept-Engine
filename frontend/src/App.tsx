@@ -1,7 +1,7 @@
 /** 连接当前主体、快照与页面路由。配置预览和显示偏好由外壳共享。 */
 import { useCallback, useEffect, useState, useSyncExternalStore, type ReactElement } from "react";
     import { flushSync } from "react-dom";
-    import { normalizeVariant, type MascotVariant } from "./cat3d/engine";
+    import { normalizePalette, normalizeVariant, type MascotPalette, type MascotVariant } from "./cat3d/engine";
     import { isSnapshotDelayed, PanelClient } from "./client";
     import { EditorialDeck } from "./editorial/EditorialDeck";
     import type { SubjectSummary } from "./editorial/spreads";
@@ -50,7 +50,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
       const normalizedInfos: readonly SubjectSummary[] =
         subjectInfos.length > 0
           ? subjectInfos
-          : subjects.map((id) => ({ subjectId: id, name: id, mascotVariant: "classic", phase: "running" }));
+          : subjects.map((id) => ({ subjectId: id, name: id, mascotVariant: "classic", mascotPalette: "cobalt", phase: "running" }));
 
       const currentSubjectId = activeClient.subjectId ?? normalizedInfos[0]?.subjectId ?? null;
       const currentInfo = normalizedInfos.find((s) => s.subjectId === currentSubjectId);
@@ -59,6 +59,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
         currentInfo?.name && currentInfo.name !== currentInfo.subjectId ? currentInfo.name : "",
       );
       const [mascotVariant, setMascotVariant] = useState<MascotVariant>(currentInfo?.mascotVariant ?? "classic");
+      const [mascotPalette, setMascotPalette] = useState<MascotPalette>(currentInfo?.mascotPalette ?? "cobalt");
       const [dark, setDark] = useState<boolean>(() => {
         try { return window.localStorage.getItem("purrcept.ui.dark") === "1"; } catch { return false; }
       });
@@ -95,6 +96,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
         if (info) {
           setBotName(info.name && info.name !== info.subjectId ? info.name : info.subjectId);
           setMascotVariant(normalizeVariant(info.mascotVariant));
+          setMascotPalette(normalizePalette(info.mascotPalette));
         }
         try {
           const url = new URL(window.location.href);
@@ -142,6 +144,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
             if (!active) return;
             if (cfg.available) {
               setMascotVariant(normalizeVariant(cfg.subject.character.mascot_variant));
+              setMascotPalette(normalizePalette(cfg.subject.character.mascot_palette));
               if (cfg.subject.character.name.trim()) { setBotName(cfg.subject.character.name.trim()); return; }
             }
           } catch {}
@@ -150,6 +153,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
             const feed = await activeClient.chatFeed(1);
             if (!active) return;
             setMascotVariant(normalizeVariant(feed.mascot_variant));
+            setMascotPalette(normalizePalette(feed.mascot_palette));
             const candidate = feed.character_name.trim();
             if (candidate && candidate !== "主体") setBotName(candidate);
           } catch {}
@@ -196,9 +200,9 @@ import { useCallback, useEffect, useState, useSyncExternalStore, type ReactEleme
       return (
         <EditorialDeck
           client={activeClient} state={state} agent={agent} attention={attention} route={route}
-          botName={botName} mascotVariant={mascotVariant} subjectInfos={normalizedInfos}
+          botName={botName} mascotVariant={mascotVariant} mascotPalette={mascotPalette} subjectInfos={normalizedInfos}
           currentSubjectId={currentSubjectId} dark={dark} reduceMotion={reduceMotion} alertBanner={alertBanner}
-          onBotNamePreview={setBotName} onVariantPreview={setMascotVariant} onSwitchSubject={switchSubject}
+          onBotNamePreview={setBotName} onVariantPreview={setMascotVariant} onPalettePreview={setMascotPalette} onSwitchSubject={switchSubject}
           onToggleDark={toggleDark} onToggleReduceMotion={toggleReduceMotion} onRefresh={() => void activeClient.refresh()}
         />
       );

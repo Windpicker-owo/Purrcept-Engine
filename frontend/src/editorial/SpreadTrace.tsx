@@ -257,7 +257,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 
       return (
         <section inert={!active} className="spread poster-trace" data-index="1" aria-label="轨迹与审查">
-
+          <div className="poster-bg-num" aria-hidden="true">02</div>
           <div className="spread-frame dense-spread">
             <div className="dense-trace-grid">
               <aside className="poster-hero-col left-aligned dense-rail">
@@ -265,6 +265,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
                   <div className="cat-anchor" id="slotCat1" />
                   <h2 className="poster-word dense-word">轨迹</h2>
                 </div>
+                <p className="poster-whisper compact-whisper">眯眼盯着每步回执——点击链路复盘源码与审查。</p>
 
                 <div className={`activity-mini-strip${runningActivities.length > 0 ? " running" : ""}`}>
                   <i className="act-banner-dot" />
@@ -402,24 +403,36 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
                     {detailError ? <div className="inline-error">审查材料读取失败：{detailError}</div> : null}
                     {loadingDetail ? <div className="td-input-box">正在从本机引擎读取完整上下文与回执…</div> : null}
 
-                    {detail && detail.stimuli.length > 0 ? (
-                      <div className="tw-graph-zone">
-                        <div className="td-section-label">触发消息（{detail.stimuli.length} 条）</div>
-                        {detail.stimuli.map((st) => (
-                          <div key={st.input_id} className="tw-trigger-strip" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
-                            <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>{st.adapter_id} · {st.display_name || "系统"} · {formatDateTime(st.occurred_at)}</div>
-                            <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{st.text}</div>
-                            {st.media.length > 0 ? (
-                              <div className="rv-media-grid">
-                                {st.media.filter((m) => m.media_type.startsWith("image/")).slice(0, 4).map((m) => (
-                                  <img key={m.media_id} className="rv-media-thumb" src={client.apiPath(`/api/reviews/${encodeURIComponent(selectedId)}/media/${encodeURIComponent(m.media_id)}`)} alt={m.name || "刺激图片"} />
-                                ))}
-                              </div>
-                            ) : null}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
+                    {detail && detail.stimuli.length > 0 ? (() => {
+                      const totalSt = detail.stimuli.length;
+                      const collapsed = totalSt > 3 ? detail.stimuli.slice(0, totalSt - 2) : [];
+                      const visible = totalSt > 3 ? detail.stimuli.slice(totalSt - 2) : detail.stimuli;
+                      const renderStimulus = (st: typeof detail.stimuli[number]) => (
+                        <div key={st.input_id} className="tw-trigger-strip tw-trigger-col">
+                          <div className="tw-trigger-meta mono">{st.adapter_id} · {st.display_name || "系统"} · {formatDateTime(st.occurred_at)}</div>
+                          <div className="tw-trigger-text">{st.text}</div>
+                          {st.media.length > 0 ? (
+                            <div className="rv-media-grid">
+                              {st.media.filter((m) => m.media_type.startsWith("image/")).slice(0, 4).map((m) => (
+                                <img key={m.media_id} className="rv-media-thumb" src={client.apiPath(`/api/reviews/${encodeURIComponent(selectedId)}/media/${encodeURIComponent(m.media_id)}`)} alt={m.name || "刺激图片"} />
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                      return (
+                        <div className="tw-graph-zone">
+                          <div className="td-section-label">触发消息（{totalSt} 条）</div>
+                          {collapsed.length > 0 ? (
+                            <details className="tw-stimuli-fold">
+                              <summary>展开更早的 {collapsed.length} 条触发与背景观察记录</summary>
+                              <div className="tw-stimuli-fold-list">{collapsed.map(renderStimulus)}</div>
+                            </details>
+                          ) : null}
+                          {visible.map(renderStimulus)}
+                        </div>
+                      );
+                    })() : null}
 
                     <div className="tw-graph-zone">
                       <div className="td-section-label">执行步骤</div>
@@ -447,13 +460,28 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 
                     {detail ? (
                       <div className="rv-feedback-card">
-                        <div className="td-section-label" style={{ margin: 0 }}>行动评价</div>
-                        <div className="rv-rating-row">
-                          <button type="button" aria-pressed={rating === "good"} className={`rv-rate-btn good${rating === "good" ? " active" : ""}`} onClick={() => setRating("good")}>做得好</button>
-                          <button type="button" aria-pressed={rating === "bad"} className={`rv-rate-btn bad${rating === "bad" ? " active" : ""}`} onClick={() => setRating("bad")}>需改进</button>
-                          <button type="button" className="ed-btn primary" disabled={!rating || submitting || reviewBlocked} onClick={() => void handleSubmitReview()}>{submitting ? "提交中…" : "提交评价"}</button>
+                        <div className="rv-bar-label">人工行为审查</div>
+                        <div className="rv-inline-bar">
+                          <input
+                            type="text"
+                            className="rv-inline-input"
+                            aria-label="评价建议"
+                            disabled={submitting}
+                            value={comment}
+                            onChange={(e) => setComment(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && rating && !submitting && !reviewBlocked) {
+                                e.preventDefault();
+                                void handleSubmitReview();
+                              }
+                            }}
+                            placeholder="留一句原因或改进建议（可选）…"
+                            maxLength={4000}
+                          />
+                          <button type="button" aria-pressed={rating === "good"} className={`rv-rate-btn good${rating === "good" ? " active" : ""}`} onClick={() => setRating("good")}>夸一下</button>
+                          <button type="button" aria-pressed={rating === "bad"} className={`rv-rate-btn bad${rating === "bad" ? " active" : ""}`} onClick={() => setRating("bad")}>再改改</button>
+                          <button type="button" className="ed-btn primary" disabled={!rating || submitting || reviewBlocked} onClick={() => void handleSubmitReview()}>{submitting ? "提交中…" : "提交"}</button>
                         </div>
-                        <textarea className="rv-textarea" aria-label="评价建议" disabled={submitting} value={comment} onChange={(e) => setComment(e.target.value)} placeholder="补充原因或建议（选填）" maxLength={4000} />
                         {submitMsg ? <div className="inline-ok" role="status">{submitMsg}</div> : null}
                         {detail.feedback.length > 0 ? (
                           <div className="rv-history-list">

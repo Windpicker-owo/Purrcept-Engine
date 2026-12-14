@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 __all__ = [
     "BUILTIN_PLUGIN_ENTRIES",
     "CURRENT_SCHEMA_VERSION",
+    "MASCOT_PALETTES",
     "MASCOT_VARIANTS",
     "ActivitySettings",
     "CharacterSettings",
@@ -410,6 +411,8 @@ ModelSettings = Annotated[
 
 MASCOT_VARIANTS: tuple[str, ...] = ("classic", "fold", "ahoge", "round", "flop", "lynx")
 MascotVariant = Literal["classic", "fold", "ahoge", "round", "flop", "lynx"]
+MASCOT_PALETTES: tuple[str, ...] = ("cobalt", "dusk", "coral", "glacial", "ember")
+MascotPalette = Literal["cobalt", "dusk", "coral", "glacial", "ember"]
 
 
 class CharacterSettings(_Settings):
@@ -422,6 +425,7 @@ class CharacterSettings(_Settings):
     speech_style: str | None = None
     notes: str | None = None
     mascot_variant: MascotVariant = "classic"
+    mascot_palette: MascotPalette = "cobalt"
 
     @field_validator(
         "name", "one_line", "persona", "relationship", "speech_style", "notes", mode="before"
@@ -435,6 +439,13 @@ class CharacterSettings(_Settings):
     def _default_mascot_variant(cls, value: object) -> object:
         if value is None or value == "":
             return "classic"
+        return value
+
+    @field_validator("mascot_palette", mode="before")
+    @classmethod
+    def _default_mascot_palette(cls, value: object) -> object:
+        if value is None or value == "":
+            return "cobalt"
         return value
 
     def record(self) -> dict[str, str | None]:

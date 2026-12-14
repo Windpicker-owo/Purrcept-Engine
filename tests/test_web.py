@@ -880,6 +880,7 @@ def test_mascot_variant_persists_in_config_and_subjects(tmp_path: Path) -> None:
     char = subj["character"]
     assert isinstance(char, dict)
     assert char["mascot_variant"] == "classic"
+    assert char["mascot_palette"] == "cobalt"
     payload = VisualSave.model_validate(
         {
             "mode": "visual",
@@ -887,7 +888,7 @@ def test_mascot_variant_persists_in_config_and_subjects(tmp_path: Path) -> None:
             "general": view["general"],
             "subject": {
                 "foreground": "main",
-                "character": {**char, "mascot_variant": "flop"},
+                "character": {**char, "mascot_variant": "flop", "mascot_palette": "dusk"},
             },
             "models": [{"name": "main", "model": "openai/model"}],
         }
@@ -898,5 +899,7 @@ def test_mascot_variant_persists_in_config_and_subjects(tmp_path: Path) -> None:
     saved_char = saved_subj["character"]
     assert isinstance(saved_char, dict)
     assert saved_char["mascot_variant"] == "flop"
+    assert saved_char["mascot_palette"] == "dusk"
     loaded = load_config(config)
     assert loaded.subject.character.mascot_variant == "flop"
+    assert loaded.subject.character.mascot_palette == "dusk"

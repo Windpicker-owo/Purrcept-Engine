@@ -17,8 +17,10 @@ from tomlkit.items import AoT, Array, Comment, InlineTable, Item, Table, Trivia,
 
 from purrcept_engine.app.config import (
     CURRENT_SCHEMA_VERSION,
+    MASCOT_PALETTES,
     MASCOT_VARIANTS,
     EngineConfig,
+    MascotPalette,
     MascotVariant,
     StorageSettings,
 )
@@ -72,6 +74,7 @@ class CharacterPayload(BaseModel):
     speech_style: str = ""
     notes: str = ""
     mascot_variant: MascotVariant = "classic"
+    mascot_palette: MascotPalette = "cobalt"
 
 
 class GeneralPayload(BaseModel):
@@ -265,6 +268,11 @@ def _read_mascot_variant(char_dict: Mapping[str, object]) -> str:
     return raw if raw in MASCOT_VARIANTS else "classic"
 
 
+def _read_mascot_palette(char_dict: Mapping[str, object]) -> str:
+    raw = str(char_dict.get("mascot_palette", "cobalt") or "cobalt")
+    return raw if raw in MASCOT_PALETTES else "cobalt"
+
+
 def read_config_view(config_path: Path | None) -> JsonObject:
     """读取并生成供 WebUI 双模配置编辑器使用的脱敏视图（含校验状态、占位警告与 13 插件向导）。"""
     if config_path is None or not config_path.is_file():
@@ -432,6 +440,7 @@ def read_config_view(config_path: Path | None) -> JsonObject:
                 "speech_style": str(char_dict.get("speech_style", "") or ""),
                 "notes": str(char_dict.get("notes", "") or ""),
                 "mascot_variant": _read_mascot_variant(char_dict),
+                "mascot_palette": _read_mascot_palette(char_dict),
             },
         },
         "storage": _read_storage_view(raw_data),
@@ -728,6 +737,7 @@ def _apply_visual_update(
     char_tbl["speech_style"] = payload.subject.character.speech_style
     char_tbl["notes"] = payload.subject.character.notes
     char_tbl["mascot_variant"] = payload.subject.character.mascot_variant
+    char_tbl["mascot_palette"] = payload.subject.character.mascot_palette
 
     _update_plugins(doc, payload.plugins)
     return tomlkit.dumps(doc)

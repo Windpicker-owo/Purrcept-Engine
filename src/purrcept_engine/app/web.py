@@ -43,11 +43,12 @@ def _subject_profile(key: str, current: EngineHost, process: ProcessConfig | Non
     if cfg is None and process is not None:
         cfg = process.subjects.get(key)
     if cfg is None:
-        return {"name": "", "mascot_variant": "classic"}
+        return {"name": "", "mascot_variant": "classic", "mascot_palette": "cobalt"}
     char = cfg.subject.character
     return {
         "name": char.name or "",
         "mascot_variant": char.mascot_variant,
+        "mascot_palette": char.mascot_palette,
     }
 
 

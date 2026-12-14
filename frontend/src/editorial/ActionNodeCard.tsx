@@ -16,6 +16,8 @@ import { useState, type ReactElement } from "react";
       readonly actionId: string;
       readonly state: string;
       readonly dur?: string;
+      readonly summary?: string;
+      readonly reviewHref?: string;
       readonly calls: readonly NodeCallItem[];
       readonly code?: string;
       readonly output?: string;
@@ -83,7 +85,10 @@ import { useState, type ReactElement } from "react";
       const [showCode, setShowCode] = useState(false);
 
       const calls = data.calls;
-      const latestCall = calls[calls.length - 1];
+      const primaryCall =
+        calls.find((c) => c.state === "failed" || c.state === "unknown") ??
+        calls.find((c) => !/\.(connect|disconnect)$/.test(c.path)) ??
+        calls[calls.length - 1];
       const overallCls =
         data.state === "completed"
           ? "completed"
@@ -124,8 +129,13 @@ import { useState, type ReactElement } from "react";
               {data.dur ? <span className="ac-dur mono">{data.dur}</span> : null}
             </div>
             <div className="ac-actions">
+              {data.reviewHref ? (
+                <a className="ac-review-link" href={data.reviewHref} onClick={(e) => e.stopPropagation()} title="在轨迹页查看完整回执与源码">
+                  回看本轮
+                </a>
+              ) : null}
               <button type="button" className="ac-hint-tag" aria-expanded={view === "graph"} onClick={toggleView}>
-                {calls.length} 步 · {view === "compact" ? "展开" : "收起"}
+                {calls.length > 0 ? `${calls.length} 步 · ` : ""}{view === "compact" ? "展开" : "收起"}
               </button>
               {data.code ? (
                 <button
@@ -149,16 +159,24 @@ import { useState, type ReactElement } from "react";
               <div className="ac-compact-row">
                 <span className="ac-mini-beads" aria-hidden="true">
                   {calls.length > 0 ? (
-                    calls.map((c) => <span key={c.callId} className={`mini-bead ${badgeClass(c.state)}`} />)
+                    (calls.length <= 6
+                      ? calls
+                      : [
+                          ...calls.filter((c) => c.state === "failed" || c.state === "unknown").slice(0, 2),
+                          ...calls.filter((c) => c.state !== "failed" && c.state !== "unknown"),
+                        ].slice(0, 6)
+                    ).map((c) => <span key={c.callId} className={`mini-bead ${badgeClass(c.state)}`} />)
                   ) : (
                     <span className={`mini-bead ${overallCls}`} />
                   )}
                 </span>
-                {latestCall ? (
+                {data.summary ? (
+                  <span className="ac-compact-summary">{data.summary}</span>
+                ) : primaryCall ? (
                   <span className="ac-compact-sig mono">
                     {(() => {
-                      const p = formatCallParts(latestCall.path);
-                      const a = shortArgs(latestCall.args);
+                      const p = formatCallParts(primaryCall.path);
+                      const a = shortArgs(primaryCall.args);
                       return (
                         <>
                           <span className="sig-ns">{p.ns}</span>

@@ -13,9 +13,46 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
     import { PanelIcon, type PanelIconName } from "./PanelIcon";
 
     const deviceIcons: Readonly<Record<string, PanelIconName>> = {
-      qq: "chat", voice_input: "mic", audio: "senses", computer: "computer", phone: "phone",
-      live2d: "face", "voice-studio": "senses", "live2d-studio": "face", notebook: "memory",
+      qq: "chat",
+      voice_input: "mic",
+      audio: "senses",
+      microphone: "senses",
+      computer: "computer",
+      phone: "phone",
+      live2d: "face",
+      "voice-studio": "sliders",
+      "live2d-studio": "face",
+      notebook: "memory",
+      image: "image",
+      audio_file: "senses",
+      video_file: "video",
+      stickers: "spark",
+      console: "terminal",
+      clock: "clock",
+      browser: "globe",
+      bed: "moon",
+      live_stage: "sliders",
+      meme: "spark",
+      maicraft: "live",
+      bilibili: "video",
+      gpt_image: "image",
+      codex: "code",
+      subagent: "trace",
     };
+
+    const DEVICE_PRIORITY: Readonly<Record<string, number>> = {
+      qq: 1, computer: 2, phone: 3, audio: 4, voice_input: 5, live2d: 6,
+      "voice-studio": 7, "live2d-studio": 8,
+      browser: 12, notebook: 13, codex: 14, bilibili: 15, gpt_image: 16,
+      clock: 17, console: 18, bed: 19, maicraft: 20, meme: 21, subagent: 22,
+      image: 30, audio_file: 31, video_file: 32, stickers: 33, live_stage: 34,
+    };
+
+    function itemOrder(item: OrbitItem): number {
+      const byKind = item.device?.kind ? DEVICE_PRIORITY[item.device.kind] : undefined;
+      const byId = DEVICE_PRIORITY[item.id] ?? DEVICE_PRIORITY[item.kind];
+      return byKind ?? byId ?? 50;
+    }
 
     interface OrbitItem {
       readonly id: string;
@@ -78,6 +115,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
       const phoneDevice = useMemo(() => devices.find((d) => d.kind === "phone"), [devices]);
 
       const orbitItems = useMemo<readonly OrbitItem[]>(() => {
+        if (!state.snapshot && state.online) return [];
         const items: OrbitItem[] = [];
         for (const dev of devices) {
           const sum = deviceSummary(dev);
@@ -112,7 +150,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
           note: "微调待机视线、头身幅度与口型跟随曲线，实时同步到 VTube Studio。",
           kind: "live2d-studio",
         });
-        if (!phoneDevice) {
+        if (state.snapshot && !phoneDevice) {
           items.push({
             id: "phone",
             name: "手机配对",
@@ -123,8 +161,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
             kind: "phone",
           });
         }
-        return items;
-      }, [devices, l2dView, phoneDevice, phonePairing?.status, phoneSetup, studioStatus, voiceProfile?.enabled]);
+        return items.sort((a, b) => itemOrder(a) - itemOrder(b));
+      }, [devices, l2dView, phoneDevice, phonePairing?.status, phoneSetup, state.online, state.snapshot, studioStatus, voiceProfile?.enabled]);
 
       const connected = orbitItems.filter((item) => item.device && item.online).length;
       const deviceStats = devices.length ? `${connected}/${devices.length} 设备在线` : "感官设备";
@@ -389,7 +427,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
               setCtrlMsg(null);
             }}
           >
-            <PanelIcon name={deviceIcons[item.device?.kind ?? item.kind] ?? "motion"} size={21} />
+            <span className="sense-card-icon"><PanelIcon name={deviceIcons[item.device?.kind ?? ""] ?? deviceIcons[item.id] ?? deviceIcons[item.kind] ?? "sliders"} size={18} /></span>
             <div className="s-top">
               <span className="s-name">{item.name}</span>
               <span className={`s-state ${item.online ? "on" : ""}`}>
@@ -404,10 +442,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 
       return (
         <section inert={!active} className="spread poster-senses" data-index="3" aria-label="感官与身体">
-
+          <div className="poster-bg-num center-side" aria-hidden="true">04</div>
           <div className="spread-frame dense-spread spread-senses-dense">
             <div className="senses-orbit-stage poster-orbit dense-orbit">
-              <div className="senses-col senses-col-left">
+              <div className="senses-col senses-col-left" data-inner-scroll="true">
                 {leftItems.map(renderCard)}
               </div>
 
@@ -418,7 +456,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
                 <div className="hub-caption mono">{inspecting ? `${inspecting.name} · ${inspecting.status}` : deviceStats}</div>
               </div>
 
-              <div className="senses-col senses-col-right">
+              <div className="senses-col senses-col-right" data-inner-scroll="true">
                 {rightItems.map(renderCard)}
               </div>
             </div>

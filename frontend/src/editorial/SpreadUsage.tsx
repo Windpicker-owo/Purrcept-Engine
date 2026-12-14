@@ -84,7 +84,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 
       return (
         <section inert={!active} className="spread poster-usage" data-index="4" aria-label="模型用量与缓存">
-
+          <div className="poster-bg-num" aria-hidden="true">05</div>
           <div className="spread-frame dense-spread">
             <div className="dense-usage-grid">
               <aside className="poster-hero-col left-aligned dense-usage-rail">
