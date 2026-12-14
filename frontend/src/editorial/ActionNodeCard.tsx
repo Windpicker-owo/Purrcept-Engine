@@ -1,0 +1,236 @@
+import { useState, type ReactElement } from "react";
+    import { formatCallParts } from "./spreads";
+
+    export interface NodeCallItem {
+      readonly callId: string;
+      readonly path: string;
+      readonly state: string;
+      readonly args?: string;
+      readonly detail?: string;
+      readonly dur?: string;
+    }
+
+    export interface ActionCardData {
+      readonly actionId: string;
+      readonly state: string;
+      readonly dur?: string;
+      readonly calls: readonly NodeCallItem[];
+      readonly code?: string;
+      readonly output?: string;
+      readonly error?: string | null;
+    }
+
+    function stateLabel(state: string): string {
+      switch (state) {
+        case "confirmed":
+        case "completed":
+          return "已确认";
+        case "failed":
+          return "失败";
+        case "unknown":
+          return "超时未知";
+        case "running":
+        case "started":
+        case "prepared":
+          return "执行中";
+        default:
+          return state;
+      }
+    }
+
+    function badgeClass(state: string): string {
+      if (state === "confirmed" || state === "completed") return "confirmed";
+      if (state === "failed") return "failed";
+      if (state === "unknown") return "unknown";
+      return "running";
+    }
+
+    function shortArgs(raw: string | undefined): string {
+      if (!raw) return "";
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "{}") return "";
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return Object.entries(parsed)
+            .slice(0, 3)
+            .map(([k, v]) => {
+              const sv = typeof v === "string" ? `"${v.length > 26 ? `${v.slice(0, 26)}…` : v}"` : JSON.stringify(v);
+              return `${k}=${sv}`;
+            })
+            .join(", ");
+        }
+      } catch {
+        // plain text
+      }
+      return trimmed.length > 72 ? `${trimmed.slice(0, 72)}…` : trimmed;
+    }
+
+    export function ActionNodeCard({
+      data,
+      defaultView = "compact",
+      onInteract,
+    }: {
+      data: ActionCardData;
+      defaultView?: "compact" | "graph";
+      onInteract?: () => void;
+    }): ReactElement {
+      const [view, setView] = useState<"compact" | "graph">(defaultView);
+      const [openCallId, setOpenCallId] = useState<string | null>(null);
+      const [showCode, setShowCode] = useState(false);
+
+      const calls = data.calls;
+      const latestCall = calls[calls.length - 1];
+      const overallCls =
+        data.state === "completed"
+          ? "completed"
+          : data.state === "failed"
+            ? "failed"
+            : data.state === "unknown"
+              ? "unknown"
+              : "running";
+
+      const toggleView = (): void => {
+        setView((prev) => (prev === "compact" ? "graph" : "compact"));
+        onInteract?.();
+      };
+
+      return (
+        <div
+          className={`action-card ${view === "compact" ? "is-compact" : "is-graph"}`}
+          onClick={(e) => {
+            if ((e.target as HTMLElement).closest("button, a, pre, input, textarea")) return;
+            toggleView();
+          }}
+          role="region"
+          aria-label={`行动 ${data.actionId}`}
+        >
+          <div className="ac-head">
+            <div className="ac-title-row">
+              <span className="ac-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="4" cy="3.5" r="1.7" />
+                  <circle cx="4" cy="12.5" r="1.7" />
+                  <circle cx="12" cy="8" r="1.7" />
+                  <path d="M4 5.2v5.6M5.6 12.2c2.8 0 4.8-1.4 5.6-2.8" />
+                </svg>
+              </span>
+              <span className="ac-label">play_action</span>
+              <span className="ac-id mono">{data.actionId.slice(0, 10)}</span>
+              <span className={`ac-overall ${overallCls}`}>{stateLabel(data.state)}</span>
+              {data.dur ? <span className="ac-dur mono">{data.dur}</span> : null}
+            </div>
+            <div className="ac-actions">
+              <span className="ac-hint-tag mono">
+                {calls.length} 步 · {view === "compact" ? "展开节点图" : "收起"}
+              </span>
+              {data.code ? (
+                <button
+                  type="button"
+                  className="ac-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowCode((v) => !v);
+                    onInteract?.();
+                  }}
+                >
+                  {showCode ? "收起代码" : "源码"}
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {view === "compact" ? (
+            <div className="ac-compact-body">
+              <div className="ac-compact-row">
+                <span className="ac-mini-beads" aria-hidden="true">
+                  {calls.length > 0 ? (
+                    calls.map((c) => <span key={c.callId} className={`mini-bead ${badgeClass(c.state)}`} />)
+                  ) : (
+                    <span className={`mini-bead ${overallCls}`} />
+                  )}
+                </span>
+                {latestCall ? (
+                  <span className="ac-compact-sig mono">
+                    {(() => {
+                      const p = formatCallParts(latestCall.path);
+                      const a = shortArgs(latestCall.args);
+                      return (
+                        <>
+                          <span className="sig-ns">{p.ns}</span>
+                          <span className="sig-fn">{p.fn}</span>
+                          <span className="sig-paren">(</span>
+                          <span className="sig-argv">{a}</span>
+                          <span className="sig-paren">)</span>
+                        </>
+                      );
+                    })()}
+                  </span>
+                ) : (
+                  <span className="ac-compact-sig mono">{data.error || "无外部调用"}</span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="ac-graph-body">
+              {calls.length === 0 ? (
+                <div className="ac-empty-calls mono">{data.error || "本次行动未产生工具调用。"}</div>
+              ) : (
+                <div className="git-graph">
+                  {calls.map((c, idx) => {
+                    const p = formatCallParts(c.path);
+                    const a = shortArgs(c.args);
+                    const isOpen = openCallId === c.callId;
+                    const cls = badgeClass(c.state);
+                    return (
+                      <div key={c.callId} className={`git-row ${cls}${isOpen ? " is-open" : ""}`}>
+                        <div className="git-rail" aria-hidden="true">
+                          <span className={`git-node ${cls}`} />
+                          {idx < calls.length - 1 ? <span className="git-line" /> : null}
+                        </div>
+                        <div className="git-main">
+                          <button
+                            type="button"
+                            className="git-sig-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenCallId(isOpen ? null : c.callId);
+                              onInteract?.();
+                            }}
+                          >
+                            <span className="git-sig mono">
+                              <span className="sig-ns">{p.ns}</span>
+                              <span className="sig-fn">{p.fn}</span>
+                              <span className="sig-paren">(</span>
+                              <span className="sig-argv">{a}</span>
+                              <span className="sig-paren">)</span>
+                            </span>
+                            <span className="git-right">
+                              {c.dur ? <span className="git-dur mono">{c.dur}</span> : null}
+                              <span className={`git-badge ${cls}`}>{stateLabel(c.state)}</span>
+                            </span>
+                          </button>
+                          {isOpen ? (
+                            <div className="git-detail">
+                              {c.args ? <pre className="git-detail-pre mono">args: {c.args}</pre> : null}
+                              <pre className="git-detail-pre mono">{c.detail || "（无返回详情）"}</pre>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {showCode && data.code ? (
+            <div className="ac-code-drawer">
+              <pre className="tw-code-pre mono">{data.code}</pre>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+    
