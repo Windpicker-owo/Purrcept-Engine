@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from purrcept_engine.domain.activities.contracts import ActivityDefinition
 from purrcept_engine.domain.audio import AudioPort
+from purrcept_engine.domain.context.home_note import HomeSnapshot
 from purrcept_engine.domain.evidence.models import EvidencePage, EvidenceSnapshot
 from purrcept_engine.domain.execution.catalog import (
     CapabilityDeclaration,
@@ -38,6 +39,7 @@ from purrcept_engine.domain.notebook.contracts import (
     NotebookRequirement,
     NotebookStore,
 )
+from purrcept_engine.domain.notebook.segments import NoteSegment, SegmentHit
 from purrcept_engine.domain.phone.contracts import PhoneStore
 from purrcept_engine.domain.stickers import StickerLibrary
 from purrcept_engine.domain.subject.expression import ExpressionSink
@@ -191,6 +193,10 @@ class PluginRuntime:
     expression_sink: ExpressionSink | None = None
     start_background: Callable[[], Awaitable[None]] | None = None
     health: ComponentHealth | None = None
+    load_home: Callable[[], Awaitable[HomeSnapshot | None]] | None = None
+    read_segment: Callable[[str], Awaitable[NoteSegment | None]] | None = None
+    read_document: Callable[[str], Awaitable[tuple[str, str] | None]] | None = None
+    search_segments: Callable[[str, int], Awaitable[tuple[SegmentHit, ...]]] | None = None
 
 
 @dataclass(frozen=True, slots=True)

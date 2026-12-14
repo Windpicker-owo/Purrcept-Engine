@@ -651,6 +651,9 @@ class Store:
         error_json: str | None = None,
         accepted_failures: tuple[str, ...] = (),
         released_inputs: tuple[str, ...] = (),
+        clear_home_snapshot: bool = False,
+        home_snapshot_json: str | None = None,
+        bookmarks_json: str | None = None,
     ) -> SessionRecord:
         """原子结束轮次：成功时安装新检查点，失败时记录待承接失败经历。"""
         return await self._submit(
@@ -662,6 +665,9 @@ class Store:
                 error_json=error_json,
                 accepted_failures=accepted_failures,
                 released_inputs=released_inputs,
+                clear_home_snapshot=clear_home_snapshot,
+                home_snapshot_json=home_snapshot_json,
+                bookmarks_json=bookmarks_json,
             ),
             logical_bytes=len((checkpoint_json or "").encode("utf-8"))
             + len((error_json or "").encode("utf-8")),

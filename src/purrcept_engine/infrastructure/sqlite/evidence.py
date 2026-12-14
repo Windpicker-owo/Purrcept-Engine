@@ -28,7 +28,12 @@ from purrcept_engine.domain.evidence.models import (
     RangeUnit,
     WakeupPlan,
 )
-from purrcept_engine.domain.inputs.models import MediaAsset, MediaReference
+from purrcept_engine.domain.inputs.models import (
+    InputRecord,
+    InputSource,
+    MediaAsset,
+    MediaReference,
+)
 from purrcept_engine.errors import StorageError
 from purrcept_engine.infrastructure.sqlite import execution as execution_storage
 from purrcept_engine.infrastructure.sqlite import inputs as input_storage
@@ -772,4 +777,32 @@ class EvidenceLedger:
         """按到期时间筛选尚未完成的唤醒计划。"""
         return await self._submit(
             lambda connection: pending_plans(connection, due_before=due_before, limit=limit)
+        )
+
+    async def reply_context_inputs(
+        self,
+        source: InputSource,
+        *,
+        window: int = 2,
+        exclude_input_ids: frozenset[str] = frozenset(),
+    ) -> tuple[InputRecord, ...]:
+        """按通用 reply_to_native_event_id 查询同会话被回复原消息及局部窗口。"""
+        return await self._submit(
+            lambda connection: input_storage.reply_context_inputs(
+                connection, source, window=window, exclude_input_ids=exclude_input_ids
+            )
+        )
+
+    async def recent_conversation_inputs(
+        self,
+        source: InputSource,
+        *,
+        limit: int = 3,
+        exclude_input_ids: frozenset[str] = frozenset(),
+    ) -> tuple[InputRecord, ...]:
+        """读取同会话最近若干条历史输入供指代语境补全。"""
+        return await self._submit(
+            lambda connection: input_storage.recent_conversation_inputs(
+                connection, source, limit=limit, exclude_input_ids=exclude_input_ids
+            )
         )

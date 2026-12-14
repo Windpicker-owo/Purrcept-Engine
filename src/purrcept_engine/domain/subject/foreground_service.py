@@ -14,16 +14,21 @@ from purrcept_core.models import (
     Message,
     MessageRole,
     ModelError,
+    SystemReminder,
     TextBlock,
     ToolLoopLimitError,
 )
 
+from purrcept_engine.domain.context.bookmarks import PinnedQuote
 from purrcept_engine.domain.context.capacity import CapacityError
+from purrcept_engine.domain.context.checkpoints import decode_checkpoint
 from purrcept_engine.domain.context.delivery import ToolDeliveryGate
 from purrcept_engine.domain.context.materials import UnsupportedMaterial, input_message
 from purrcept_engine.domain.context.presentation import render_material
+from purrcept_engine.domain.context.recovery import retained_text_corpus
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.domain.inputs.models import InputRecord
+from purrcept_engine.domain.model_requests.service import prepare_off_loop
 from purrcept_engine.domain.notebook.embedding import EmbeddingProtocolError
 from purrcept_engine.domain.subject.foreground_tools import ForegroundTools
 from purrcept_engine.domain.subject.models import TurnRecord
@@ -256,6 +261,7 @@ class ForegroundService:
                 presented_call_ids=delivery.presented_call_ids,
             )
 
+        pinned_quotes: list[PinnedQuote] = []
         tools = ForegroundTools(
             self.runtime.evidence_store,
             play_action=run_action,
@@ -264,7 +270,21 @@ class ForegroundService:
             check=lambda: self.check_turn(generation),
             delivery=delivery,
             page_chars=self.runtime.evidence_page_chars,
+            on_pin_quote=pinned_quotes.append if self.runtime.enable_pin_quote else None,
         )
+
+        ephemeral: list[SystemReminder] = []
+        if self.runtime.build_recall is not None:
+            session_before = await self.runtime.store.get_session("foreground")
+            retained_text = ""
+            checkpoint_json = session_before.checkpoint_json
+            if checkpoint_json is not None:
+                retained_text = await prepare_off_loop(
+                    lambda: retained_text_corpus(decode_checkpoint(checkpoint_json))
+                )
+            recall_reminder = await self.runtime.build_recall(records, retained_text)
+            if recall_reminder is not None:
+                ephemeral.append(recall_reminder)
 
         await self.runtime.session.run(
             lambda: self.foreground_message(records, failures),
@@ -287,4 +307,8 @@ class ForegroundService:
             delivery=delivery,
             prepare_history=self.runtime.prepare_history,
             intake=self.absorb,
+            load_home=self.runtime.load_home,
+            materialize_recovery=self.runtime.materialize_recovery,
+            ephemeral_reminders=tuple(ephemeral),
+            pinned_quotes=pinned_quotes,
         )

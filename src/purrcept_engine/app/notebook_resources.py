@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+from array import array
 from collections.abc import Callable
 from functools import partial
 
@@ -26,6 +28,7 @@ from purrcept_engine.app.subject import diagnostic_trace_bytes
 from purrcept_engine.domain.context.capacity import GenerationCapacity, check_capacity
 from purrcept_engine.domain.evidence.models import (
     EvidenceCandidate,
+    EvidencePage,
     EvidenceReference,
     EvidenceSnapshot,
 )
@@ -36,8 +39,16 @@ from purrcept_engine.domain.model_requests.service import (
     RequestBudget,
     prepare_off_loop,
 )
-from purrcept_engine.domain.notebook.contracts import Document, Publication, Work
+from purrcept_engine.domain.notebook.contracts import Document, Publication
 from purrcept_engine.domain.notebook.embedding import EmbeddingProvider, Reranker, validate_vectors
+from purrcept_engine.domain.notebook.segments import (
+    NoteSegment,
+    SegmentHit,
+    SegmentWork,
+    normalize_vector,
+    pack_vector,
+    unpack_vector,
+)
 from purrcept_engine.domain.notebook.settings import EmbeddingSettings
 from purrcept_engine.infrastructure.models.compiler import compile_materials
 from purrcept_engine.infrastructure.models.embedding import OpenAIEmbeddingResource
@@ -45,6 +56,8 @@ from purrcept_engine.infrastructure.sqlite.evidence import EvidenceLedger
 from purrcept_engine.infrastructure.sqlite.notebook import NotebookLedger
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.values import JsonObject, decode_object
+
+_logger = logging.getLogger(__name__)
 
 
 class PluginModel:
@@ -151,29 +164,73 @@ class NotebookAccess:
         """读取本实例可重建的当前文件登记。"""
         return await self.ledger.documents()
 
-    async def register(self, document: Document, *, needs_work: bool) -> None:
-        """登记确认发布的文件，正文不会成为第二份可编辑权威。"""
-        await self.ledger.register(document, needs_work=needs_work)
+    async def register(
+        self,
+        document: Document,
+        segments: tuple[NoteSegment, ...] = (),
+        *,
+        needs_work: bool,
+    ) -> None:
+        """登记确认发布的文件并按段差分更新索引与整理队列。"""
+        await self.ledger.register(document, segments, needs_work=needs_work)
 
     async def remove(self, paths: tuple[str, ...]) -> None:
-        """撤销明确不存在路径的当前索引，不删历史证据。"""
+        """撤销明确不存在路径的当前索引并入队衍生记忆复核。"""
         await self.ledger.remove(paths)
 
-    async def pending(self, *, limit: int = 32) -> tuple[Work, ...]:
-        """读取当前实例的有限整理待办。"""
+    async def segments_for_path(
+        self, path: str, *, include_deleted: bool = False
+    ) -> tuple[NoteSegment, ...]:
+        """读取指定路径当前已登记的事件段列表。"""
+        return await self.ledger.segments_for_path(path, include_deleted=include_deleted)
+
+    async def get_segment(self, seg_id: str) -> NoteSegment | None:
+        """按段 ID 查询单条事件段（包含 deleted）。"""
+        return await self.ledger.get_segment(seg_id)
+
+    async def read_segment_evidence(self, seg_id: str) -> EvidencePage | None:
+        """按活跃段坐标在对应文档快照上签发精确原文页与 slice_ref。"""
+        return await self.ledger.read_segment_evidence(seg_id)
+
+    async def pending(self, *, limit: int = 32) -> tuple[SegmentWork, ...]:
+        """读取当前实例的有限段级整理与复核待办。"""
         return await self.ledger.pending(limit=limit)
 
-    async def advance(self, work: Work, cursor: str | None) -> None:
-        """为仍匹配的源版本推进实际处理范围。"""
-        await self.ledger.advance(work, cursor)
+    async def complete_work(
+        self,
+        work: SegmentWork,
+        *,
+        citations: tuple[tuple[str, str, int], ...] = (),
+        deleted_memory_paths: tuple[str, ...] = (),
+        memory_moves: tuple[tuple[str, str], ...] = (),
+        publications: tuple[Publication, ...] = (),
+    ) -> None:
+        """原子结案单条段级任务并更新衍生引用反查表。"""
+        await self.ledger.complete_work(
+            work,
+            citations=citations,
+            deleted_memory_paths=deleted_memory_paths,
+            memory_moves=memory_moves,
+            publications=publications,
+        )
 
-    async def reset_cursor(self, work: Work) -> None:
-        """重置仍匹配源版本的失效续读游标，避免旧游标陷入退避死循环。"""
-        await self.ledger.reset_cursor(work)
+    async def postpone(
+        self,
+        works: tuple[SegmentWork, ...],
+        reason: str,
+        *,
+        max_attempts: int = 5,
+    ) -> None:
+        """对单段失败任务登记指数退避冷却，超限转入 dead_letter。"""
+        await self.ledger.postpone(works, reason, max_attempts=max_attempts)
 
-    async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
-        """保留未完成范围，并持久保存失败冷却。"""
-        await self.ledger.postpone(works, reason)
+    async def move_memory_paths(self, src: str, dest: str) -> None:
+        """将已移动的记忆页引用和复核任务一并转移到新路径。"""
+        await self.ledger.move_memory_paths(src, dest)
+
+    async def exclude_home(self, path: str) -> None:
+        """在工作器启动前让旧待办遵循当前主页配置。"""
+        await self.ledger.exclude_home(path)
 
     async def publications(self) -> tuple[Publication, ...]:
         """读取本实例尚需文件核验的发布意图。"""
@@ -188,95 +245,153 @@ class NotebookAccess:
         await self.ledger.settle(identity, state)
 
     async def maintain_index(self) -> None:
-        """至多计算32个缺失的当前向量，网络等待在 SQL 事务之外。"""
+        """至多计算 32 个活跃事件段缺失的归一化语义向量，网络等待在 SQL 事务之外。"""
         if self.embedding is None:
             return
-        installed = {
-            doc.path: doc.file_version
-            for doc, _ in await self.ledger.vectors(self.embedding.model_id)
-        }
-        documents = tuple(
-            doc
-            for doc in await self.ledger.documents()
-            if installed.get(doc.path) != doc.file_version
-        )[:32]
-        if not documents:
+        segments = await self.ledger.unembedded_segments(self.embedding.model_id, limit=32)
+        if not segments:
             return
-        snapshots = tuple(
-            [
-                await self.evidence.get_evidence(doc.evidence_id, version=doc.version)
-                for doc in documents
-            ]
+        texts = tuple(
+            f"{seg.heading}\n{seg.text}".strip() if seg.heading else seg.text for seg in segments
         )
-        if any(snapshot is None for snapshot in snapshots):
-            raise ValueError("Notebook 向量来源缺少确切快照。")
-        vectors = validate_vectors(
-            await self.embedding.embed(tuple(s.text for s in snapshots if s is not None)),
-            len(documents),
+        vectors = validate_vectors(await self.embedding.embed(texts), len(segments))
+        for seg, vector in zip(segments, vectors, strict=True):
+            await self.ledger.install_segment_vector(
+                seg.seg_id,
+                seg.content_hash,
+                self.embedding.model_id,
+                len(vector),
+                pack_vector(vector),
+            )
+
+    async def search_segments(
+        self,
+        query: str,
+        *,
+        path: str = "",
+        limit: int = 20,
+        conversational: bool = False,
+    ) -> tuple[SegmentHit, ...]:
+        """在事件段粒度融合 FTS5 BM25 与归一化段向量（RRF），零额外三方依赖。"""
+        lexical = await self.ledger.search_segments(
+            query, path=path, limit=min(100, max(limit * 2, 40)), conversational=conversational
         )
-        for document, vector in zip(documents, vectors, strict=True):
-            await self.ledger.install_vector(document, self.embedding.model_id, vector)
+        hits_by_id: dict[str, SegmentHit] = {}
+        rrf_scores: dict[str, float] = {}
+        for rank, hit in enumerate(lexical, 1):
+            hits_by_id[hit.seg_id] = hit
+            rrf_scores[hit.seg_id] = 1.0 / (60.0 + rank)
+
+        if self.embedding is not None:
+            vectors = await self.ledger.segment_vectors(self.embedding.model_id)
+            if vectors or not conversational:
+                query_raw: tuple[float, ...] | None
+                try:
+                    query_raw = validate_vectors(await self.embedding.embed((query,)), 1)[0]
+                except Exception as error:
+                    if not conversational:
+                        raise
+                    _logger.warning(
+                        "[笔记回想] 语义向量服务不可用，自动回想跳过语义通道（%s）：%s",
+                        type(error).__name__,
+                        error,
+                    )
+                    query_raw = None
+                if query_raw is not None:
+                    query_vec = array("f", normalize_vector(query_raw))
+                    q_len = len(query_vec)
+
+                    scored: list[tuple[float, NoteSegment, str]] = []
+                    for seg, file_version, blob in vectors:
+                        if path and seg.path != path and not seg.path.startswith(path + "/"):
+                            continue
+                        vec = unpack_vector(blob)
+                        if len(vec) != q_len:
+                            raise ValueError("Notebook 同空间向量维度不一致。")
+                        cos = math.sumprod(query_vec, vec)
+                        scored.append((cos, seg, file_version))
+                    scored.sort(key=lambda item: (-item[0], item[1].path, item[1].ordinal))
+                    for rank, (cos, seg, file_version) in enumerate(scored[:40], 1):
+                        rrf_scores[seg.seg_id] = rrf_scores.get(seg.seg_id, 0.0) + 1.0 / (
+                            60.0 + rank
+                        )
+                        existing = hits_by_id.get(seg.seg_id)
+                        if existing is not None:
+                            hits_by_id[seg.seg_id] = existing.model_copy(
+                                update={"vector_cosine": cos}
+                            )
+                        else:
+                            hits_by_id[seg.seg_id] = SegmentHit(
+                                seg_id=seg.seg_id,
+                                path=seg.path,
+                                seg_rev=seg.seg_rev,
+                                start_char=seg.start_char,
+                                end_char=seg.end_char,
+                                heading=seg.heading,
+                                text=seg.text,
+                                source_context=seg.source_context,
+                                occurred_at=seg.occurred_at,
+                                file_version=file_version,
+                                vector_cosine=cos,
+                            )
+
+        ranked_ids = sorted(
+            hits_by_id,
+            key=lambda sid: (
+                -rrf_scores[sid],
+                hits_by_id[sid].path,
+                hits_by_id[sid].start_char,
+            ),
+        )
+        return tuple(
+            hits_by_id[sid].model_copy(update={"rrf_score": rrf_scores[sid]})
+            for sid in ranked_ids[:limit]
+        )
 
     async def search(
         self, query: str, *, path: str = "", limit: int = 40
     ) -> tuple[EvidenceSnapshot, ...]:
-        """融合本实例关键词和可选向量路线，明确保留配置后端的真实失败。"""
-        keywords = await self.ledger.search(query, path=path, limit=limit)
-        scores = {(s.evidence_id, s.version): 1 / (60 + rank) for rank, s in enumerate(keywords, 1)}
-        snapshots = {(s.evidence_id, s.version): s for s in keywords}
-        if self.embedding is not None:
-            vector = validate_vectors(await self.embedding.embed((query,)), 1)[0]
-
-            def cosine(other: tuple[float, ...]) -> float:
-                if len(other) != len(vector):
-                    raise ValueError("Notebook 同空间向量维度不一致。")
-                return sum(a * b for a, b in zip(vector, other, strict=True)) / (
-                    math.hypot(*vector) * math.hypot(*other)
-                )
-
-            ranked = sorted(
-                (
-                    item
-                    for item in await self.ledger.vectors(self.embedding.model_id)
-                    if not path or item[0].path == path or item[0].path.startswith(path + "/")
-                ),
-                key=lambda item: (-cosine(item[1]), item[0].path),
-            )[:40]
-            for rank, (document, _) in enumerate(ranked, 1):
-                snapshot = await self.evidence.get_evidence(
-                    document.evidence_id, version=document.version
-                )
-                if snapshot is not None:
-                    key = (snapshot.evidence_id, snapshot.version)
-                    snapshots[key] = snapshot
-                    scores[key] = scores.get(key, 0) + 1 / (60 + rank)
-        ordered = sorted(snapshots, key=lambda key: (-scores[key], key))
-        if self.reranker is not None:
+        """按段级混合检索并聚合返回本实例当前文档快照，可选经过 Reranker 重排。"""
+        segment_hits = await self.search_segments(
+            query, path=path, limit=min(100, max(limit * 3, 40))
+        )
+        if not segment_hits:
+            return ()
+        path_scores: dict[str, float] = {}
+        for hit in segment_hits:
+            if hit.path not in path_scores or hit.rrf_score > path_scores[hit.path]:
+                path_scores[hit.path] = hit.rrf_score
+        ordered_paths = sorted(path_scores, key=lambda p: (-path_scores[p], p))
+        snapshots: dict[tuple[str, int], EvidenceSnapshot] = {}
+        ordered_keys: list[tuple[str, int]] = []
+        for doc_path in ordered_paths[: max(limit, 40)]:
+            snap = await self.ledger.snapshot_for_path(doc_path)
+            if snap is None:
+                continue
+            key = (snap.evidence_id, snap.version)
+            if key not in snapshots:
+                snapshots[key] = snap
+                ordered_keys.append(key)
+        if self.reranker is not None and ordered_keys:
             candidates = tuple(
                 EvidenceCandidate(
                     reference=EvidenceReference(kind="evidence", id=key[0], version=key[1]),
                     record=snapshots[key],
                 )
-                for key in ordered
+                for key in ordered_keys
             )
             references = await self.reranker.rank(query, candidates)
             proposed = [(ref.id, ref.version) for ref in references]
             if len(set(proposed)) != len(proposed) or not set(proposed) <= set(snapshots):
                 raise ValueError("Notebook 重排返回未知或重复版本。")
-            ordered = [*proposed, *(key for key in ordered if key not in proposed)]
-        return tuple(snapshots[key] for key in ordered[:limit])
+            ordered_keys = [*proposed, *(key for key in ordered_keys if key not in proposed)]
+        return tuple(snapshots[key] for key in ordered_keys[:limit])
 
     async def status(self) -> JsonObject:
-        """报告任务及向量积压，启用语义路线不等于所有当前版本已经建好向量。"""
+        """报告段级待办、死信及语义向量积压状态。"""
         missing = 0
         if self.embedding is not None:
-            installed = {
-                doc.path: doc.file_version
-                for doc, _ in await self.ledger.vectors(self.embedding.model_id)
-            }
-            missing = sum(
-                installed.get(doc.path) != doc.file_version for doc in await self.ledger.documents()
-            )
+            missing = await self.ledger.pending_vector_count(self.embedding.model_id)
         return {
             **await self.ledger.status(),
             "semantic_enabled": self.embedding is not None,

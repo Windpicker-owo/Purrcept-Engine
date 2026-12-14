@@ -92,7 +92,9 @@ def saved_source(connection: sqlite3.Connection, *, version: int = 3) -> Summary
         connection.execute("BEGIN IMMEDIATE")
         stored, media = intern_checkpoint(connection, encode_checkpoint(original))
         connection.execute(
-            "INSERT INTO subject_sessions VALUES('foreground',?,?,NULL)", (version, stored)
+            "INSERT INTO subject_sessions(scope, version, checkpoint_json, active_turn) "
+            "VALUES('foreground',?,?,NULL)",
+            (version, stored),
         )
         connection.executemany(
             "INSERT INTO session_media VALUES('foreground',?)", ((identity,) for identity in media)

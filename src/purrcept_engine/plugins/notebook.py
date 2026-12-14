@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -19,14 +19,24 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from purrcept_engine.domain.context.capacity import estimate_text_tokens
+from purrcept_engine.domain.context.home_note import HomeSnapshot
 from purrcept_engine.domain.notebook.contracts import (
     BackgroundModel,
     Document,
     ModelRequirement,
     NotebookRequirement,
     NotebookStore,
+    Publication,
 )
 from purrcept_engine.domain.notebook.search import query_terms, search_snippet
+from purrcept_engine.domain.notebook.segments import (
+    NoteSegment,
+    SegmentHit,
+    SegmentWork,
+    new_segment_id,
+    parse_segments,
+)
 from purrcept_engine.domain.notebook.settings import EmbeddingSettings
 from purrcept_engine.errors import EngineError, HostStateError, StorageError
 from purrcept_engine.infrastructure.files import DownloadError, download_file
@@ -50,6 +60,7 @@ from purrcept_engine.plugins.skills import ParsedNote, note_overview, note_previ
 from purrcept_engine.values import JsonObject, JsonValue, decode_object, encode_json
 
 _SUFFIXES = frozenset({".md", ".markdown"})
+_DOCUMENT_TITLE = re.compile(r"\s*# [^\n]*")
 _NOTES_PER_COLLECTION = 4
 _INVALID_SEGMENT = re.compile(r'[\x00-\x1f<>:"|?*]')
 _DEVICE_NAME = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
@@ -169,6 +180,15 @@ class _Scan:
     notes: tuple[ParsedNote, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class _StatEntry:
+    """单个 Markdown 路径的轻量 stat 指纹及解析/错误缓存，避免未变文件重复读盘哈希。"""
+
+    signature: tuple[int, int, int, int]
+    note: ParsedNote | None
+    issue: JsonObject | None
+
+
 class _Files:
     """跨平台同步文件边界，在工作线程中执行原子读写与根目录边界校验。"""
 
@@ -180,10 +200,15 @@ class _Files:
         max_entries: int,
         max_depth: int,
         file_max_bytes: int,
+        home_path: str = "HOME.md",
+        home_max_tokens: int = 1200,
     ) -> None:
         self.root = root
         self.max_bytes, self.max_entries, self.max_depth = max_bytes, max_entries, max_depth
         self.file_max_bytes = file_max_bytes
+        self.home_path = home_path
+        self.home_max_tokens = home_max_tokens
+        self._stat_cache: dict[str, _StatEntry] = {}
 
     def start(self, seed_examples: bool) -> None:
         """初始化并固定解析后的根目录；按需写入缺失的示例笔记。"""
@@ -236,6 +261,11 @@ class _Files:
                     "笔记在稳定读取期间发生变化，请重新读取。", code="version_conflict"
                 )
             return data, after.st_mtime
+
+    def cached_mtime_ns(self, rel_path: str) -> int:
+        """读取已缓存路径的最近 stat 修改时间（纳秒），未缓存时返回 0。"""
+        entry = self._stat_cache.get(rel_path)
+        return entry.signature[0] if entry is not None else 0
 
     def _verify_expected(self, target: Path, expected: str | None) -> None:
         """核验已有文件当前 SHA-256 内容哈希是否与预期版本一致。"""
@@ -351,7 +381,7 @@ class _Files:
         if len(_parts(raw)) == 1 and (
             not target.is_file() or target.suffix.lower() not in _SUFFIXES
         ):
-            scan = self.scan("")
+            scan = self.scan("", enforce_entry_limit=False)
             if scan.issues:
                 raise NotebookError(
                     "目录不完整，不能确认别名的唯一目标。", code="catalog_incomplete"
@@ -378,8 +408,14 @@ class _Files:
                 if isinstance(children, list):
                     yield from self._flat(children)
 
-    def scan(self, raw: str, *, optional_directory: bool = False) -> _Scan:
-        """在条目数和深度上限内扫描目录树、技能与普通笔记，记录所有读取缺口。"""
+    def scan(
+        self,
+        raw: str,
+        *,
+        optional_directory: bool = False,
+        enforce_entry_limit: bool = True,
+    ) -> _Scan:
+        """在条目数和深度上限内扫描目录树、技能与普通笔记；未变文件直接命中 stat 缓存。"""
         target = self.target(raw)
         try:
             mode = target.stat().st_mode
@@ -401,26 +437,48 @@ class _Files:
         issues: list[JsonObject] = []
         skills: list[JsonObject] = []
         notes: list[ParsedNote] = []
+        seen_paths: set[str] = set()
         count = 0
+        # 内部索引同步不应在 500 篇处静默截断；仅面向模型的 tree() 严格执行 max_entries。
+        entry_limit = self.max_entries if enforce_entry_limit else max(self.max_entries, 50_000)
 
-        def file_entry(path: Path) -> JsonObject:
+        def file_entry(path: Path, stat_result: os.stat_result | None = None) -> JsonObject:
             rel = self.relative(path)
-            if path.suffix.lower() not in _SUFFIXES or self.target(rel).is_relative_to(
+            resolved = self.target(rel)
+            if path.suffix.lower() not in _SUFFIXES or resolved.is_relative_to(
                 self.root / "attachments"
             ):
-                actual = self.target(rel)
+                size = stat_result.st_size if stat_result is not None else resolved.stat().st_size
                 return {
                     "path": rel,
                     "type": "file",
                     "name": path.name,
-                    "bytes": actual.stat().st_size,
+                    "bytes": size,
                     "skill": False,
                 }
+            seen_paths.add(rel)
             try:
-                note = self.read_target(self.target(rel, note=True))
-            except NotebookError as error:
-                issues.append({"path": rel, "code": error.code, "error": str(error)})
+                st = stat_result if stat_result is not None else resolved.stat()
+            except OSError as error:
+                issues.append({"path": rel, "code": "file_unreadable", "error": str(error)})
                 return {"path": rel, "type": "file", "unavailable": True}
+            signature = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+            cached = self._stat_cache.get(rel)
+            if cached is not None and cached.signature == signature and not _is_link(path):
+                if cached.issue is not None:
+                    issues.append(cached.issue)
+                    return {"path": rel, "type": "file", "unavailable": True}
+                note = cached.note
+                assert note is not None
+            else:
+                try:
+                    note = self.read_target(self.target(rel, note=True))
+                except NotebookError as error:
+                    issue: JsonObject = {"path": rel, "code": error.code, "error": str(error)}
+                    self._stat_cache[rel] = _StatEntry(signature, None, issue)
+                    issues.append(issue)
+                    return {"path": rel, "type": "file", "unavailable": True}
+                self._stat_cache[rel] = _StatEntry(signature, note, None)
             notes.append(note)
             if note.skill:
                 skills.append(note.catalog_entry("me.notebook.read"))
@@ -445,9 +503,9 @@ class _Files:
             entries: list[JsonValue] = []
             try:
                 with os.scandir(directory) as iterator:
-                    names: list[str] = []
+                    scanned: list[tuple[str, os.DirEntry[str]]] = []
                     for item in iterator:
-                        if count >= self.max_entries:
+                        if count >= entry_limit:
                             issues.append(
                                 {
                                     "path": rel,
@@ -457,13 +515,13 @@ class _Files:
                             )
                             break
                         count += 1
-                        names.append(item.name)
-                for name in sorted(names, key=str.casefold):
+                        scanned.append((item.name, item))
+                for name, item in sorted(scanned, key=lambda pair: pair[0].casefold()):
                     child = directory / name
                     child_rel = self.relative(child)
                     try:
                         actual = self.target(child_rel)
-                        if child.is_dir():
+                        if item.is_dir(follow_symlinks=True):
                             if _is_link(child):
                                 issues.append(
                                     {
@@ -480,8 +538,12 @@ class _Files:
                                         "entries": walk(actual, depth + 1),
                                     }
                                 )
-                        elif child.is_file():
-                            entries.append(file_entry(child))
+                        elif item.is_file(follow_symlinks=True):
+                            try:
+                                st = None if _is_link(child) else item.stat(follow_symlinks=False)
+                            except OSError:
+                                st = None
+                            entries.append(file_entry(child, st))
                     except NotebookError as error:
                         issues.append({"path": child_rel, "code": error.code, "error": str(error)})
             except OSError as error:
@@ -494,6 +556,10 @@ class _Files:
         elif stat.S_ISDIR(mode):
             entries = walk(target, 0)
             kind = "dir"
+            if target == self.root and not issues:
+                stale = [key for key in self._stat_cache if key not in seen_paths]
+                for key in stale:
+                    del self._stat_cache[key]
         else:
             raise NotebookError("目录目标不存在。", code="file_missing")
         return _Scan(
@@ -530,7 +596,11 @@ class _Files:
         self.parents(path)
         current = self.read_target(target) if target.exists() else None
         title = f"# {now:%Y-%m-%d} 随笔\n" if current is None else current.content
-        block = f"\n\n### {now:%H:%M:%S}\n{content}" if timestamp else "\n\n" + content
+        block = (
+            f"\n\n### {now:%H:%M:%S} [#{new_segment_id()}]\n{content}"
+            if timestamp
+            else "\n\n" + content
+        )
         try:
             return self.write(path, title + block, None if current is None else current.version)
         except NotebookError as error:
@@ -596,6 +666,24 @@ class _Files:
         written = self.write(raw, content, expected)
         return {**written, "replacements": replacements}
 
+    def validate_content(self, path: str, content: str) -> bytes:
+        """统一校验普通写入、批量发布与移动到主页的正文。"""
+        try:
+            data = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise NotebookError("笔记正文包含无效 UTF-8 字符。", code="invalid_encoding") from error
+        if len(data) > self.max_bytes:
+            raise NotebookError("笔记正文超过配置字节上限。", code="file_too_large")
+        if self.home_path and path.casefold() == self.home_path.casefold():
+            tokens = estimate_text_tokens(content)
+            if tokens > self.home_max_tokens:
+                raise NotebookError(
+                    f"{self.home_path} 估算为 {tokens} token，超出上限 {self.home_max_tokens}；"
+                    "请精简或合并旧条目后再保存（只保留长期偏好、整体认知与主题入口）。",
+                    code="home_budget_exceeded",
+                )
+        return data
+
     def write(self, raw: str, content: str, expected: str | None) -> JsonObject:
         """将完整 Markdown 写入同目录临时文件后原子发布；新建拒覆盖，更新验哈希。"""
         target = self.target(raw, note=True)
@@ -603,12 +691,7 @@ class _Files:
             raise NotebookError("笔记路径已被目录占用。", code="file_type")
         if target == self.root or not target.parent.is_dir():
             raise NotebookError("笔记父目录不存在。", code="parent_missing")
-        try:
-            data = content.encode("utf-8")
-        except UnicodeEncodeError as error:
-            raise NotebookError("笔记正文包含无效 UTF-8 字符。", code="invalid_encoding") from error
-        if len(data) > self.max_bytes:
-            raise NotebookError("笔记正文超过配置字节上限。", code="file_too_large")
+        data = self.validate_content(self.relative(target), content)
         fd, temporary = tempfile.mkstemp(prefix=".purrcept-", suffix=".tmp", dir=target.parent)
         staged = Path(temporary)
         preserve_recovery = False
@@ -652,6 +735,13 @@ class _Files:
             byte_count=len(data),
             occurred_at=time.time(),
         )
+        try:
+            st = target.stat()
+            self._stat_cache[parsed.path] = _StatEntry(
+                (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino), parsed, None
+            )
+        except OSError:
+            self._stat_cache.pop(parsed.path, None)
         return {
             "path": parsed.path,
             "name": parsed.name,
@@ -662,6 +752,55 @@ class _Files:
             "created": expected is None,
             "changed": True,
         }
+
+    def prepare_publications(
+        self, changes: tuple[tuple[Publication, str | None], ...]
+    ) -> tuple[Publication, ...]:
+        """在首次写盘前校验整个批次，并取回同一版本的撤销内容。"""
+        intents: list[Publication] = []
+        targets: set[Path] = set()
+        for pub, content in changes:
+            target = self.target(pub.path, note=True)
+            if (
+                target in targets
+                or not target.is_relative_to(self.root / "memory")
+                or self.relative(target).casefold() == self.home_path.casefold()
+            ):
+                raise NotebookError("记忆页目标重复或越界。", code="invalid_path")
+            targets.add(target)
+            if content is not None:
+                data = self.validate_content(pub.path, content)
+                if _version(data) != pub.result_version:
+                    raise ValueError("发布正文与意图哈希不一致。")
+            if pub.expected_version is None:
+                if target.exists():
+                    raise NotebookError(f"记忆页 {pub.path} 已存在。", code="version_conflict")
+                intents.append(pub)
+            else:
+                previous = self.read_target(target)
+                if previous.version != pub.expected_version:
+                    raise NotebookError(f"记忆页 {pub.path} 已变化。", code="version_conflict")
+                intents.append(pub.model_copy(update={"rollback_content": previous.content}))
+        return tuple(intents)
+
+    def undo_publication(self, pub: Publication) -> str:
+        """仅撤销与本次发布结果完全相符的文件；外部后续编辑必须保留。"""
+        target = self.target(pub.path, note=True)
+        if not target.is_relative_to(self.root / "memory"):
+            raise NotebookError("待恢复文件越出记忆目录。", code="invalid_path")
+        actual = self.read_target(target).version if target.is_file() else None
+        if actual == pub.expected_version:
+            return "conflict"
+        if actual != pub.result_version:
+            return "unknown"
+        if pub.expected_version is None:
+            self.delete(pub.path, actual)
+        else:
+            previous = pub.rollback_content
+            if previous is None or _version(previous.encode("utf-8")) != pub.expected_version:
+                raise ValueError("发布撤销记录缺少正确的原文。")
+            self.write(pub.path, previous, actual)
+        return "conflict"
 
     def mkdir(self, raw: str) -> JsonObject:
         """递归创建笔记分类目录，已有目录无副作用。"""
@@ -680,6 +819,15 @@ class _Files:
             raise NotebookError("不能移动或覆盖笔记根目录。", code="root_operation")
         if not target.parent.is_dir():
             raise NotebookError("移动目标的父目录不存在。", code="parent_missing")
+        # 目录整体移动也可能让原本的普通笔记成为常驻主页。
+        if self.home_path:
+            home = self.target(self.home_path, note=True)
+            if self.relative(target).casefold() == self.home_path.casefold() and source.is_file():
+                self.validate_content(self.home_path, self.read_target(source).content)
+            elif home.is_relative_to(target):
+                incoming = source / home.relative_to(target)
+                if incoming.is_file():
+                    self.validate_content(self.home_path, self.read_target(incoming).content)
         if source.is_dir():
             if expected is not None:
                 raise NotebookError(
@@ -697,9 +845,14 @@ class _Files:
             kind, version = "file", expected
         else:
             raise NotebookError("移动源不存在或不是笔记/目录。", code="file_missing")
+        src_rel = self.relative(source)
+        dest_rel = self.relative(target)
+        for key in list(self._stat_cache):
+            if key == src_rel or key.startswith(src_rel + "/") or key == dest_rel:
+                self._stat_cache.pop(key, None)
         return {
-            "src": self.relative(source),
-            "dest": self.relative(target),
+            "src": src_rel,
+            "dest": dest_rel,
             "type": kind,
             "version": version,
             "changed": True,
@@ -723,7 +876,9 @@ class _Files:
             kind = "file"
         else:
             raise NotebookError("删除目标不存在或不是笔记/目录。", code="file_missing")
-        return {"path": self.relative(target), "type": kind, "version": expected, "changed": True}
+        rel = self.relative(target)
+        self._stat_cache.pop(rel, None)
+        return {"path": rel, "type": kind, "version": expected, "changed": True}
 
 
 class Notebook:
@@ -747,19 +902,26 @@ class Notebook:
         consolidation: ConsolidationSettings | None = None,
         notes_index_limit: int = 32,
         notes_summary_chars: int = 140,
+        home_path: str = "HOME.md",
+        home_max_tokens: int = 1200,
     ) -> None:
+        home_path = "/".join(_parts(home_path))
         self._files = _Files(
             root,
             max_bytes=max_bytes,
             max_entries=max_entries,
             max_depth=max_depth,
             file_max_bytes=file_max_bytes,
+            home_path=home_path,
+            home_max_tokens=home_max_tokens,
         )
         self.evidence = evidence
         self._instance_id = instance_id
         self.instance_id = instance_id
         self._skills_dir = skills_dir
         self._seed_examples = seed_examples
+        self._home_path = home_path
+        self._home_max_tokens = home_max_tokens
         self._lock = asyncio.Lock()
         self._closing = False
         self._file_timeout_seconds = file_timeout_seconds
@@ -796,6 +958,11 @@ class Notebook:
     async def start(self) -> None:
         """初始化笔记根目录与默认示例。"""
         await self._io(lambda: self._files.start(self._seed_examples))
+        if self._store is not None:
+            # 先恢复未提交的磁盘批次，再允许首次目录同步删除旧页上的引用。
+            await self._rollback_publications(await self._store.publications())
+            if self._home_path:
+                await self._store.exclude_home(self._home_path)
 
     @property
     def max_bytes(self) -> int:
@@ -853,6 +1020,16 @@ class Notebook:
         )
         if self._store is not None and note.path.split("/", 1)[0].casefold() != "attachments":
             generated = note.path.split("/", 1)[0].casefold() == "memory"
+            is_home = bool(self._home_path) and note.path.casefold() == self._home_path.casefold()
+            existing_segments = await self._store.segments_for_path(note.path, include_deleted=True)
+            segments = parse_segments(
+                note.path,
+                note.content,
+                body_start=note.body_start,
+                occurred_at=note.occurred_at,
+                existing=existing_segments,
+            )
+            mtime_ns = self._files.cached_mtime_ns(note.path)
             await self._store.register(
                 Document(
                     path=note.path,
@@ -863,15 +1040,18 @@ class Notebook:
                     updated_at=note.occurred_at,
                     generated=generated,
                     skill=note.skill,
+                    mtime_ns=mtime_ns,
+                    byte_size=note.byte_count,
                 ),
-                needs_work=not generated and not note.skill,
+                segments,
+                needs_work=not generated and not note.skill and not is_home,
             )
         return snapshot
 
     async def synchronize(self) -> _Scan:
-        """扫描磁盘笔记并与数据库索引对账，移除已删除文件的索引项。"""
+        """基于 stat 缓存增量扫描磁盘笔记并与数据库索引对账，移除已删除文件的索引项。"""
         async with self._lock:
-            scan = await self._file_work(lambda: self._files.scan(""))
+            scan = await self._file_work(lambda: self._files.scan("", enforce_entry_limit=False))
             if self._store is not None:
                 known = {doc.path: doc for doc in await self._store.documents()}
                 for note in scan.notes:
@@ -893,6 +1073,15 @@ class Notebook:
                 if self._closing:
                     raise HostStateError("Notebook 已开始关闭。")
                 result = await self._file_work(operation)
+                src, dest = result.get("src"), result.get("dest")
+                if (
+                    self._store is not None
+                    and isinstance(src, str)
+                    and isinstance(dest, str)
+                    and src.casefold().startswith("memory/")
+                    and dest.casefold().startswith("memory/")
+                ):
+                    await self._store.move_memory_paths(src, dest)
                 path = result.get("path")
                 if not rescan and isinstance(path, str):
                     try:
@@ -906,6 +1095,12 @@ class Notebook:
                     raise NotebookRegistrationError(error, result) from error
             return result
 
+        return await self._finish_publication(publish)
+
+    async def _finish_publication[Result](
+        self, publish: Callable[[], Coroutine[object, object, Result]]
+    ) -> Result:
+        """进入提交阶段后，取消必须等待文件与账本完成提交或回滚。"""
         task = asyncio.create_task(publish(), name="notebook-file-commit")
         cancelled: asyncio.CancelledError | None = None
         while True:
@@ -933,7 +1128,9 @@ class Notebook:
 
     async def list_memory_notes(self, prefix: str = "memory") -> tuple[ParsedNote, ...]:
         """扫描并返回 memory/ 指定前缀下的全部可读 Markdown 记忆页。"""
-        scan = await self._io(lambda: self._files.scan(prefix, optional_directory=True))
+        scan = await self._io(
+            lambda: self._files.scan(prefix, optional_directory=True, enforce_entry_limit=False)
+        )
         return scan.notes
 
     async def read_memory_note(self, path: str) -> ParsedNote | None:
@@ -955,6 +1152,150 @@ class Notebook:
                 raise NotebookError("整理来源已删除或不可读。", code="source_changed") from error
             if current.version != source.file_version:
                 raise NotebookError("整理来源已变化，保留新版本待办。", code="source_changed")
+
+    async def _rollback_publications(self, publications: tuple[Publication, ...]) -> None:
+        """逆序恢复未确认的批次。旧版单页意图仍由后台启动时只读核对。"""
+        assert self._store is not None
+        for pub in reversed(publications):
+            if pub.batch_id is None:
+                continue
+            state = await self._file_work(lambda item=pub: self._files.undo_publication(item))
+            await self._store.settle(pub.identity, state)
+
+    async def publish_memory_batch(
+        self,
+        work: SegmentWork,
+        changes: tuple[tuple[Publication, str | None], ...],
+        *,
+        citations: tuple[tuple[str, str, int], ...],
+        memory_moves: tuple[tuple[str, str], ...],
+    ) -> None:
+        """结案前复核磁盘来源，使用持久化撤销记录保护跨文件发布。"""
+        store = self._store
+        if store is None:
+            raise HostStateError("后台整理缺少笔记存储。")
+
+        async def publish() -> None:
+            async with self._lock:
+                if self._closing:
+                    raise HostStateError("Notebook 已开始关闭。")
+                existing = await store.segments_for_path(work.path, include_deleted=True)
+                source = next((s for s in existing if s.seg_id == work.seg_id), None)
+                if source is None or source.seg_rev != work.target_rev:
+                    raise NotebookError("整理来源段已更新。", code="source_changed")
+
+                def check_source() -> None:
+                    # 同文件追加其他段不影响当前段；直接改盘则不能依赖上次扫描的修订号。
+                    target = self._files.target(work.path, note=True)
+                    current: tuple[NoteSegment, ...] = ()
+                    if target.is_file():
+                        note = self._files.read_target(target)
+                        current = parse_segments(
+                            work.path,
+                            note.content,
+                            body_start=note.body_start,
+                            occurred_at=note.occurred_at,
+                            existing=existing,
+                        )
+                    segment = next((s for s in current if s.seg_id == work.seg_id), None)
+                    if source.status == "deleted" and segment is None:
+                        return
+                    if segment is None or segment.seg_rev != work.target_rev:
+                        raise NotebookError("磁盘上的整理来源段已变化。", code="source_changed")
+
+                intents = await self._file_work(lambda: self._files.prepare_publications(changes))
+                pending: list[Publication] = []
+                try:
+                    for intent in intents:
+                        await store.intend(intent)
+                        pending.append(intent)
+                    await self._file_work(check_source)
+                    for pub, content in changes:
+                        if content is None:
+                            await self._file_work(
+                                lambda p=pub: self._files.delete(p.path, p.expected_version)
+                            )
+                        else:
+                            await self._file_work(lambda p=pub: self._files.parents(p.path))
+                            await self._file_work(
+                                lambda p=pub, text=content: self._files.write(
+                                    p.path, text, p.expected_version
+                                )
+                            )
+                    # 写入多页时外部编辑器不受插件锁约束，结案前再核对一次来源。
+                    if changes:
+                        await self._file_work(check_source)
+                    deleted = tuple(pub.path for pub, content in changes if content is None)
+                    await store.complete_work(
+                        work,
+                        citations=citations,
+                        deleted_memory_paths=deleted,
+                        memory_moves=memory_moves,
+                        publications=intents,
+                    )
+                except BaseException:
+                    await self._rollback_publications(tuple(pending))
+                    raise
+
+                # 此时文件和引用已提交；派生索引即使重启也可由首次同步重建。
+                for pub, content in changes:
+                    if content is not None:
+                        note = await self._file_work(lambda p=pub: self._files.read(p.path))
+                        await self._register(note)
+                if deleted:
+                    await store.remove(deleted)
+
+        await self._finish_publication(publish)
+
+    async def read_home_note(self) -> ParsedNote | None:
+        """单文件读取常驻 HOME.md（文件不存在时返回 None，不扫全盘）。"""
+        if not self._home_path:
+            return None
+        return await self.read_memory_note(self._home_path)
+
+    async def load_home_snapshot(self) -> HomeSnapshot | None:
+        """构造当前磁盘 HOME.md 的冻结快照；文件缺失时返回 None。"""
+        try:
+            note = await self.read_home_note()
+        except NotebookError:
+            # 目录材料会暴露磁盘错误，单篇坏文件不能让前台永久超窗或无法回复。
+            return None
+        if note is None or estimate_text_tokens(note.content) > self._home_max_tokens:
+            return None
+        return HomeSnapshot(path=note.path, version=note.version, content=note.content)
+
+    async def read_segment_record(self, seg_id: str) -> NoteSegment | None:
+        """按段 ID 查询已登记事件段，供压缩恢复补齐使用。"""
+        if self._store is None:
+            return None
+        return await self._store.get_segment(seg_id)
+
+    async def read_document_text(self, path: str) -> tuple[str, str] | None:
+        """按精确路径读取当前文档版本号与全文，供压缩恢复版本核验使用。"""
+        note = await self.read_memory_note(path)
+        if note is None:
+            return None
+        return note.version, note.content
+
+    async def recall_segments(self, query: str, limit: int = 8) -> tuple[SegmentHit, ...]:
+        """执行日常聊天自动预检所需的段级混合检索（仅主体隔离，零全盘扫盘）。"""
+        if self._store is None:
+            return ()
+        candidates = await self._store.search_segments(query, limit=limit, conversational=True)
+        # 自动回想可能早于本轮目录同步，向量计算期间也允许外部编辑。只复验候选文件，
+        # 旧版本、删除或读取失败的片段均不进入模型请求。
+        versions: dict[str, str | None] = {}
+        valid: list[SegmentHit] = []
+        for hit in candidates:
+            if hit.path not in versions:
+                try:
+                    current = await self.read_memory_note(hit.path)
+                except NotebookError:
+                    current = None
+                versions[hit.path] = current.version if current is not None else None
+            if versions[hit.path] == hit.file_version:
+                valid.append(hit)
+        return tuple(valid)
 
     async def publish_memory_write(
         self,
@@ -1022,39 +1363,52 @@ class Notebook:
         scan = await self.synchronize()
         notes = {note.path: note for note in scan.notes}
         items: list[JsonValue] = []
-        candidates: tuple[EvidenceSnapshot, ...] = ()
+        versions: dict[str, str] = {}
         if self._store is not None:
             candidates = await self._store.search(query, path=prefix, limit=100)
-            paths = [decode_object(item.source_json.encode()).get("path") for item in candidates]
-        else:
-            terms = query_terms(query)
-            matched_paths: list[tuple[int, str]] = []
-            for note in scan.notes:
-                folded = note.content.casefold()
-                coverage = sum(term in folded for term in terms)
-                if coverage:
-                    matched_paths.append((coverage, note.path))
-            paths = [p for _, p in sorted(matched_paths, key=lambda item: (-item[0], item[1]))]
-        if self._store is not None:
-            scan = await self.synchronize()
-            notes = {note.path: note for note in scan.notes}
-            versions = {
-                decode_object(item.source_json.encode()).get("path"): decode_object(
-                    item.source_json.encode()
-                ).get("file_version")
-                for item in candidates
-            }
-            paths = [
-                p
-                for p in paths
-                if isinstance(p, str) and p in notes and notes[p].version == versions.get(p)
-            ]
-        for candidate in paths:
-            if not isinstance(candidate, str) or candidate not in notes:
+            for item in candidates:
+                src = decode_object(item.source_json.encode())
+                candidate_path = src.get("path")
+                version = src.get("file_version")
+                if isinstance(candidate_path, str) and isinstance(version, str):
+                    versions[candidate_path] = version
+
+        # 段索引不包含文件头。显式搜索单独匹配缓存中的标题和元数据，
+        # 避免把它们当成事件段交给后台模型，同时保留原有段命中的相对顺序。
+        terms = query_terms(query)
+        matches: list[tuple[int, str]] = []
+        for note in scan.notes:
+            if prefix and note.path != prefix and not note.path.startswith(prefix + "/"):
                 continue
-            if prefix and candidate != prefix and not candidate.startswith(prefix + "/"):
+            if self._store is None:
+                searchable = note.content
+            else:
+                title = _DOCUMENT_TITLE.match(note.content, note.body_start)
+                end = title.end() if title else note.body_start
+                if end == 0:
+                    continue
+                searchable = note.content[:end]
+            folded = searchable.casefold()
+            coverage = sum(term in folded for term in terms)
+            if coverage:
+                matches.append((coverage, note.path))
+
+        # 标题或摘要完整命中时不能被纯语义候选挤出结果上限。
+        paths = [name for _, name in sorted(matches, key=lambda item: (-item[0], item[1]))]
+        for candidate in dict.fromkeys((*paths, *versions)):
+            if candidate not in notes:
                 continue
             note = notes[candidate]
+            if self._store is not None:
+                # 向量等待期间外部文件可能变化，按候选逐个复验，达到上限即停止。
+                current = await self.read_memory_note(candidate)
+                if current is None:
+                    await self._store.remove((candidate,))
+                    continue
+                if current.version != versions.get(candidate, note.version):
+                    await self._register(current)
+                    continue
+                note = current
             snippet = search_snippet(note.content, query, body_start=note.body_start)
             items.append(
                 {
@@ -1129,6 +1483,44 @@ class Notebook:
                 group = 3
             return group, -note.occurred_at, note.path
 
+        home_note = next(
+            (note for note in scan.notes if note.path.casefold() == self._home_path.casefold()),
+            None,
+        )
+        home_issue: JsonObject | None = None
+        if (
+            home_note is not None
+            and estimate_text_tokens(home_note.content) > self._home_max_tokens
+        ):
+            home_issue = {
+                "path": home_note.path,
+                "code": "home_budget_exceeded",
+                "error": f"主页超过 {self._home_max_tokens} token，已暂停常驻，请精简正文。",
+            }
+            home_note = None
+        # 存在常驻 HOME.md 时不再向每轮动态尾部塞入目录列表，保证常驻上下文不随笔记增长。
+        if home_note is not None:
+            skill_scan = (
+                await self._io(lambda: self._files.scan(self._skills_dir, optional_directory=True))
+                if self._skills_dir
+                else scan
+            )
+            issues = list[JsonValue](scan.issues)
+            if self._skills_dir:
+                issues.extend(issue for issue in skill_scan.issues if issue not in scan.issues)
+            return {
+                "skills": list[JsonValue](skill_scan.skills),
+                "skills_directory": self._skills_dir,
+                "incomplete": bool(issues),
+                "issues": issues,
+                "home_note": {
+                    "path": home_note.path,
+                    "version": home_note.version,
+                },
+                "notes_index": [],
+                "notes_truncated": False,
+            }
+
         notes = sorted(
             (
                 note
@@ -1163,6 +1555,8 @@ class Notebook:
             else scan
         )
         issues = list[JsonValue](scan.issues)
+        if home_issue is not None:
+            issues.append(home_issue)
         if self._skills_dir:
             issues.extend(issue for issue in skill_scan.issues if issue not in scan.issues)
         return {
@@ -1216,7 +1610,21 @@ class Notebook:
             )
         else:
             page = await self.evidence.read_evidence_cursor(cursor, max_chars=page_chars)
-        return self._page(page, requested)
+        rendered = self._page(page, requested)
+        # 若本次读取坐标与唯一活跃事件段对齐，附带 seg_id 与 content_hash 供压缩书签锚定。
+        if self._store is not None and page.slice is not None:
+            canonical_path = rendered.get("path")
+            if isinstance(canonical_path, str):
+                segments = await self._store.segments_for_path(canonical_path)
+                matched = [
+                    seg
+                    for seg in segments
+                    if seg.start_char >= page.slice.start and seg.end_char <= page.slice.end
+                ]
+                if len(matched) == 1:
+                    rendered["seg_id"] = matched[0].seg_id
+                    rendered["content_hash"] = matched[0].content_hash
+        return rendered
 
     def _page(self, page: EvidencePage, requested: str) -> JsonObject:
         """校验游标归属并构造分页返回结构。"""
@@ -1305,6 +1713,8 @@ class NotebookSettings(BaseModel):
     seed_examples: bool = True
     notes_index_limit: int = Field(default=32, ge=0)
     notes_summary_chars: int = Field(default=140, gt=0)
+    home_path: str = Field(default="HOME.md")
+    home_max_tokens: int = Field(default=1200, gt=0)
     consolidation: ConsolidationSettings = Field(default_factory=ConsolidationSettings)
     embedding: EmbeddingSettings | None = None
 
@@ -1521,6 +1931,8 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
             consolidation=settings.consolidation,
             notes_index_limit=settings.notes_index_limit,
             notes_summary_chars=settings.notes_summary_chars,
+            home_path=settings.home_path,
+            home_max_tokens=settings.home_max_tokens,
         )
         await notebook.start()
 
@@ -1647,6 +2059,10 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
             snapshot=notebook.snapshot,
             health=notebook.memory.health,
             prepare_request=notebook.prepare_request,
+            load_home=notebook.load_home_snapshot,
+            read_segment=notebook.read_segment_record,
+            read_document=notebook.read_document_text,
+            search_segments=notebook.recall_segments,
         )
 
     return PluginBlueprint(

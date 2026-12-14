@@ -35,6 +35,13 @@ _VIDEO_TOKENS_PER_SECOND = 290
 # ---------------------------------------------------------------------------
 
 
+def estimate_text_tokens(text: str) -> int:
+    """使用与整包容量评估一致的字符启发式估算纯文本 token 数。"""
+    ascii_characters = sum(character.isascii() for character in text)
+    other_characters = len(text) - ascii_characters
+    return math.ceil(ascii_characters / 4) + other_characters
+
+
 def estimate_tokens(payload: Mapping[str, object]) -> int:
     """使用统一的文本/图片分块/音频时长启发式估算已编译 SDK 请求的输入 token 数。"""
     request = dict(payload)
@@ -45,10 +52,7 @@ def estimate_tokens(payload: Mapping[str, object]) -> int:
             media_tokens += tokens
 
     text = encode(request)
-    ascii_characters = sum(character.isascii() for character in text)
-    other_characters = len(text) - ascii_characters
-    text_tokens = math.ceil(ascii_characters / 4) + other_characters
-    return text_tokens + media_tokens
+    return estimate_text_tokens(text) + media_tokens
 
 
 def _project_messages(value: object) -> tuple[object, int]:

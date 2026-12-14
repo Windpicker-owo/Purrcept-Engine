@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import cast
 from uuid import uuid4
 
-from purrcept_core.models import SystemInstruction
+from purrcept_core.models import SystemInstruction, SystemReminder
 
 from purrcept_engine.domain.context.history import DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES
 from purrcept_engine.domain.evidence.ports import EvidenceStore
@@ -26,6 +26,8 @@ from purrcept_engine.domain.subject.ports import ActionCallback, CoordinatorStor
 from purrcept_engine.domain.subject.proactive import ProactiveThinking
 from purrcept_engine.domain.subject.session import (
     ContinuousSession,
+    LoadHome,
+    MaterializeRecovery,
     PrepareHistory,
     RefreshState,
 )
@@ -59,6 +61,11 @@ class SubjectService:
         expression_sink: ExpressionSink | None = None,
         media_cleanup_threshold_bytes: int = DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
         evidence_page_chars: int = 8000,
+        load_home: LoadHome | None = None,
+        materialize_recovery: MaterializeRecovery | None = None,
+        build_recall: Callable[[tuple[InputRecord, ...], str], Awaitable[SystemReminder | None]]
+        | None = None,
+        enable_pin_quote: bool = False,
     ) -> None:
         self.store = store
         self.evidence_store = evidence_store
@@ -77,6 +84,10 @@ class SubjectService:
         self.compact_sleep_history = compact_sleep_history
         self.expression_sink = expression_sink
         self.evidence_page_chars = evidence_page_chars
+        self.load_home = load_home
+        self.materialize_recovery = materialize_recovery
+        self.build_recall = build_recall
+        self.enable_pin_quote = enable_pin_quote
         self.session = ContinuousSession(
             store,
             "foreground",

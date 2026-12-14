@@ -48,12 +48,14 @@ class MinimumWakeAssessment:
 
 @dataclass(frozen=True, slots=True)
 class SessionRecord:
-    """前台连续会话的已提交版本号、Core 检查点 JSON 与在途轮次标识。"""
+    """前台连续会话的已提交版本号、检查点、冻结 HOME 快照、压缩书签与在途轮次标识。"""
 
     scope: SessionScope
     version: int
     checkpoint_json: str | None
     active_turn: str | None
+    home_snapshot_json: str | None = None
+    bookmarks_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

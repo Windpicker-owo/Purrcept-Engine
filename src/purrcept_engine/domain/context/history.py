@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
@@ -33,9 +33,19 @@ from purrcept_core.models import (
 )
 from purrcept_core.models.effects import Generate
 
+from purrcept_engine.domain.context.bookmarks import (
+    advance_compaction,
+    decode_bookmarks,
+    encode_bookmarks,
+)
 from purrcept_engine.domain.context.capacity import CapacityAssessment, CapacityError, UsageMeter
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint
 from purrcept_engine.domain.context.delivery import CapacityCheck, ToolDeliveryGate
+from purrcept_engine.domain.context.home_note import (
+    HomeSnapshot,
+    decode_home_snapshot,
+    encode_home_snapshot,
+)
 from purrcept_engine.domain.context.maintenance import (
     SUMMARY_PROMPT,
     MaintenanceStore,
@@ -55,6 +65,7 @@ from purrcept_engine.domain.context.presentation import (
     DynamicState,
     receipt_messages_view,
 )
+from purrcept_engine.domain.context.recovery import MemoryLayout, TurnMemory
 from purrcept_engine.domain.model_requests.models import (
     AttemptEvidence,
     AttemptStart,
@@ -75,7 +86,7 @@ from purrcept_engine.domain.model_requests.service import (
 )
 from purrcept_engine.errors import HostStateError
 from purrcept_engine.serialization import encode
-from purrcept_engine.values import decode_object
+from purrcept_engine.values import JsonObject, JsonValue, decode_object
 
 if TYPE_CHECKING:
     from purrcept_engine.domain.subject.models import SessionRecord, SessionScope
@@ -83,12 +94,16 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES = 30_000_000
+DEFAULT_TOOL_PRUNE_KEEP_TURNS = 4
+DEFAULT_TOOL_PRUNE_MAX_CHARS = 1500
+DEFAULT_TOOL_PRUNE_TRIGGER_RATIO = 0.65
 
 EXPIRED_AUDIO_PROMPT = PromptTemplate("context.expired_audio", "历史语音输入已过期")
 EXPIRED_IMAGE_PROMPT = PromptTemplate("context.expired_image", "历史图片已过期")
 EXPIRED_VIDEO_PROMPT = PromptTemplate("context.expired_video", "历史视频已过期")
 
 type SourceLayout = Callable[[ConversationCheckpoint], ModelRequest]
+type CandidateLayout = Callable[[ConversationCheckpoint], Awaitable[ModelRequest]]
 
 
 class HistoryContext(Protocol):
@@ -209,6 +224,247 @@ class HistoryMedia:
                     request_bytes,
                     self.threshold_bytes,
                 )
+        messages = self.project(request.messages)
+        return request if messages is request.messages else replace(request, messages=messages)
+
+
+# ---------------------------------------------------------------------------
+# 确定性旧工具文本微压缩（Microcompaction）
+# ---------------------------------------------------------------------------
+
+
+def _fold_play_action_payload(payload: JsonObject, original_chars: int) -> str | None:
+    """折叠 play_action 旧回执中的大段输出与结果，保留调用身份与回执版本。"""
+    if (
+        payload.get("type") not in ("ActionReceipt", "ActionRecord")
+        or payload.get("folded") is True
+    ):
+        return None
+    compact: JsonObject = {}
+    for key in ("type", "action_id", "state", "finished_at", "evidence_ref", "result_equals_call"):
+        if key in payload:
+            compact[key] = payload[key]
+    changed = False
+    raw_calls = payload.get("calls")
+    if isinstance(raw_calls, list):
+        folded_calls: list[JsonValue] = []
+        for raw_call in raw_calls:
+            if not isinstance(raw_call, dict):
+                folded_calls.append(raw_call)
+                continue
+            entry: JsonObject = {}
+            for key in (
+                "call_id",
+                "path",
+                "state",
+                "receipt_revision",
+                "started_at",
+                "finished_at",
+                "error_type",
+                "error",
+            ):
+                if key in raw_call:
+                    entry[key] = raw_call[key]
+            if "result" in raw_call:
+                encoded_res = encode(raw_call["result"])
+                if len(encoded_res) > 240:
+                    entry["result"] = (
+                        f"[旧调用结果已折叠，原长 {len(encoded_res)} 字符；"
+                        "需要详情请用 read_evidence 查看 evidence_ref]"
+                    )
+                    changed = True
+                else:
+                    entry["result"] = raw_call["result"]
+            folded_calls.append(entry)
+        compact["calls"] = folded_calls
+    for field_name in ("output", "result", "error"):
+        if field_name not in payload:
+            continue
+        encoded_val = encode(payload[field_name])
+        if len(encoded_val) > 240:
+            compact[field_name] = (
+                f"[旧{field_name}已折叠，原长 {len(encoded_val)} 字符；需要请 read_evidence]"
+            )
+            changed = True
+        else:
+            compact[field_name] = payload[field_name]
+    if not changed:
+        return None
+    compact["folded"] = True
+    compact["original_chars"] = original_chars
+    rendered = encode(compact)
+    return rendered if len(rendered) < original_chars else None
+
+
+def _fold_read_evidence_payload(payload: JsonObject, original_chars: int) -> str | None:
+    """折叠 read_evidence 旧返回中的大段正文，保留原证据身份、范围与 slice_ref 供重读。"""
+    if payload.get("folded") is True:
+        return None
+    item = payload.get("item")
+    if not isinstance(item, dict):
+        return None
+    orig_text = item.get("text")
+    if not isinstance(orig_text, str) or len(orig_text) <= 240:
+        return None
+    compact_item: JsonObject = {
+        key: item[key] for key in ("id", "version", "kind", "occurred_at") if key in item
+    }
+    compact_item["text"] = (
+        f"[旧证据原文已折叠，原长 {len(orig_text)} 字符；需要时请用 read_evidence 重读]"
+    )
+    compact: JsonObject = {
+        key: payload[key]
+        for key in ("level", "range", "slice_ref", "next_cursor", "stored_ref")
+        if key in payload
+    }
+    compact["item"] = compact_item
+    compact["folded"] = True
+    compact["original_chars"] = original_chars
+    rendered = encode(compact)
+    return rendered if len(rendered) < original_chars else None
+
+
+def _fold_tool_text(tool_name: str | None, text: str, max_chars: int) -> str | None:
+    if len(text) <= max_chars:
+        return None
+    try:
+        payload = decode_object(text.encode("utf-8"))
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        # 结构化回执即使仍然较长也不能走纯文本截断，否则下一轮会丢失调用身份和版本。
+        if tool_name == "play_action":
+            return _fold_play_action_payload(payload, len(text))
+        if tool_name == "read_evidence":
+            return _fold_read_evidence_payload(payload, len(text))
+    if "[旧工具返回已折叠" in text:
+        return None
+    stub = text[:200] + f"\n...[旧工具返回已折叠，原长 {len(text)} 字符；如需完整内容请重新读取]"
+    return stub if len(stub) < len(text) else None
+
+
+def _fold_tool_message(message: Message, max_chars: int) -> Message:
+    if message.role is not MessageRole.TOOL:
+        return message
+    changed = False
+    new_blocks: list[ContentBlock] = []
+    for block in message.content:
+        if isinstance(block, ToolResultBlock):
+            parts: list[ContentBlock] = []
+            block_changed = False
+            for part in block.content:
+                if isinstance(part, TextBlock):
+                    folded = _fold_tool_text(message.name, part.text, max_chars)
+                    if folded is not None:
+                        parts.append(replace(part, text=folded))
+                        block_changed = True
+                        continue
+                parts.append(part)
+            if block_changed:
+                new_blocks.append(replace(block, content=tuple(parts)))
+                changed = True
+                continue
+        new_blocks.append(block)
+    return replace(message, content=tuple(new_blocks)) if changed else message
+
+
+def prune_history_tools(
+    checkpoint: ConversationCheckpoint,
+    *,
+    keep_turns: int = DEFAULT_TOOL_PRUNE_KEEP_TURNS,
+    max_chars: int = DEFAULT_TOOL_PRUNE_MAX_CHARS,
+    protected_message_indices: Iterable[int] = (),
+) -> ConversationCheckpoint:
+    """确定性折叠距今超过 keep_turns 轮的大段旧工具返回，降低全量摘要压缩频率。"""
+    if keep_turns < 0 or max_chars < 256:
+        raise ValueError("旧工具微压缩参数无效。")
+    history = checkpoint.history
+    cutoff_turn = len(history.turn_boundaries) - keep_turns
+    if cutoff_turn <= 0:
+        return checkpoint
+    cutoff_msg = history.turn_boundaries[cutoff_turn - 1]
+    protected = frozenset(protected_message_indices)
+    older = history.messages[:cutoff_msg]
+    projected = tuple(
+        msg if idx in protected else _fold_tool_message(msg, max_chars)
+        for idx, msg in enumerate(older)
+    )
+    if projected == older:
+        return checkpoint
+    return replace(
+        checkpoint,
+        history=replace(history, messages=(*projected, *history.messages[cutoff_msg:])),
+    )
+
+
+class HistoryToolPruning:
+    """单轮处理内冻结的旧工具文本微压缩控制器，触发后在检查点提交时持久化折叠结果。"""
+
+    def __init__(
+        self,
+        prunable_messages: int,
+        *,
+        compiler: MaterialCompiler,
+        max_chars: int = DEFAULT_TOOL_PRUNE_MAX_CHARS,
+        trigger_ratio: float = DEFAULT_TOOL_PRUNE_TRIGGER_RATIO,
+    ) -> None:
+        if prunable_messages < 0 or max_chars < 256 or not 0 < trigger_ratio <= 1:
+            raise ValueError("旧工具微压缩边界或阈值配置无效。")
+        self.prunable_messages = prunable_messages
+        self.compiler = compiler
+        self.max_chars = max_chars
+        self.trigger_ratio = trigger_ratio
+        self._original_prefix: tuple[Message, ...] = ()
+        self._pruned_prefix: tuple[Message, ...] | None = None
+
+    def project(self, messages: tuple[Message, ...]) -> tuple[Message, ...]:
+        """将已触发的旧工具折叠前缀投影到检查点消息序列。"""
+        if self._pruned_prefix is None:
+            return messages
+        if len(messages) < self.prunable_messages:
+            raise RuntimeError("旧工具微压缩边界超出实际历史。")
+        older = messages[: self.prunable_messages]
+        if older == self._pruned_prefix:
+            return messages
+        if older != self._original_prefix:
+            raise RuntimeError("已折叠的旧工具历史前缀在轮次中发生变化。")
+        return (*self._pruned_prefix, *messages[self.prunable_messages :])
+
+    def prepare(
+        self,
+        request: ModelRequest,
+        *,
+        model: str,
+        capacity: CapacityCheck,
+        measured_request: ModelRequest | None = None,
+    ) -> ModelRequest:
+        """在容量逼近微压缩阈值时确定性折叠旧工具文本；未达阈值或无大文本时不改前缀。"""
+        if self._pruned_prefix is None and self.prunable_messages:
+            target = measured_request or request
+            materials, _ = self.compiler(target, model=model)
+            payload = decode_object(materials.encode("utf-8")).get("payload")
+            if not isinstance(payload, dict):
+                raise TypeError("SDK 编译材料必须包含 payload 对象。")
+            try:
+                assessment = capacity(payload)
+            except CapacityError as error:
+                if error.code != "over_capacity" or error.assessment is None:
+                    raise
+                assessment = error.assessment
+            ratio = assessment.estimate.input_units / assessment.input_budget
+            if ratio >= self.trigger_ratio:
+                older = request.messages[: self.prunable_messages]
+                pruned = tuple(_fold_tool_message(msg, self.max_chars) for msg in older)
+                if pruned != older:
+                    self._original_prefix = older
+                    self._pruned_prefix = pruned
+                    _logger.info(
+                        "[旧工具微压缩] 请求占用 %.1f%%（>= %.1f%%），"
+                        "确定性折叠前 %d 条历史中的超长工具返回。",
+                        ratio * 100.0,
+                        self.trigger_ratio * 100.0,
+                        self.prunable_messages,
+                    )
         messages = self.project(request.messages)
         return request if messages is request.messages else replace(request, messages=messages)
 
@@ -388,6 +644,10 @@ class HistoryMaintenance:
         source_model: str,
         source_capacity: CapacityCheck,
         deadline: float,
+        candidate_layout: CandidateLayout | None = None,
+        clear_home_snapshot: bool = False,
+        home_snapshot_json: str | None = None,
+        bookmarks_json: str | None = None,
     ) -> HistoryResult:
         """对冻结历史区间生成摘要并安装；若远端报超窗则减半区间重试。"""
         self._check()
@@ -418,6 +678,10 @@ class HistoryMaintenance:
                         source_layout=source_layout,
                         source_model=source_model,
                         source_capacity=source_capacity,
+                        candidate_layout=candidate_layout,
+                        clear_home_snapshot=clear_home_snapshot,
+                        home_snapshot_json=home_snapshot_json,
+                        bookmarks_json=bookmarks_json,
                     )
                 except ModelContextWindowError:
                     if source.turn_count == 1:
@@ -441,6 +705,10 @@ class HistoryMaintenance:
         source_layout: SourceLayout,
         source_model: str,
         source_capacity: CapacityCheck,
+        candidate_layout: CandidateLayout | None = None,
+        clear_home_snapshot: bool = False,
+        home_snapshot_json: str | None = None,
+        bookmarks_json: str | None = None,
     ) -> HistoryResult:
         reservation = await self._reserve(source)
         if reservation != "reserved":
@@ -485,14 +753,25 @@ class HistoryMaintenance:
 
             summary = summary_message(source, text)
             candidate = candidate_checkpoint(source, summary)
+            # 压缩会改变主页前缀和书签可见性。安装前必须计量真正要发出的候选请求。
+            projected = (
+                await candidate_layout(candidate)
+                if candidate_layout is not None
+                else await prepare_off_loop(lambda: source_layout(candidate))
+            )
             after = await prepare_off_loop(
-                lambda: _assessment(
-                    source_layout(candidate), source_model, source_capacity, self.compiler
-                )
+                lambda: _assessment(projected, source_model, source_capacity, self.compiler)
             )
             proposal = build_summary_proposal(
                 source, summary, summary_request_id=capture.request_id, before=before, after=after
             )
+            if clear_home_snapshot or home_snapshot_json is not None or bookmarks_json is not None:
+                proposal = replace(
+                    proposal,
+                    clear_home_snapshot=clear_home_snapshot,
+                    home_snapshot_json=home_snapshot_json,
+                    bookmarks_json=bookmarks_json,
+                )
             budget.check()
             self._check()
             installed = await self.store.install_summary(proposal)
@@ -602,12 +881,14 @@ class HistoryPreparation:
         assess: CapacityCheck,
         context: HistoryContext,
         usage: UsageMeter | None = None,
+        load_home: Callable[[], Awaitable[HomeSnapshot | None]] | None = None,
     ) -> None:
         self.compiler = compiler
         self.store, self.maintenance = store, maintenance
         self.backend, self.model, self.assess, self.context = backend, model, assess, context
         self.last_failure: str | None = None
         self.usage = usage
+        self.load_home = load_home
 
     async def __call__(
         self,
@@ -627,10 +908,27 @@ class HistoryPreparation:
         if checkpoint_json is not None:
             checkpoint = await prepare_off_loop(lambda: decode_checkpoint(checkpoint_json))
 
-        def layout(candidate: ConversationCheckpoint | None) -> ModelRequest:
+        memory = dynamic.memory
+        if memory is None:
+            memory = TurnMemory(await self.load_home() if self.load_home is not None else None)
+        previous_marks = decode_bookmarks(session.bookmarks_json)
+        initial = await memory.layout(
+            instructions,
+            checkpoint,
+            decode_home_snapshot(session.home_snapshot_json),
+            previous_marks,
+            dynamic.host_payload,
+        )
+
+        def layout(
+            candidate: ConversationCheckpoint | None,
+            material: MemoryLayout = initial,
+        ) -> ModelRequest:
             tail, observation = (
                 NotesIndexHistory(dynamic.notes_index_instance, candidate).project(dynamic)
-                if session.scope == "foreground" and dynamic.notes_index_instance is not None
+                if session.scope == "foreground"
+                and dynamic.notes_index_instance is not None
+                and material.home is None
                 else (dynamic, None)
             )
             preview = preview_request(
@@ -638,14 +936,23 @@ class HistoryPreparation:
                 self.model,
                 candidate,
                 message,
-                instructions=instructions,
+                instructions=material.instructions,
                 tools=tools,
                 settings=settings,
                 dynamic=tail,
                 max_requests=budget.max_requests,
             )
+            preview = DynamicReminder(tail).apply(preview, material.reminders)
             if observation is not None:
                 preview = replace(preview, messages=(*preview.messages, observation))
+            prunable_boundary = (
+                candidate.history.turn_boundaries[
+                    len(candidate.history.turn_boundaries) - DEFAULT_TOOL_PRUNE_KEEP_TURNS - 1
+                ]
+                if candidate is not None
+                and len(candidate.history.turn_boundaries) > DEFAULT_TOOL_PRUNE_KEEP_TURNS
+                else 0
+            )
             return ToolDeliveryGate(compiler=self.compiler).prepare(
                 preview,
                 model=self.model,
@@ -658,6 +965,10 @@ class HistoryPreparation:
                     else 0,
                     compiler=self.compiler,
                     threshold_bytes=self.context.media_cleanup_threshold_bytes,
+                ),
+                history_tools=HistoryToolPruning(
+                    prunable_boundary,
+                    compiler=self.compiler,
                 ),
             )
 
@@ -723,6 +1034,14 @@ class HistoryPreparation:
             )
         if source is None:
             return session
+        advanced = advance_compaction(previous_marks, compacted_version=source.source_version + 1)
+
+        async def candidate_layout(candidate: ConversationCheckpoint) -> ModelRequest:
+            material = await memory.layout(
+                instructions, candidate, memory.latest_home, advanced, dynamic.host_payload
+            )
+            return await prepare_off_loop(lambda: layout(candidate, material))
+
         budget.check()
         try:
             await self.maintenance.run(
@@ -731,6 +1050,10 @@ class HistoryPreparation:
                 source_model=self.model,
                 source_capacity=self.assess,
                 deadline=budget.deadline,
+                candidate_layout=candidate_layout,
+                clear_home_snapshot=memory.latest_home is None,
+                home_snapshot_json=encode_home_snapshot(memory.latest_home),
+                bookmarks_json=encode_bookmarks(advanced),
             )
         except (SummaryError, CapacityError, ModelError, TimeoutError) as error:
             budget.check()

@@ -1,14 +1,16 @@
-"""主脑前台四个 Core 工具（play_action/read_evidence/plan_wakeup/resolve_plan）与指令组装。"""
+"""主脑前台 Core 工具（play_action/read_evidence/plan_wakeup/resolve_plan/pin_quote）与指令组装。"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from functools import wraps
+from uuid import uuid4
 
 from purrcept_core.models import ContentBlock, SystemInstruction, TextBlock
 from purrcept_core.models.tools import FunctionTool, ToolContext, ToolResult, ToolSet
 from pydantic import ValidationError
 
+from purrcept_engine.domain.context.bookmarks import MAX_PINNED_QUOTE_CHARS, PinnedQuote
 from purrcept_engine.domain.context.delivery import (
     ToolDelivery,
     ToolDeliveryGate,
@@ -96,7 +98,7 @@ def foreground_instructions(
 
 
 class ForegroundTools:
-    """绑定到单次前台轮次的四个核心工具：play_action、read_evidence、plan_wakeup、resolve_plan。"""
+    """绑定单次前台轮次的行动、证据和计划工具，按宿主配置提供原话钉选。"""
 
     def __init__(
         self,
@@ -108,6 +110,7 @@ class ForegroundTools:
         check: Callable[[], None],
         delivery: ToolDeliveryGate | None = None,
         page_chars: int = 8000,
+        on_pin_quote: Callable[[PinnedQuote], None] | None = None,
     ) -> None:
         self.store = store
         self._play_action = play_action
@@ -116,20 +119,22 @@ class ForegroundTools:
         self.check = check
         self.delivery = delivery
         self.page_chars = page_chars
-        self.tools = ToolSet(
-            (
-                FunctionTool(
-                    self._deliver_action, name="play_action", description=self.play_action.__doc__
-                ),
-                FunctionTool(
-                    self._deliver_evidence,
-                    name="read_evidence",
-                    description=self.read_evidence.__doc__,
-                ),
-                FunctionTool(self.plan_wakeup),
-                FunctionTool(self.resolve_plan),
-            )
-        )
+        self._on_pin_quote = on_pin_quote
+        registered: list[FunctionTool] = [
+            FunctionTool(
+                self._deliver_action, name="play_action", description=self.play_action.__doc__
+            ),
+            FunctionTool(
+                self._deliver_evidence,
+                name="read_evidence",
+                description=self.read_evidence.__doc__,
+            ),
+            FunctionTool(self.plan_wakeup),
+            FunctionTool(self.resolve_plan),
+        ]
+        if on_pin_quote is not None:
+            registered.append(FunctionTool(self.pin_quote))
+        self.tools = ToolSet(tuple(registered))
 
     @model_input_boundary
     async def play_action(self, action_code: str) -> ToolResult:
@@ -315,3 +320,26 @@ class ForegroundTools:
         result = await self.store.resolve_plan(id, outcome, evidence)
         self._wakeup_committed()
         return result.model_dump_json()
+
+    @model_input_boundary
+    async def pin_quote(self, evidence_id: str, quote: str, source_context: str = "") -> str:
+        """钉选一句关键原话进压缩恢复书签（最多保留 4 条、单条限 160 字、跨两次压缩自动淘汰）。"""
+        self.check()
+        clean_id = evidence_id.strip()
+        clean_quote = " ".join(quote.split())
+        if not clean_id or not clean_quote:
+            raise EvidenceInputError("evidence_id 与 quote 必须为非空字符串。")
+        snapshot = await self.store.get_evidence(clean_id)
+        if snapshot is None or clean_quote not in " ".join(snapshot.text.split()):
+            raise EvidenceInputError("请提供有效的证据 ID 和该证据中的连续原话。")
+        self.check()
+        item = PinnedQuote(
+            quote_id=uuid4().hex[:12],
+            evidence_id=clean_id,
+            text=clean_quote[:MAX_PINNED_QUOTE_CHARS],
+            occurred_at=snapshot.occurred_at,
+            source_context=source_context.strip()[:64],
+        )
+        if self._on_pin_quote is not None:
+            self._on_pin_quote(item)
+        return item.model_dump_json()

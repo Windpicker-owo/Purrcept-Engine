@@ -185,6 +185,7 @@ class QQService:
                 native_identity,
                 sender,
                 id_text(message.get("sender_name")).strip() or None,
+                reply_to_native_event_id=id_text(message.get("reply_message_id")).strip() or None,
             )
             # 先按原生事件摘要核对重放，避免重连后因缓存/贴纸变化误判为新事件
             if await self._replay_native(source, payload, received):
@@ -312,6 +313,7 @@ class QQService:
                 native_id,
                 sender,
                 id_text(message.get("sender_name")).strip() or None,
+                reply_to_native_event_id=id_text(message.get("reply_message_id")).strip() or None,
             ),
             text,
             occurred,

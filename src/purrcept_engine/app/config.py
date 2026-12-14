@@ -479,6 +479,7 @@ class ContextSettings(_Settings):
     media_cleanup_threshold_mb: PositiveInt = 30
     unknown_call_protection_seconds: PositiveSeconds = 86400.0
     page_chars: PositiveInt = 8000
+    recall_mode: Literal["off", "shadow", "inject"] = "shadow"
 
     @property
     def media_cleanup_threshold_bytes(self) -> int:

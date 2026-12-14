@@ -350,9 +350,25 @@ def install_summary(connection: sqlite3.Connection, proposal: SummaryProposal) -
                 source.coverage_id,
             ),
         )
+        existing_meta: tuple[object, ...] | None = connection.execute(
+            "SELECT home_snapshot_json, bookmarks_json FROM subject_sessions WHERE scope = ?",
+            (source.owner_id,),
+        ).fetchone()
+        next_home = (
+            proposal.home_snapshot_json
+            if proposal.clear_home_snapshot or proposal.home_snapshot_json is not None
+            else (None if existing_meta is None else existing_meta[0])
+        )
+        next_bookmarks = (
+            proposal.bookmarks_json
+            if proposal.bookmarks_json is not None
+            else (None if existing_meta is None else existing_meta[1])
+        )
         connection.execute(
-            "UPDATE subject_sessions SET version = ?, checkpoint_json = ? WHERE scope = ?",
-            (next_version, candidate, source.owner_id),
+            "UPDATE subject_sessions "
+            "SET version = ?, checkpoint_json = ?, home_snapshot_json = ?, bookmarks_json = ? "
+            "WHERE scope = ?",
+            (next_version, candidate, next_home, next_bookmarks, source.owner_id),
         )
         connection.execute("DELETE FROM session_media WHERE scope = ?", (source.owner_id,))
         connection.executemany(

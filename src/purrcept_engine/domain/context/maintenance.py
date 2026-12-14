@@ -102,6 +102,9 @@ class SummaryProposal:
     candidate: ConversationCheckpoint
     before: CapacityAssessment
     after: CapacityAssessment
+    clear_home_snapshot: bool = False
+    home_snapshot_json: str | None = None
+    bookmarks_json: str | None = None
 
 
 Reservation = Literal["reserved", "already_attempted", "stale", "busy"]

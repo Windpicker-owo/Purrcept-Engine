@@ -9,8 +9,9 @@ from purrcept_core.models import Message, ModelResponse, SystemInstruction, Tool
 from purrcept_core.models.tools import ToolSet
 from pydantic import BaseModel, ConfigDict, Field
 
-from purrcept_engine.domain.evidence.models import EvidenceSnapshot
+from purrcept_engine.domain.evidence.models import EvidencePage, EvidenceSnapshot
 from purrcept_engine.domain.model_requests.service import RequestBudget
+from purrcept_engine.domain.notebook.segments import NoteSegment, SegmentHit, SegmentWork
 from purrcept_engine.domain.notebook.settings import EmbeddingSettings
 from purrcept_engine.values import JsonObject
 
@@ -27,10 +28,12 @@ class Document(BaseModel):
     updated_at: float
     generated: bool
     skill: bool
+    mtime_ns: int = 0
+    byte_size: int = 0
 
 
 class Work(BaseModel):
-    """一个待整理源文件的版本与分页游标。"""
+    """兼容类型别名：旧版文件级待办结构，仅用于只读迁移测试兼容。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     document: Document
@@ -47,40 +50,81 @@ class Publication(BaseModel):
     identity: str
     path: str
     expected_version: str | None
-    result_version: str
+    result_version: str | None
+    # 有批次号的意图与工作项一起确认；未确认时只允许按哈希回滚本次变更。
+    batch_id: str | None = None
+    rollback_content: str | None = None
     sources: tuple[str, ...] = Field(default=(), strict=False)
     retained_sources: tuple[str, ...] = Field(default=(), strict=False)
 
 
 class NotebookStore(Protocol):
-    """按插件实例隔离的派生索引与整理队列存储接口。"""
+    """按插件实例隔离的段级派生索引与整理队列存储接口。"""
 
     async def documents(self) -> tuple[Document, ...]:
         """读取本实例当前已登记的笔记目录。"""
         ...
 
-    async def register(self, document: Document, *, needs_work: bool) -> None:
-        """登记最新文件版本；相同哈希幂等，新版本按需入队整理。"""
+    async def register(
+        self,
+        document: Document,
+        segments: tuple[NoteSegment, ...] = (),
+        *,
+        needs_work: bool,
+    ) -> None:
+        """登记最新文件版本并按段差分更新 FTS5、向量与整理/复核队列。"""
         ...
 
     async def remove(self, paths: tuple[str, ...]) -> None:
-        """移除已删除路径的当前索引与整理待办。"""
+        """移除已删除路径的索引，并为引用其段的 memory/ 页入队复核任务。"""
         ...
 
-    async def pending(self, *, limit: int = 32) -> tuple[Work, ...]:
-        """按入队先后读取待整理任务。"""
+    async def segments_for_path(
+        self, path: str, *, include_deleted: bool = False
+    ) -> tuple[NoteSegment, ...]:
+        """读取指定路径当前已登记的事件段列表。"""
         ...
 
-    async def advance(self, work: Work, cursor: str | None) -> None:
-        """推进匹配文件版本的整理游标；cursor 为 None 时结案。"""
+    async def get_segment(self, seg_id: str) -> NoteSegment | None:
+        """按段 ID 读取单条事件段（含已删除状态供恢复标明）。"""
         ...
 
-    async def reset_cursor(self, work: Work) -> None:
-        """重置匹配文件版本的失效续读游标与退避状态，使其从头整理。"""
+    async def read_segment_evidence(self, seg_id: str) -> EvidencePage | None:
+        """按段字符坐标签发对应文档快照的精确原文片段页与 slice_ref。"""
         ...
 
-    async def postpone(self, works: tuple[Work, ...], reason: str) -> None:
-        """对未完成任务登记指数退避冷却并记录原因。"""
+    async def pending(self, *, limit: int = 32) -> tuple[SegmentWork, ...]:
+        """优先返回已到重试时间的任务，同组按入队时间排序。"""
+        ...
+
+    async def complete_work(
+        self,
+        work: SegmentWork,
+        *,
+        citations: tuple[tuple[str, str, int], ...] = (),
+        deleted_memory_paths: tuple[str, ...] = (),
+        memory_moves: tuple[tuple[str, str], ...] = (),
+        publications: tuple[Publication, ...] = (),
+    ) -> None:
+        """原子结案单条段级整理/复核任务并更新衍生引用反查表。"""
+        ...
+
+    async def postpone(
+        self,
+        works: tuple[SegmentWork, ...],
+        reason: str,
+        *,
+        max_attempts: int = 5,
+    ) -> None:
+        """对单段失败任务登记指数退避冷却，超过重试上限转入 dead_letter。"""
+        ...
+
+    async def move_memory_paths(self, src: str, dest: str) -> None:
+        """前台移动记忆页或目录后迁移反向引用和未完成复核，不改变来源段身份。"""
+        ...
+
+    async def exclude_home(self, path: str) -> None:
+        """启动时按当前主页配置清除旧库或旧配置遗留的后台整理任务。"""
         ...
 
     async def publications(self) -> tuple[Publication, ...]:
@@ -98,15 +142,26 @@ class NotebookStore(Protocol):
     async def search(
         self, query: str, *, path: str = "", limit: int = 40
     ) -> tuple[EvidenceSnapshot, ...]:
-        """检索本实例当前笔记版本（关键词及可选向量/重排）。"""
+        """按段级混合检索并聚合返回本实例当前笔记文档快照。"""
+        ...
+
+    async def search_segments(
+        self,
+        query: str,
+        *,
+        path: str = "",
+        limit: int = 20,
+        conversational: bool = False,
+    ) -> tuple[SegmentHit, ...]:
+        """按事件段粒度执行 FTS5 BM25 + 可选段向量的混合检索。"""
         ...
 
     async def maintain_index(self) -> None:
-        """增量补充当前笔记缺失的语义向量索引。"""
+        """增量补充活跃事件段缺失的语义向量索引。"""
         ...
 
     async def status(self) -> JsonObject:
-        """返回待办数量、向量积压等运行状态摘要。"""
+        """返回待办段数、死信数、向量积压等运行状态摘要。"""
         ...
 
 

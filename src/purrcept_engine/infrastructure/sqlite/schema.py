@@ -1,4 +1,4 @@
-"""SQLite v19 权威模式定义、WAL/增量回收 PRAGMA 配置与启动恢复入口。"""
+"""SQLite v20 权威模式定义、WAL/增量回收 PRAGMA 配置与启动恢复入口。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from purrcept_engine.infrastructure.sqlite import subject as subject_storage
 from purrcept_engine.infrastructure.sqlite import time as time_storage
 from purrcept_engine.infrastructure.sqlite.rows import as_int
 
-FORMAT_VERSION = 19
+FORMAT_VERSION = 20
 APPLICATION_ID = 0x50555245
 
 _SCHEMA: tuple[str, ...] = (
@@ -64,7 +64,7 @@ def configure_pragmas(connection: sqlite3.Connection) -> None:
 
 
 def initialize(connection: sqlite3.Connection) -> None:
-    """初始化空库为 v19 格式或校验已有 v19 库并执行启动中断恢复。"""
+    """初始化空库为 v20 格式或校验已有 v20 库并执行启动中断恢复。"""
     version = as_int(connection.execute("PRAGMA user_version").fetchone()[0])
     identity = as_int(connection.execute("PRAGMA application_id").fetchone()[0])
     tables: list[tuple[object, ...]] = connection.execute(
@@ -104,4 +104,5 @@ def initialize(connection: sqlite3.Connection) -> None:
         human_feedback_storage.initialize(connection)
         control_storage.initialize(connection)
         audio_storage.initialize(connection)
+        notebook_storage.initialize(connection)
         activity_storage.activity_records(connection)

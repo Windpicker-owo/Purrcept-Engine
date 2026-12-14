@@ -48,6 +48,9 @@ class SessionStore(Protocol):
         error_json: str | None = None,
         accepted_failures: tuple[str, ...] = (),
         released_inputs: tuple[str, ...] = (),
+        clear_home_snapshot: bool = False,
+        home_snapshot_json: str | None = None,
+        bookmarks_json: str | None = None,
     ) -> SessionRecord: ...
 
 

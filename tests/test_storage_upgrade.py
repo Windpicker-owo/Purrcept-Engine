@@ -285,7 +285,7 @@ async def test_copy_compact_migration_compacts_db_exports_media_and_strips_bloat
     assert path.stat().st_size < size_before
 
     with closing(sqlite3.connect(path)) as conn, conn:
-        assert conn.execute("PRAGMA user_version").fetchone() == (19,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (20,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert conn.execute("PRAGMA auto_vacuum").fetchone() == (2,)
         assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
@@ -561,12 +561,12 @@ async def test_migration_resets_legacy_opaque_notebook_work_cursor_and_keeps_val
 
     store = await Store.open(path)
     try:
-        pending = {work.document.path: work for work in await store.notebook("notes").pending()}
-        assert pending["journal/legacy.md"].cursor is None
-        assert pending["journal/legacy.md"].next_attempt_at == 0.0
-        assert pending["journal/valid.md"].cursor == valid_cursor
-        assert pending["journal/valid.md"].next_attempt_at == pytest.approx(now + 60)
-        assert pending["journal/fresh.md"].cursor is None
+        pending = {work.path: work for work in await store.notebook("notes").pending()}
+        assert set(pending) == {"journal/legacy.md", "journal/valid.md", "journal/fresh.md"}
+        for work in pending.values():
+            assert work.kind == "ingest"
+            assert work.target_rev == 1
+            assert work.next_attempt_at == 0.0
     finally:
         await store.close()
 
@@ -574,12 +574,10 @@ async def test_migration_resets_legacy_opaque_notebook_work_cursor_and_keeps_val
         rows = {
             row[0]: row[1:]
             for row in conn.execute(
-                "SELECT path, cursor, next_attempt_at, attempts, reason "
-                "FROM notebook_work WHERE plugin = 'notes'"
+                "SELECT path, kind, next_attempt_at, attempts, reason "
+                "FROM notebook_segment_work WHERE plugin = 'notes'"
             ).fetchall()
         }
-        assert rows["journal/legacy.md"] == (None, 0.0, 0, None)
-        assert rows["journal/valid.md"][0] == valid_cursor
-        assert rows["journal/valid.md"][1] == pytest.approx(now + 60)
-        assert rows["journal/valid.md"][2:] == (1, "temp")
-        assert rows["journal/fresh.md"] == (None, 0.0, 0, None)
+        assert rows["journal/legacy.md"] == ("ingest", 0.0, 0, None)
+        assert rows["journal/valid.md"] == ("ingest", 0.0, 0, None)
+        assert rows["journal/fresh.md"] == ("ingest", 0.0, 0, None)

@@ -16,6 +16,7 @@ from purrcept_core.models import (
     ContentBlock,
     Message,
     MessageRole,
+    ModelRequest,
     PromptTemplate,
     ReminderPlacement,
     ReminderResolutionContext,
@@ -26,6 +27,7 @@ from purrcept_core.models import (
 )
 
 from purrcept_engine.domain.context.capacity import ENGINE_STATE_REMINDER_KEY
+from purrcept_engine.domain.context.recovery import TurnMemory
 from purrcept_engine.domain.evidence.models import EvidencePage
 from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.serialization import encode, render_field_tree, render_yaml
@@ -332,6 +334,7 @@ class DynamicState:
     text: str
     _structured: bool = field(default=False, kw_only=True, repr=False)
     notes_index_instance: str | None = field(default=None, kw_only=True)
+    memory: TurnMemory | None = field(default=None, kw_only=True, repr=False)
 
     @classmethod
     def from_payload(
@@ -361,6 +364,13 @@ class DynamicReminder:
         return DYNAMIC_STATE_PROMPT.reminder(
             {"state": text}, key=self.source_id, placement=ReminderPlacement.TAIL
         )
+
+    def apply(self, request: ModelRequest, ephemeral: tuple[SystemReminder, ...]) -> ModelRequest:
+        """按相同顺序替换宿主尾部与本轮提醒，预览和实际请求均不重复追加同键材料。"""
+        keys = {item.key for item in ephemeral if item.key is not None}
+        keys.add(self.source_id)
+        retained = tuple(item for item in request.reminders if item.key not in keys)
+        return replace(request, reminders=(*retained, *ephemeral, self.reminder()))
 
     def resolve(self, context: ReminderResolutionContext) -> Iterable[SystemReminder]:
         _ = context

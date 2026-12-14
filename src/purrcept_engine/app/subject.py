@@ -6,17 +6,19 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 
 from purrcept_core.models import (
     ContentBlock,
+    ConversationCheckpoint,
     DecisionBackend,
     MessageRole,
     ModelBackend,
     ModelError,
     ModelSettings,
+    SystemReminder,
 )
 
 from purrcept_engine.app.config import (
@@ -26,6 +28,7 @@ from purrcept_engine.app.config import (
     GenerationModelSettings,
     StorageSettings,
 )
+from purrcept_engine.domain.context.bookmarks import PinnedQuote, SessionBookmarks
 from purrcept_engine.domain.context.capacity import (
     CapacityAssessment,
     CapacityError,
@@ -39,9 +42,10 @@ from purrcept_engine.domain.context.delivery import ToolDeliveryGate
 from purrcept_engine.domain.context.history import HistoryMaintenance, HistoryPreparation
 from purrcept_engine.domain.context.maintenance import SummaryError
 from purrcept_engine.domain.context.materials import media_blocks
+from purrcept_engine.domain.context.recovery import TurnMemory, materialize_compaction_recovery
 from purrcept_engine.domain.execution.catalog import Catalog
 from purrcept_engine.domain.execution.models import ActionRecord
-from purrcept_engine.domain.inputs.models import MediaReference
+from purrcept_engine.domain.inputs.models import InputRecord, InputSource, MediaReference
 from purrcept_engine.domain.model_requests.service import RequestBudget, prepare_off_loop
 from purrcept_engine.domain.subject.attention import AttentionModel
 from purrcept_engine.domain.subject.foreground_tools import (
@@ -51,6 +55,7 @@ from purrcept_engine.domain.subject.foreground_tools import (
 )
 from purrcept_engine.domain.subject.ports import ActionCallback
 from purrcept_engine.domain.subject.prompts import SLEEP_HISTORY_PREVIEW_PROMPT
+from purrcept_engine.domain.subject.recall import build_recall_reminder
 from purrcept_engine.domain.subject.service import SubjectService
 from purrcept_engine.domain.subject.session import DynamicState
 from purrcept_engine.domain.subject.settings import CoordinatorSettings, SubjectModel
@@ -152,6 +157,17 @@ async def build_subject(
     ledger = store.evidence
     diagnostic_bytes = diagnostic_trace_bytes(config.storage)
 
+    notebooks = [
+        item.instance_id
+        for item in config.plugins
+        if item.enabled and item.factory_entry == BUILTIN_PLUGIN_ENTRIES["notebook"]
+    ]
+    primary_notebook = plugins.get(notebooks[0]) if len(notebooks) == 1 else None
+    load_home_fn = primary_notebook.load_home if primary_notebook is not None else None
+    read_segment_fn = primary_notebook.read_segment if primary_notebook is not None else None
+    read_document_fn = primary_notebook.read_document if primary_notebook is not None else None
+    search_segments_fn = primary_notebook.search_segments if primary_notebook is not None else None
+
     async def history_for(owner: str) -> HistoryPreparation:
         summary_usage = await usage_for(foreground_name, "summary:" + owner)
         return HistoryPreparation(
@@ -178,6 +194,7 @@ async def build_subject(
             context=config.context,
             usage=foreground_usage,
             compiler=foreground_compiler,
+            load_home=load_home_fn,
         )
 
     history = await history_for("foreground")
@@ -213,11 +230,6 @@ async def build_subject(
             ],
         }
 
-    notebooks = [
-        item.instance_id
-        for item in config.plugins
-        if item.enabled and item.factory_entry == BUILTIN_PLUGIN_ENTRIES["notebook"]
-    ]
     index_instance = (
         notebooks[0]
         if config.context.foreground_notes_index_history and len(notebooks) == 1
@@ -260,6 +272,10 @@ async def build_subject(
         del source
         raise RuntimeError("睡眠历史预览仅用于容量计量，不允许执行行动。")
 
+    def _sleep_pin_blocked(quote: PinnedQuote) -> None:
+        del quote
+        raise RuntimeError("睡眠历史预览仅用于容量计量，不允许修改书签。")
+
     sleep_tools = ForegroundTools(
         ledger,
         play_action=_sleep_action_blocked,
@@ -268,6 +284,7 @@ async def build_subject(
         check=can_start,
         delivery=ToolDeliveryGate(compiler=foreground_compiler),
         page_chars=config.context.page_chars,
+        on_pin_quote=_sleep_pin_blocked,
     ).tools
 
     instructions = foreground_instructions(config.subject.character.record(), catalog)
@@ -280,13 +297,17 @@ async def build_subject(
         try:
             session = await store.get_session("foreground")
             dynamic = await refresh(budget)
+            memory = TurnMemory(
+                await load_home_fn() if load_home_fn is not None else None,
+                recover=_materialize_recovery,
+            )
             await sleep_history(
                 session,
                 SLEEP_HISTORY_PREVIEW_PROMPT.message(MessageRole.USER),
                 instructions=instructions,
                 tools=sleep_tools,
                 settings=ModelSettings(max_output_tokens=foreground_settings.max_output_tokens),
-                dynamic=dynamic,
+                dynamic=replace(dynamic, memory=memory),
                 budget=budget,
                 force=True,
             )
@@ -323,6 +344,39 @@ async def build_subject(
             profile=format_character_card(config.subject.character.record()),
             observe_usage=attention_usage.observe,
             supports_contents=att_settings.supports_contents,
+        )
+
+    async def _materialize_recovery(
+        checkpoint: ConversationCheckpoint,
+        bookmarks: SessionBookmarks,
+        latest_work: JsonObject | None,
+    ) -> SystemReminder | None:
+        return await materialize_compaction_recovery(
+            checkpoint=checkpoint,
+            bookmarks=bookmarks,
+            read_segment=read_segment_fn,
+            read_doc=read_document_fn,
+            latest_work=latest_work,
+        )
+
+    async def _reply_ctx(source: InputSource, exclude: frozenset[str]) -> tuple[InputRecord, ...]:
+        return await ledger.reply_context_inputs(source, window=2, exclude_input_ids=exclude)
+
+    async def _recent_ctx(source: InputSource, exclude: frozenset[str]) -> tuple[InputRecord, ...]:
+        return await ledger.recent_conversation_inputs(source, limit=3, exclude_input_ids=exclude)
+
+    async def _build_recall(
+        records: tuple[InputRecord, ...], retained_text: str
+    ) -> SystemReminder | None:
+        if search_segments_fn is None:
+            return None
+        return await build_recall_reminder(
+            records,
+            search_segments=search_segments_fn,
+            reply_context=_reply_ctx,
+            recent_context=_recent_ctx,
+            retained_text=retained_text,
+            mode=config.context.recall_mode,
         )
 
     service = SubjectService(
@@ -363,5 +417,11 @@ async def build_subject(
         compact_sleep_history=compact_sleep_history,
         media_cleanup_threshold_bytes=config.context.media_cleanup_threshold_bytes,
         evidence_page_chars=config.context.page_chars,
+        load_home=load_home_fn,
+        materialize_recovery=_materialize_recovery,
+        build_recall=_build_recall
+        if search_segments_fn is not None and config.context.recall_mode != "off"
+        else None,
+        enable_pin_quote=True,
     )
     return SubjectAssembly(service, history, sleep_history)

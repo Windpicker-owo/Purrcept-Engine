@@ -34,7 +34,7 @@ def _aware(value: datetime, field: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class InputSource:
-    """外部输入的来源标识，用于按通道与原生事件 ID 去重。"""
+    """外部输入的来源标识，用于按通道与原生事件 ID 去重及通用回复链定位。"""
 
     adapter_id: str
     account_id: str
@@ -43,6 +43,7 @@ class InputSource:
     native_event_id: str | None = None
     sender_id: str | None = None
     display_name: str | None = None
+    reply_to_native_event_id: str | None = None
 
     def __post_init__(self) -> None:
         _nonempty(self.adapter_id, "adapter_id")
@@ -52,6 +53,7 @@ class InputSource:
         _optional_text(self.native_event_id, "native_event_id")
         _optional_text(self.sender_id, "sender_id")
         _optional_text(self.display_name, "display_name")
+        _optional_text(self.reply_to_native_event_id, "reply_to_native_event_id")
 
 
 @dataclass(frozen=True, slots=True)

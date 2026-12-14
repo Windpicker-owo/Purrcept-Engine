@@ -144,7 +144,8 @@ async def test_current_work_locates_originals_without_scanning_historical_json(
                 (snapshot.evidence_id, 1, "document", payload, len(payload)),
             )
         connection.execute(
-            "INSERT INTO subject_sessions VALUES('foreground',7,'not-a-checkpoint',NULL)"
+            "INSERT INTO subject_sessions(scope, version, checkpoint_json, active_turn) "
+            "VALUES('foreground',7,'not-a-checkpoint',NULL)"
         )
         connection.commit()
         connection.set_progress_handler(progress, 100)

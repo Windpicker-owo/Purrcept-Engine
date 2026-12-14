@@ -1,4 +1,4 @@
-"""安全 Copy-Compact 迁移器：将旧版 v16/v17/v18 数据库无损瘦身迁移为 v19 WAL+INCREMENTAL 格式。
+"""安全 Copy-Compact 迁移器：将旧版 v16/v17/v18/v19 数据库无损迁移为 v20 WAL+INCREMENTAL 格式。
 
 严禁使用 ``connection.backup()``。迁移器只读打开源库、校验完整性、在同目录创建
 ``engine.sqlite3.migrating`` 写入精简后的规范实时数据、将保留的媒体导出到外部
@@ -18,18 +18,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from purrcept_engine.domain.evidence.models import EvidenceInputError
-from purrcept_engine.domain.notebook.search import index_terms
+from purrcept_engine.domain.notebook.search import index_tokens
+from purrcept_engine.domain.notebook.segments import parse_segments
 from purrcept_engine.errors import StorageError
-from purrcept_engine.infrastructure.sqlite import evidence as evidence_storage
 from purrcept_engine.infrastructure.sqlite import media as media_storage
 from purrcept_engine.infrastructure.sqlite.rows import as_int, as_opt_text, as_text
 
 _logger = logging.getLogger(__name__)
 
 _APPLICATION_ID = 0x50555245
-_TARGET_VERSION = 19
-_LEGACY_VERSIONS = (16, 17, 18)
+_TARGET_VERSION = 20
+_LEGACY_VERSIONS = (16, 17, 18, 19)
 
 _LEGACY_ACTIVITY_STATE_MAP: dict[str, str] = {
     "running": "running",
@@ -157,9 +156,9 @@ def migrate_if_needed(
     media_retention_days: int = 14,
     audio_retention_days: int = 3,
 ) -> MigrationResult | None:
-    """检测并在必要时将旧版 v16/v17/v18 数据库通过 Copy-Compact 升级为 v19。
+    """检测并在必要时将旧版 v16 至 v19 数据库通过 Copy-Compact 升级为 v20。
 
-    若目标不存在、为空库、已是 v19 或非旧版 Purrcept 格式，返回 ``None`` 且绝不修改原文件。
+    若目标不存在、为空库、已是 v20 或非旧版 Purrcept 格式，返回 ``None`` 且绝不修改原文件。
     """
     if not path.is_file() or path.stat().st_size == 0:
         return None
@@ -277,6 +276,9 @@ def _copy_compact(
     exported_ids: set[str] = set()
     exported_bytes = 0
     now = time.time()
+    src_tables = _table_set(src)
+    media_cols: set[str] = _column_set(src, "media") if "media" in src_tables else set()
+    media_has_rel_path = "rel_path" in media_cols
 
     def export_media(
         media_id: str,
@@ -293,6 +295,29 @@ def _copy_compact(
                 "SELECT byte_length FROM media WHERE media_id = ?", (media_id,)
             ).fetchone()
             return as_int(row_len[0]) if row_len is not None else 0
+        if media_has_rel_path:
+            row = src.execute(
+                "SELECT media_id, media_type, byte_length, rel_path, content, "
+                "created_at, last_accessed_at, pinned FROM media WHERE media_id = ?",
+                (media_id,),
+            ).fetchone()
+            if row is None:
+                return 0
+            dst.execute(
+                "INSERT OR IGNORE INTO media VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                    1 if pinned or as_int(row[7]) else 0,
+                ),
+            )
+            exported_ids.add(media_id)
+            return as_int(row[2])
         row = src.execute("SELECT content FROM media WHERE media_id = ?", (media_id,)).fetchone()
         if row is None or not isinstance(row[0], (bytes, bytearray)):
             return 0
@@ -311,7 +336,7 @@ def _copy_compact(
 
     try:
         schema_storage.initialize(dst)
-        tables = _table_set(src)
+        tables = src_tables
 
         with dst:
             dst.execute("BEGIN IMMEDIATE")
@@ -364,8 +389,11 @@ def _copy_compact(
 
             # 2. 前台连续会话（剥离传递摘要膨胀，并导出当前活动 session_media）
             if "subject_sessions" in tables:
+                sess_cols = _column_set(src, "subject_sessions")
+                home_expr = "home_snapshot_json" if "home_snapshot_json" in sess_cols else "NULL"
+                bm_expr = "bookmarks_json" if "bookmarks_json" in sess_cols else "NULL"
                 srow = src.execute(
-                    "SELECT scope, version, checkpoint_json, active_turn "
+                    f"SELECT scope, version, checkpoint_json, active_turn, {home_expr}, {bm_expr} "
                     "FROM subject_sessions WHERE scope = 'foreground'"
                 ).fetchone()
                 if srow is not None:
@@ -378,9 +406,16 @@ def _copy_compact(
                         )
                     dst.execute(
                         "INSERT INTO subject_sessions("
-                        "scope, version, checkpoint_json, active_turn) "
-                        "VALUES ('foreground', ?, ?, ?)",
-                        (as_int(srow[1]), cleaned_checkpoint, as_opt_text(srow[3])),
+                        "scope, version, checkpoint_json, active_turn, "
+                        "home_snapshot_json, bookmarks_json) "
+                        "VALUES ('foreground', ?, ?, ?, ?, ?)",
+                        (
+                            as_int(srow[1]),
+                            cleaned_checkpoint,
+                            as_opt_text(srow[3]),
+                            as_opt_text(srow[4]),
+                            as_opt_text(srow[5]),
+                        ),
                     )
                     for mid in sorted(session_media_ids):
                         export_media(mid, pinned=False)
@@ -397,23 +432,34 @@ def _copy_compact(
                     pending_input_ids.add(as_text(iid))
 
             if "inputs" in tables:
+                in_cols = _column_set(src, "inputs")
+                reply_expr = (
+                    "reply_to_native_event_id" if "reply_to_native_event_id" in in_cols else "NULL"
+                )
                 cursor = src.execute(
                     "SELECT input_id, adapter_id, account_id, conversation_id, event_kind, "
-                    "native_event_id, sender_id, display_name, text, occurred_at, received_at, "
-                    "logical_bytes, context_json, dedup_key, fingerprint FROM inputs ORDER BY rowid"
+                    f"native_event_id, sender_id, display_name, {reply_expr}, text, occurred_at, "
+                    "received_at, logical_bytes, context_json, dedup_key, fingerprint "
+                    "FROM inputs ORDER BY rowid"
                 )
                 while batch := cursor.fetchmany(256):
                     dst.executemany(
-                        "INSERT OR IGNORE INTO inputs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR IGNORE INTO inputs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         batch,
                     )
 
             if "input_media" in tables:
+                im_cols = _column_set(src, "input_media")
                 media_cutoff = now - media_retention_days * 86400.0
                 audio_cutoff = now - audio_retention_days * 86400.0
+                blen_expr = (
+                    "r.byte_length"
+                    if "byte_length" in im_cols
+                    else "coalesce(length(m.content), 0)"
+                )
                 cursor = src.execute(
-                    "SELECT r.input_id, r.ordinal, r.media_id, r.media_type, r.name, "
-                    "coalesce(length(m.content), 0), coalesce(p.admitted_at, ?) "
+                    f"SELECT r.input_id, r.ordinal, r.media_id, r.media_type, r.name, "
+                    f"{blen_expr}, coalesce(p.admitted_at, ?) "
                     "FROM input_media r "
                     "LEFT JOIN media m ON m.media_id = r.media_id "
                     "LEFT JOIN input_processing p ON p.input_id = r.input_id",
@@ -473,16 +519,20 @@ def _copy_compact(
                     )
 
             if "minimum_wake_assessments" in tables:
+                mwa_cols = _column_set(src, "minimum_wake_assessments")
+                created_expr = "created_at" if "created_at" in mwa_cols else "?"
+                params: tuple[object, ...] = () if "created_at" in mwa_cols else (now,)
                 cursor = src.execute(
                     "SELECT batch_id, expected_json, owner_id, observed_generation, state, "
-                    "level, reason, request_id FROM minimum_wake_assessments"
+                    f"level, reason, request_id, {created_expr} FROM minimum_wake_assessments",
+                    params,
                 )
                 while batch := cursor.fetchmany(256):
                     dst.executemany(
                         "INSERT OR IGNORE INTO minimum_wake_assessments("
                         "batch_id, expected_json, owner_id, observed_generation, state, "
                         "level, reason, request_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                        [(*r, now) for r in batch],
+                        batch,
                     )
 
             # 4. 前台轮次与未承接失败
@@ -565,20 +615,51 @@ def _copy_compact(
                     )
 
             if "call_results" in tables:
-                cursor = src.execute(
-                    "SELECT call_id, revision, state, finished_at, result_json, error_type, error "
-                    "FROM call_results"
-                )
-                while batch := cursor.fetchmany(256):
-                    converted_cr: list[tuple[object, ...]] = []
-                    for r in batch:
-                        refs = call_media_map.get((as_text(r[0]), as_int(r[1])), [])
-                        media_json = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
-                        converted_cr.append((*r, media_json))
-                    dst.executemany(
-                        "INSERT OR IGNORE INTO call_results VALUES (?,?,?,?,?,?,?,?)",
-                        converted_cr,
+                cr_cols = _column_set(src, "call_results")
+                if "media_json" in cr_cols:
+                    cursor = src.execute(
+                        "SELECT call_id, revision, state, finished_at, result_json, "
+                        "error_type, error, media_json FROM call_results"
                     )
+                    while batch := cursor.fetchmany(256):
+                        for r in batch:
+                            raw_media = as_opt_text(r[7])
+                            if raw_media:
+                                try:
+                                    refs = json.loads(raw_media)
+                                except ValueError:
+                                    refs = []
+                                if isinstance(refs, list):
+                                    for item in cast(list[object], refs):
+                                        if isinstance(item, dict):
+                                            entry = cast(dict[str, object], item)
+                                            mid_val = entry.get("media_id")
+                                            if isinstance(mid_val, str):
+                                                mtype_val = entry.get(
+                                                    "media_type", "application/octet-stream"
+                                                )
+                                                export_media(
+                                                    mid_val,
+                                                    media_type=str(mtype_val),
+                                                )
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO call_results VALUES (?,?,?,?,?,?,?,?)", batch
+                        )
+                else:
+                    cursor = src.execute(
+                        "SELECT call_id, revision, state, finished_at, result_json, "
+                        "error_type, error FROM call_results"
+                    )
+                    while batch := cursor.fetchmany(256):
+                        converted_cr: list[tuple[object, ...]] = []
+                        for r in batch:
+                            refs = call_media_map.get((as_text(r[0]), as_int(r[1])), [])
+                            media_json = json.dumps(refs, ensure_ascii=False, separators=(",", ":"))
+                            converted_cr.append((*r, media_json))
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO call_results VALUES (?,?,?,?,?,?,?,?)",
+                            converted_cr,
+                        )
 
             if "pending_call_receipts" in tables:
                 cursor = src.execute(
@@ -592,107 +673,149 @@ def _copy_compact(
 
             # 6. 模型请求与尝试结构化遥测（不复制 GB 级旧 model_bodies / model_attempt_diagnostics）
             if "model_requests" in tables:
-                cursor = src.execute(
-                    "SELECT request_id, evidence_json, state, created_at, finished_at "
-                    "FROM model_requests"
-                )
-                while batch := cursor.fetchmany(256):
-                    converted_reqs: list[tuple[object, ...]] = []
-                    for r in batch:
-                        ev_text = as_text(r[1])
-                        parsed = cast(dict[str, object], json.loads(ev_text))
-                        scope = cast(dict[str, object], parsed.get("scope") or {})
-                        owner_id = str(scope.get("owner_id") or "foreground")
-                        turn_id = str(scope.get("turn_id") or "")
-                        kind = str(parsed.get("kind") or "")
-                        if kind not in ("generation", "decision"):
-                            raise StorageError(
-                                f"旧库模型请求 {r[0]!r} 的 kind 字段无效：{kind!r}。",
-                                code="invalid_record",
-                            )
-                        model_name = str(parsed.get("model") or "unknown")
-                        compiler = str(parsed.get("compiler") or "unknown")
-                        converted_reqs.append(
-                            (
-                                r[0],
-                                owner_id,
-                                turn_id,
-                                kind,
-                                model_name,
-                                compiler,
-                                r[2],
-                                ev_text,
-                                "",
-                                0,
-                                r[3],
-                                r[4],
-                            )
-                        )
-                    dst.executemany(
-                        "INSERT OR IGNORE INTO model_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        converted_reqs,
+                mr_cols = _column_set(src, "model_requests")
+                if "owner_id" in mr_cols:
+                    cursor = src.execute(
+                        "SELECT request_id, owner_id, turn_id, kind, model, compiler, state, "
+                        "evidence_json, materials_digest, materials_bytes, created_at, finished_at "
+                        "FROM model_requests"
                     )
+                    while batch := cursor.fetchmany(256):
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO model_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            batch,
+                        )
+                else:
+                    cursor = src.execute(
+                        "SELECT request_id, evidence_json, state, created_at, finished_at "
+                        "FROM model_requests"
+                    )
+                    while batch := cursor.fetchmany(256):
+                        converted_reqs: list[tuple[object, ...]] = []
+                        for r in batch:
+                            ev_text = as_text(r[1])
+                            parsed = cast(dict[str, object], json.loads(ev_text))
+                            scope = cast(dict[str, object], parsed.get("scope") or {})
+                            owner_id = str(scope.get("owner_id") or "foreground")
+                            turn_id = str(scope.get("turn_id") or "")
+                            kind = str(parsed.get("kind") or "")
+                            if kind not in ("generation", "decision"):
+                                raise StorageError(
+                                    f"旧库模型请求 {r[0]!r} 的 kind 字段无效：{kind!r}。",
+                                    code="invalid_record",
+                                )
+                            model_name = str(parsed.get("model") or "unknown")
+                            compiler = str(parsed.get("compiler") or "unknown")
+                            converted_reqs.append(
+                                (
+                                    r[0],
+                                    owner_id,
+                                    turn_id,
+                                    kind,
+                                    model_name,
+                                    compiler,
+                                    r[2],
+                                    ev_text,
+                                    "",
+                                    0,
+                                    r[3],
+                                    r[4],
+                                )
+                            )
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO model_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            converted_reqs,
+                        )
 
             if "model_attempts" in tables:
-                cursor = src.execute(
-                    "SELECT attempt_id, request_id, sequence, start_json, result_json, "
-                    "created_at, finished_at FROM model_attempts"
-                )
-                while batch := cursor.fetchmany(256):
-                    converted_att: list[tuple[object, ...]] = []
-                    for r in batch:
-                        res_text = as_opt_text(r[4])
-                        st: object = None
-                        err_type: object = None
-                        err_msg: object = None
-                        has_u = 0
-                        in_t = out_t = cached_t = cw_t = reason_t = 0
-                        if res_text is not None:
-                            res_obj = cast(dict[str, object], json.loads(res_text))
-                            st = res_obj.get("state")
-                            raw_fail = res_obj.get("failure")
-                            if isinstance(raw_fail, dict):
-                                fail = cast(dict[str, object], raw_fail)
-                                err_type = fail.get("error_type")
-                                err_msg = fail.get("message")
-                            usage_raw = res_obj.get("usage_json")
-                            if isinstance(usage_raw, str):
-                                try:
-                                    uobj = cast(dict[str, object], json.loads(usage_raw))
-                                except ValueError:
-                                    uobj = None
-                                if isinstance(uobj, dict):
-                                    has_u = 1
-                                    in_t = _int_or_zero(uobj.get("input_tokens"))
-                                    out_t = _int_or_zero(uobj.get("output_tokens"))
-                                    cached_t = _int_or_zero(uobj.get("cached_input_tokens"))
-                                    cw_t = _int_or_zero(uobj.get("cache_write_input_tokens"))
-                                    reason_t = _int_or_zero(uobj.get("reasoning_tokens"))
-                        converted_att.append(
-                            (
-                                r[0],
-                                r[1],
-                                r[2],
-                                st,
-                                r[3],
-                                res_text,
-                                err_type,
-                                err_msg,
-                                has_u,
-                                in_t,
-                                out_t,
-                                cached_t,
-                                cw_t,
-                                reason_t,
-                                r[5],
-                                r[6],
-                            )
-                        )
-                    dst.executemany(
-                        "INSERT OR IGNORE INTO model_attempts "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        converted_att,
+                ma_cols = _column_set(src, "model_attempts")
+                if "has_usage" in ma_cols:
+                    cursor = src.execute(
+                        "SELECT attempt_id, request_id, sequence, state, start_json, result_json, "
+                        "error_type, error_message, has_usage, input_tokens, output_tokens, "
+                        "cached_input_tokens, cache_write_input_tokens, reasoning_tokens, "
+                        "created_at, finished_at FROM model_attempts"
                     )
+                    while batch := cursor.fetchmany(256):
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO model_attempts "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            batch,
+                        )
+                else:
+                    cursor = src.execute(
+                        "SELECT attempt_id, request_id, sequence, start_json, result_json, "
+                        "created_at, finished_at FROM model_attempts"
+                    )
+                    while batch := cursor.fetchmany(256):
+                        converted_att: list[tuple[object, ...]] = []
+                        for r in batch:
+                            res_text = as_opt_text(r[4])
+                            st: object = None
+                            err_type: object = None
+                            err_msg: object = None
+                            has_u = 0
+                            in_t = out_t = cached_t = cw_t = reason_t = 0
+                            if res_text is not None:
+                                res_obj = cast(dict[str, object], json.loads(res_text))
+                                st = res_obj.get("state")
+                                raw_fail = res_obj.get("failure")
+                                if isinstance(raw_fail, dict):
+                                    fail = cast(dict[str, object], raw_fail)
+                                    err_type = fail.get("error_type")
+                                    err_msg = fail.get("message")
+                                usage_raw = res_obj.get("usage_json")
+                                if isinstance(usage_raw, str):
+                                    try:
+                                        uobj = cast(dict[str, object], json.loads(usage_raw))
+                                    except ValueError:
+                                        uobj = None
+                                    if isinstance(uobj, dict):
+                                        has_u = 1
+                                        in_t = _int_or_zero(uobj.get("input_tokens"))
+                                        out_t = _int_or_zero(uobj.get("output_tokens"))
+                                        cached_t = _int_or_zero(uobj.get("cached_input_tokens"))
+                                        cw_t = _int_or_zero(uobj.get("cache_write_input_tokens"))
+                                        reason_t = _int_or_zero(uobj.get("reasoning_tokens"))
+                            converted_att.append(
+                                (
+                                    r[0],
+                                    r[1],
+                                    r[2],
+                                    st,
+                                    r[3],
+                                    res_text,
+                                    err_type,
+                                    err_msg,
+                                    has_u,
+                                    in_t,
+                                    out_t,
+                                    cached_t,
+                                    cw_t,
+                                    reason_t,
+                                    r[5],
+                                    r[6],
+                                )
+                            )
+                        dst.executemany(
+                            "INSERT OR IGNORE INTO model_attempts "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            converted_att,
+                        )
+            if "model_debug_traces" in tables:
+                trace_cols = sorted(
+                    _column_set(src, "model_debug_traces") & _column_set(dst, "model_debug_traces")
+                )
+                if trace_cols:
+                    placeholders = ",".join("?" for _ in trace_cols)
+                    col_list = ",".join(trace_cols)
+                    cursor = src.execute(f"SELECT {col_list} FROM model_debug_traces")
+                    while batch := cursor.fetchmany(256):
+                        dst.executemany(
+                            f"INSERT OR IGNORE INTO model_debug_traces({col_list}) "
+                            f"VALUES ({placeholders})",
+                            batch,
+                        )
 
             if "capacity_usage" in tables:
                 cap_rows = src.execute(
@@ -781,16 +904,44 @@ def _copy_compact(
 
             notebook_ev_refs: set[tuple[str, int]] = set()
             if "notebook_documents" in tables:
+                nd_cols = _column_set(src, "notebook_documents")
+                mt_expr = "mtime_ns" if "mtime_ns" in nd_cols else "0"
+                bs_expr = "byte_size" if "byte_size" in nd_cols else "0"
+                sk_expr = "is_skill" if "is_skill" in nd_cols else "0"
                 for row in src.execute(
-                    "SELECT plugin, path, file_version, payload_json FROM notebook_documents"
+                    f"SELECT plugin, path, file_version, payload_json, "
+                    f"{mt_expr}, {bs_expr}, {sk_expr} FROM notebook_documents"
                 ):
                     doc = cast(dict[str, object], json.loads(as_text(row[3])))
                     ev_id = doc.get("evidence_id")
                     ev_ver = doc.get("version")
                     if isinstance(ev_id, str) and isinstance(ev_ver, int):
                         notebook_ev_refs.add((ev_id, ev_ver))
+                    is_skill = 1 if doc.get("skill") is True or as_int(row[6]) else 0
                     dst.execute(
-                        "INSERT OR IGNORE INTO notebook_documents VALUES (?, ?, ?, ?)", tuple(row)
+                        "INSERT OR IGNORE INTO notebook_documents("
+                        "plugin, path, file_version, payload_json, mtime_ns, byte_size, is_skill) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (row[0], row[1], row[2], row[3], row[4], row[5], is_skill),
+                    )
+
+            if "evidence_items" in tables:
+                cursor = src.execute(
+                    "SELECT evidence_id, version, kind, payload_json, byte_length, valid, "
+                    "created_at FROM evidence_items"
+                )
+                while batch := cursor.fetchmany(256):
+                    dst.executemany(
+                        "INSERT OR IGNORE INTO evidence_items VALUES (?,?,?,?,?,?,?)", batch
+                    )
+            if "evidence_slices" in tables:
+                cursor = src.execute(
+                    "SELECT slice_ref, evidence_id, version, start_pos, end_pos, unit, "
+                    "media_ids_json, created_at FROM evidence_slices"
+                )
+                while batch := cursor.fetchmany(256):
+                    dst.executemany(
+                        "INSERT OR IGNORE INTO evidence_slices VALUES (?,?,?,?,?,?,?,?)", batch
                     )
 
             if "knowledge_evidence" in tables:
@@ -882,96 +1033,94 @@ def _copy_compact(
                             ),
                         )
 
-            # 9. Notebook 其余表并重建 FTS5 搜索索引
+            # 9. Notebook 发布记录、段主表与段级 FTS5 索引重建（旧文件级 work 转为段级待办）
+            pending_doc_keys: dict[tuple[str, str], float] = {}
             if "notebook_work" in tables:
-                nb_cols = _column_set(src, "notebook_work")
-                select_cols = (
-                    "plugin",
-                    "path",
-                    "file_version",
-                    "cursor" if "cursor" in nb_cols else "NULL",
-                    "queued_at",
-                    "changes",
-                    "next_attempt_at" if "next_attempt_at" in nb_cols else "0",
-                    "attempts" if "attempts" in nb_cols else "0",
-                    "reason" if "reason" in nb_cols else "NULL",
-                )
-                work_cursor = src.execute(f"SELECT {', '.join(select_cols)} FROM notebook_work")
-                reset_count = 0
-                while batch := work_cursor.fetchmany(256):
-                    migrated_rows: list[tuple[object, ...]] = []
-                    for row in batch:
-                        (
-                            plugin_id,
-                            nb_path,
-                            file_ver,
-                            raw_cursor,
-                            queued_at,
-                            changes,
-                            next_at,
-                            attempts,
-                            reason,
-                        ) = row
-                        cur = as_opt_text(raw_cursor)
-                        if cur is not None:
-                            try:
-                                evidence_storage.decode_cursor(cur)
-                            except EvidenceInputError:
-                                cur = None
-                                next_at = 0.0
-                                attempts = 0
-                                reason = None
-                                reset_count += 1
-                        migrated_rows.append(
-                            (
-                                plugin_id,
-                                nb_path,
-                                file_ver,
-                                cur,
-                                queued_at,
-                                changes,
-                                next_at,
-                                attempts,
-                                reason,
-                            )
-                        )
+                for row in src.execute("SELECT plugin, path, queued_at FROM notebook_work"):
+                    pending_doc_keys[(as_text(row[0]), as_text(row[1]))] = float(
+                        cast(float, row[2])
+                    )
+            if "notebook_publications" in tables:
+                cols = sorted(_column_set(src, "notebook_publications"))
+                placeholders = ",".join("?" for _ in cols)
+                col_list = ",".join(cols)
+                cursor = src.execute(f"SELECT {col_list} FROM notebook_publications")
+                while batch := cursor.fetchmany(256):
                     dst.executemany(
-                        "INSERT OR IGNORE INTO notebook_work("
-                        "plugin, path, file_version, cursor, queued_at, changes, "
-                        "next_attempt_at, attempts, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        migrated_rows,
+                        f"INSERT OR IGNORE INTO notebook_publications({col_list}) "
+                        f"VALUES ({placeholders})",
+                        batch,
                     )
-                if reset_count:
-                    _logger.info(
-                        "迁移 v19 已重置 %d 条失效的旧版 notebook_work 续读游标。",
-                        reset_count,
-                    )
-            for nb_table in ("notebook_publications", "notebook_vectors"):
-                if nb_table in tables:
-                    cols = sorted(_column_set(src, nb_table))
-                    placeholders = ",".join("?" for _ in cols)
-                    col_list = ",".join(cols)
-                    cursor = src.execute(f"SELECT {col_list} FROM {nb_table}")
-                    while batch := cursor.fetchmany(256):
-                        dst.executemany(
-                            f"INSERT OR IGNORE INTO {nb_table}({col_list}) VALUES ({placeholders})",
-                            batch,
-                        )
             for row in dst.execute(
                 "SELECT plugin, path, file_version, payload_json FROM notebook_documents"
             ).fetchall():
+                plugin_id = as_text(row[0])
+                doc_path = as_text(row[1])
                 doc = cast(dict[str, object], json.loads(as_text(row[3])))
                 ev_row = dst.execute(
                     "SELECT payload_json FROM evidence_items WHERE evidence_id = ? AND version = ?",
                     (doc.get("evidence_id"), doc.get("version")),
                 ).fetchone()
-                if ev_row is not None:
-                    ev_obj = cast(dict[str, object], json.loads(as_text(ev_row[0])))
-                    text = str(ev_obj.get("text") or "")
+                if ev_row is None:
+                    continue
+                ev_obj = cast(dict[str, object], json.loads(as_text(ev_row[0])))
+                text = str(ev_obj.get("text") or "")
+                body_start = 0
+                raw_source = ev_obj.get("source_json")
+                if isinstance(raw_source, str):
+                    try:
+                        parsed_src = json.loads(raw_source)
+                        if isinstance(parsed_src, dict):
+                            src_dict = cast(dict[str, object], parsed_src)
+                            bs = src_dict.get("body_start")
+                            if isinstance(bs, int) and not isinstance(bs, bool):
+                                body_start = max(0, min(bs, len(text)))
+                    except ValueError:
+                        pass
+                updated_at = float(cast(float, doc.get("updated_at") or now))
+                segments = parse_segments(
+                    doc_path, text, body_start=body_start, occurred_at=updated_at
+                )
+                queued_at = pending_doc_keys.get((plugin_id, doc_path))
+                for seg in segments:
                     dst.execute(
-                        "INSERT INTO notebook_search VALUES (?, ?, ?, ?)",
-                        (row[0], row[1], row[2], " ".join(index_terms(text))),
+                        "INSERT OR IGNORE INTO notebook_segments("
+                        "plugin, seg_id, path, ordinal, seg_rev, start_char, end_char, "
+                        "content_hash, heading, text, source_context, occurred_at, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
+                        (
+                            plugin_id,
+                            seg.seg_id,
+                            seg.path,
+                            seg.ordinal,
+                            seg.seg_rev,
+                            seg.start_char,
+                            seg.end_char,
+                            seg.content_hash,
+                            seg.heading,
+                            seg.text,
+                            seg.source_context,
+                            seg.occurred_at,
+                        ),
                     )
+                    dst.execute(
+                        "INSERT INTO notebook_segment_fts VALUES (?, ?, ?, ?, ?)",
+                        (
+                            plugin_id,
+                            seg.seg_id,
+                            seg.path,
+                            seg.heading,
+                            " ".join(index_tokens(seg.heading + "\n" + seg.text)),
+                        ),
+                    )
+                    if queued_at is not None:
+                        dst.execute(
+                            "INSERT OR IGNORE INTO notebook_segment_work("
+                            "plugin, seg_id, path, target_rev, kind, target_memory_path, "
+                            "diff_json, queued_at, attempts, next_attempt_at, state, reason) "
+                            "VALUES (?, ?, ?, ?, 'ingest', '', NULL, ?, 0, 0, 'pending', NULL)",
+                            (plugin_id, seg.seg_id, seg.path, seg.seg_rev, queued_at),
+                        )
 
             if "human_feedback_links" in tables:
                 for row in src.execute(
@@ -1004,27 +1153,43 @@ def _copy_compact(
                     )
 
             if "feedback_deliveries" in tables:
-                for row in src.execute(
-                    "SELECT kind, identity, payload_json, occurred_at, input_id "
-                    "FROM feedback_deliveries"
-                ):
-                    kind = as_text(row[0])
-                    if kind == "supervision":
-                        continue
-                    refs = delivery_media_map.get((kind, as_text(row[1])), [])
-                    dst.execute(
-                        "INSERT OR IGNORE INTO feedback_deliveries("
-                        "kind, identity, payload_json, occurred_at, media_json, input_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (
-                            kind,
-                            row[1],
-                            row[2],
-                            row[3],
-                            json.dumps(refs, ensure_ascii=False, separators=(",", ":")),
-                            row[4],
-                        ),
-                    )
+                fd_cols = _column_set(src, "feedback_deliveries")
+                if "media_json" in fd_cols:
+                    for row in src.execute(
+                        "SELECT kind, identity, payload_json, occurred_at, media_json, input_id "
+                        "FROM feedback_deliveries"
+                    ):
+                        kind = as_text(row[0])
+                        if kind == "supervision":
+                            continue
+                        dst.execute(
+                            "INSERT OR IGNORE INTO feedback_deliveries("
+                            "kind, identity, payload_json, occurred_at, media_json, input_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            tuple(row),
+                        )
+                else:
+                    for row in src.execute(
+                        "SELECT kind, identity, payload_json, occurred_at, input_id "
+                        "FROM feedback_deliveries"
+                    ):
+                        kind = as_text(row[0])
+                        if kind == "supervision":
+                            continue
+                        refs = delivery_media_map.get((kind, as_text(row[1])), [])
+                        dst.execute(
+                            "INSERT OR IGNORE INTO feedback_deliveries("
+                            "kind, identity, payload_json, occurred_at, media_json, input_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                kind,
+                                row[1],
+                                row[2],
+                                row[3],
+                                json.dumps(refs, ensure_ascii=False, separators=(",", ":")),
+                                row[4],
+                            ),
+                        )
 
             # 11. 时钟、休息、音频事实、面板控制与已安装的前台摘要元数据
             for simple_table in (
@@ -1048,8 +1213,11 @@ def _copy_compact(
                         )
 
             if "summary_attempts" in tables:
+                sa_cols = _column_set(src, "summary_attempts")
+                parent_expr = "parent_coverage_id" if "parent_coverage_id" in sa_cols else "NULL"
                 for row in src.execute(
-                    "SELECT owner_id, coverage_id, source_version, source_json, proposal_json, "
+                    "SELECT owner_id, coverage_id, source_version, "
+                    f"{parent_expr}, source_json, proposal_json, "
                     "summary_request_id, attempted_at, installed_at, installed_version "
                     "FROM summary_attempts "
                     "WHERE owner_id = 'foreground' AND installed_version IS NOT NULL"
@@ -1059,8 +1227,19 @@ def _copy_compact(
                         "owner_id, coverage_id, source_version, parent_coverage_id, source_json, "
                         "source_checkpoint_json, proposal_json, summary_request_id, attempted_at, "
                         "installed_at, installed_version) "
-                        "VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
                         tuple(row),
+                    )
+
+            # v19 起 media 表已外置且已走留存维护，补充搬运未被前置路径引用的媒体索引行。
+            if media_has_rel_path:
+                cursor = src.execute(
+                    "SELECT media_id, media_type, byte_length, rel_path, content, "
+                    "created_at, last_accessed_at, pinned FROM media"
+                )
+                while batch := cursor.fetchmany(256):
+                    dst.executemany(
+                        "INSERT OR IGNORE INTO media VALUES (?, ?, ?, ?, ?, ?, ?, ?)", batch
                     )
 
         dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")

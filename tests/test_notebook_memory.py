@@ -27,7 +27,6 @@ from purrcept_core.models.tools import ToolSet
 from purrcept_engine import EngineConfig, EngineHost, InputSource, InputSubmission
 from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.app.notebook_resources import NotebookAccess
-from purrcept_engine.domain.context.capacity import CapacityError
 from purrcept_engine.domain.evidence.models import EvidenceSnapshot
 from purrcept_engine.domain.model_requests.service import RequestBudget
 from purrcept_engine.domain.notebook.contracts import Publication
@@ -172,7 +171,7 @@ async def test_append_serializes_and_reuses_document_snapshot(
     second = await notebook.read(path)
     assert first["evidence_version"] == second["evidence_version"] == 12
     work = await access.pending()
-    assert len(work) == 1 and work[0].changes == 12
+    assert len(work) == 1 and work[0].target_rev >= 1 and work[0].kind == "ingest"
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
         assert connection.execute("SELECT count(*) FROM evidence_items").fetchone() == (12,)
 
@@ -225,7 +224,7 @@ async def test_crud_tools_create_list_search_read_patch_append_move_delete(
     _, notebook, access, model = resources
     await notebook.append("小雨喜欢喝乌龙茶，我们正在推进 Purrcept 开源项目，另外旧计划已作废。")
     source = (await access.pending())[0]
-    original_source = (tmp_path / "notes" / source.document.path).read_bytes()
+    original_source = (tmp_path / "notes" / source.path).read_bytes()
 
     # 预先放一篇无关的记忆页，验证首轮提示仅含目录大纲、不含全文，且随后可被删除。
     await notebook.mkdir("memory/archive")
@@ -375,7 +374,7 @@ async def test_crud_tools_create_list_search_read_patch_append_move_delete(
     }
     assert await access.pending() == ()
     assert await access.publications() == ()
-    assert (tmp_path / "notes" / source.document.path).read_bytes() == original_source
+    assert (tmp_path / "notes" / source.path).read_bytes() == original_source
     assert not (tmp_path / "notes/memory/archive/obsolete.md").exists()
     assert not (tmp_path / "notes/memory/projects/purrcept.md").exists()
 
@@ -624,10 +623,13 @@ async def test_model_error_preserves_redacted_message_and_logs_traceback(
 async def test_source_changes_during_generation_reject_late_publication(
     resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel], tmp_path: Path
 ) -> None:
-    """整理期间源笔记发生新写入时，放弃过期版本的写入，保留新版本立即可整理。"""
+    """整理期间源事件段被编辑时放弃过期草稿；而尾部追加新段不影响旧段正常结案。"""
     _, notebook, access, model = resources
     await notebook.append("原本的计划。")
     old = (await access.pending())[0]
+    page = await notebook.read(old.path)
+    version = page["version"]
+    assert isinstance(version, str)
     model.release = asyncio.Event()
     model.steps = [
         lambda _m, _s: ModelResponse(
@@ -639,20 +641,23 @@ async def test_source_changes_during_generation_reject_late_publication(
                 content="- 原本的计划。",
                 sources=["S1"],
             )
-        )
+        ),
+        lambda _m, _s: ModelResponse(Message.assistant("完成。")),
     ]
     worker = NotebookMemory(
         notebook, access, model, ConsolidationSettings(enabled=True, model="test")
     )
     task = asyncio.create_task(worker.consolidate((old,)))
     await model.entered.wait()
-    await notebook.append("计划已经改期。")
+    # 编辑同一事件段会递增 seg_rev，应拦截过期草稿提交并保留新修订号立即可整理。
+    await notebook.edit(old.path, "原本的计划。", "计划已经改期。", expected_version=version)
     model.release.set()
     await task
 
     assert not (tmp_path / "notes/memory/people/小雨.md").exists()
     current = (await access.pending())[0]
-    assert current.document.file_version != old.document.file_version
+    assert current.seg_id == old.seg_id
+    assert current.target_rev == old.target_rev + 1
     assert current.next_attempt_at == 0
 
 
@@ -824,7 +829,8 @@ async def test_external_edit_reconciles_and_instances_are_isolated(
     await notebook.write("daily.md", "最初的笔记。")
     (tmp_path / "notes/daily.md").write_text("外部修改后的喝茶约定。", encoding="utf-8")
     await notebook.synchronize()
-    assert (await access.pending())[0].changes == 2
+    pending_after_edit = await access.pending()
+    assert len(pending_after_edit) == 1 and pending_after_edit[0].kind == "ingest"
     assert (await notebook.search("喝茶"))["items"]
     other = NotebookAccess(store.notebook("other"), store.evidence, None)
     assert await other.search("喝茶") == ()
@@ -1043,105 +1049,310 @@ async def test_host_worker_action_and_next_foreground_share_only_notebook_files(
         await host.close()
 
 
-async def test_invalid_legacy_cursor_self_heals_and_consolidates_cleanly(
-    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
+async def test_segment_append_incremental_reconcile_and_budget_separation(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel], tmp_path: Path
 ) -> None:
-    """已迁移 v19 库若遗留失效续读游标，整理时应告警、重置游标并当轮从头完成整理。"""
+    """验证段级增量追加不重读旧段、改删触发反向复核、Staging 零重复写入与批配额/单段超轮分离。"""
     _, notebook, access, model = resources
-    await notebook.append("小雨约好周五晚上一起去天文馆。")
-    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        connection.execute(
-            "UPDATE notebook_work SET cursor = ?, attempts = 3, reason = 'old' "
-            "WHERE plugin = 'notes'",
-            ("cursor:deadbeef123456",),
-        )
-    pending_before = await access.pending()
-    assert len(pending_before) == 1 and pending_before[0].cursor == "cursor:deadbeef123456"
+    worker = NotebookMemory(
+        notebook,
+        access,
+        model,
+        ConsolidationSettings(enabled=True, model="test", max_rounds=2, max_requests=10),
+    )
 
+    # 1. 追加段 1 并整理建页，记录衍生引用。
+    await notebook.append("小雨喜欢喝乌龙茶。")
+    seg1_work = (await access.pending())[0]
     model.steps = [
         lambda _m, _s: ModelResponse(
             _tool_call(
                 "c1",
                 "create_memory",
                 path="memory/people/小雨.md",
-                summary="与小雨约定周五去天文馆",
-                content="- 小雨约好周五晚上一起去天文馆。",
+                summary="小雨喝茶偏好",
+                content="- 小雨喜欢喝乌龙茶。",
                 sources=["S1"],
             )
         ),
-        lambda _m, _s: ModelResponse(Message.assistant("已重置游标并完成整理。")),
+        lambda _m, _s: ModelResponse(Message.assistant("完成。")),
     ]
-    worker = NotebookMemory(
-        notebook, access, model, ConsolidationSettings(enabled=True, model="test")
-    )
-    with caplog.at_level("WARNING"):
-        await worker.consolidate(pending_before)
-
-    assert worker.state != "cooldown"
-    assert worker.last_error is None
+    await worker.consolidate((seg1_work,))
     assert await access.pending() == ()
-    assert any("续读游标已失效，自动重置并从头整理" in record.message for record in caplog.records)
-    material = json.loads(model.requests[0][0].text)
-    assert "天文馆" in material["source_pages"][0]["text"]
-    assert (tmp_path / "notes/memory/people/小雨.md").exists()
+
+    # 2. 同日追加段 2：仅新增段 2 入队，绝不重读段 1；且首轮携带段 1 作为 context_only。
+    await notebook.append("后来她说改喝茉莉花茶了。")
+    pending2 = await access.pending()
+    assert len(pending2) == 1 and pending2[0].seg_id != seg1_work.seg_id
+    model.requests.clear()
+    model.steps = [lambda _m, _s: ModelResponse(Message.assistant("暂跳过。"))]
+    await worker.consolidate(pending2)
+    payload2 = json.loads(model.requests[0][0].text)
+    assert "茉莉花茶" in payload2["source_pages"][0]["text"]
+    assert "乌龙茶" not in payload2["source_pages"][0]["text"]
+    assert any("乌龙茶" in item["text"] for item in payload2["context_only"])
+
+    # 3. 修改已整理过的段 1：段 1 递增 seg_rev，
+    # 且引用它的 memory/people/小雨.md 自动入队 reconcile！
+    page = await notebook.read(seg1_work.path)
+    ver = page["version"]
+    assert isinstance(ver, str)
+    await notebook.edit(
+        seg1_work.path,
+        "小雨喜欢喝乌龙茶。",
+        "小雨对咖啡因敏感，不喝茶。",
+        expected_version=ver,
+    )
+    pending_reconcile = await access.pending()
+    kinds = {(w.seg_id, w.kind, w.target_memory_path) for w in pending_reconcile}
+    assert (seg1_work.seg_id, "reconcile", "memory/people/小雨.md") in kinds
+    reconcile_work = next(w for w in pending_reconcile if w.kind == "reconcile")
+    model.requests.clear()
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "r1",
+                "patch_memory",
+                path="memory/people/小雨.md",
+                old_text="- 小雨喜欢喝乌龙茶。",
+                new_text="- 小雨对咖啡因敏感，不喝茶。",
+                summary="小雨不喝茶",
+            )
+        ),
+        lambda _m, _s: ModelResponse(Message.assistant("已复核修正。")),
+    ]
+    await worker.consolidate((reconcile_work,))
+    assert "不喝茶" in (tmp_path / "notes/memory/people/小雨.md").read_text(encoding="utf-8")
+
+    # 4. 前一段已消耗部分批次额度，余量不足结案时保留下一批完整尝试资格，
+    # 且当前段 attempts 保持 0、不进入退避冷却！
+    await notebook.append("新朋友阿白喜欢拼乐高。")
+    seg3 = [w for w in await access.pending() if w.kind == "ingest"][-1]
+    tight_worker = NotebookMemory(
+        notebook,
+        access,
+        model,
+        ConsolidationSettings(enabled=True, model="test", max_rounds=4, max_requests=2),
+    )
+    previous = next(w for w in pending_reconcile if w.kind == "ingest")
+    model.steps = [
+        lambda _m, _s: ModelResponse(Message.assistant("已核对。")),
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "b1",
+                "create_memory",
+                path="memory/people/阿白.md",
+                summary="阿白爱好",
+                content="- 阿白喜欢拼乐高。",
+                sources=["S1"],
+            )
+        ),
+    ]
+    await tight_worker.consolidate((previous, seg3))
+    assert not (tmp_path / "notes/memory/people/阿白.md").exists()
+    seg3_after = next(w for w in await access.pending() if w.seg_id == seg3.seg_id)
+    assert seg3_after.attempts == 0 and seg3_after.next_attempt_at == 0.0
+
+    # 5. 单段超轮（max_rounds=1）：丢弃 staging 零脏写，
+    # 仅该段进入退避且记录 segment_max_rounds_exceeded。
+    one_round_worker = NotebookMemory(
+        notebook,
+        access,
+        model,
+        ConsolidationSettings(enabled=True, model="test", max_rounds=1, max_requests=10),
+    )
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "b2",
+                "create_memory",
+                path="memory/people/阿白.md",
+                summary="阿白爱好",
+                content="- 阿白喜欢拼乐高。",
+                sources=["S1"],
+            )
+        ),
+    ]
+    await one_round_worker.consolidate((seg3_after,))
+    assert not (tmp_path / "notes/memory/people/阿白.md").exists()
+    seg3_postponed = next(w for w in await access.pending() if w.seg_id == seg3.seg_id)
+    assert seg3_postponed.attempts == 1
+    assert seg3_postponed.reason == "segment_max_rounds_exceeded"
+    assert seg3_postponed.next_attempt_at > 0.0
 
 
-async def test_invalid_cursor_self_heal_carries_reset_across_capacity_retry_and_postpone(
+async def test_full_segment_budget_exhaustion_backs_off_and_dead_letters(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+) -> None:
+    """整批预算都不够完成首段时，重复失败必须有上限。"""
+    _, notes, access, model = resources
+    await notes.append("需要多轮工具调用。")
+    worker = NotebookMemory(
+        notes,
+        access,
+        model,
+        ConsolidationSettings(enabled=True, model="test", max_requests=1, max_attempts=2),
+    )
+    for _ in range(2):
+        model.steps = [lambda _m, _s: ModelResponse(_tool_call("read", "list_memories"))]
+        await worker.consolidate(await access.pending())
+        if len(model.requests) == 1:
+            pending = (await access.pending())[0]
+            assert pending.attempts == 1 and pending.next_attempt_at > 0
+    assert (await access.status())["dead_letter"] == 1
+    assert not await access.pending()
+
+
+@pytest.mark.parametrize("external_append", [False, True])
+async def test_publication_rechecks_only_its_source_segment_on_disk(
     resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
+    external_append: bool,
 ) -> None:
-    """游标重置后的 Work 应同步传给超容收缩重试与失败暂缓，避免重复重置或退避不归零。"""
-    _, notebook, access, model = resources
-    await notebook.append("周五去天文馆看流星雨。" * 40)
-    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        connection.execute(
-            "UPDATE notebook_work SET cursor = ?, attempts = 5, reason = 'legacy_bad' "
-            "WHERE plugin = 'notes'",
-            ("cursor:deadbeef123456",),
-        )
-    pending_before = await access.pending()
-    stale_work = pending_before[0]
+    """同一文件外部追加不能阻塞原段提交，改动来源段则必须放弃过期草稿。"""
+    _, notes, access, model = resources
+    await notes.write("source.md", "### 早晨 [#aaaa1111]\n原计划")
+    work = (await access.pending())[0]
+    folder = tmp_path / "notes"
 
-    def fail_capacity(_m: tuple[Message, ...], _s: tuple[str, ...]) -> ModelResponse:
-        raise CapacityError("单页材料过大，需收缩页长重试。", code="capacity_exceeded")
+    def modify_disk(_messages: tuple[Message, ...], _sources: tuple[str, ...]) -> ModelResponse:
+        content = "### 早晨 [#aaaa1111]\n"
+        content += "原计划\n\n### 夜晚 [#bbbb2222]\n新内容" if external_append else "计划已取消"
+        (folder / "source.md").write_text(content, encoding="utf-8", newline="\n")
+        return ModelResponse(Message.assistant("完成。"))
 
-    def fail_upstream(_m: tuple[Message, ...], _s: tuple[str, ...]) -> ModelResponse:
-        raise ModelError("上游服务临时超时")
-
-    model.steps = [fail_capacity, fail_upstream]
-    worker = NotebookMemory(
-        notebook, access, model, ConsolidationSettings(enabled=True, model="test")
-    )
-    with caplog.at_level("WARNING"):
-        await worker.consolidate(pending_before)
-
-    reset_warnings = [
-        record
-        for record in caplog.records
-        if "续读游标已失效，自动重置并从头整理" in record.message
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "create", "create_memory", path="memory/plan.md", summary="计划", content="原计划"
+            )
+        ),
+        modify_disk,
     ]
-    assert len(reset_warnings) == 1
-    assert worker.state == "cooldown"
-    pending_after = await access.pending()
-    assert len(pending_after) == 1 and pending_after[0].cursor is None
-    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        row = connection.execute(
-            "SELECT cursor, attempts, reason FROM notebook_work WHERE plugin = 'notes'"
-        ).fetchone()
-        assert row is not None and row[0] is None and row[1] == 1 and "ModelError" in row[2]
+    worker = NotebookMemory(notes, access, model, ConsolidationSettings(enabled=True, model="test"))
+    await worker.consolidate((work,))
+    assert (folder / "memory/plan.md").exists() == external_append
+    await notes.synchronize()
+    pending = await access.pending()
+    assert len(pending) == 1
+    assert (pending[0].seg_id == work.seg_id) != external_append
 
-    # 确认 reset_cursor 仅作用于匹配 file_version 的行，不会误伤更新后的新版本。
-    await notebook.append("追加新内容生成新版本。")
-    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        connection.execute(
-            "UPDATE notebook_work SET attempts = 2, reason = 'keep' WHERE plugin = 'notes'"
+
+@pytest.mark.parametrize("failure", ["size", "io"])
+async def test_batch_failure_leaves_no_partial_memory(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """分别在预检和第二个文件落盘时失败，核对首个文件、待办和发布状态。"""
+    from purrcept_engine.plugins import notebook as plugin
+
+    _, notes, access, model = resources
+    await notes.append("来源材料。")
+    await notes.mkdir("memory")
+    await notes.write("memory/one.md", "原始内容")
+    original = plugin.create_exclusive
+
+    def fail_second(staged: Path, target: Path, *, use_link: bool | None = None) -> None:
+        if target.name == "two.md":
+            raise OSError("模拟第二页发布失败")
+        original(staged, target, use_link=use_link)
+
+    if failure == "io":
+        monkeypatch.setattr(plugin, "create_exclusive", fail_second)
+    second = "x" * (notes.max_bytes + 1) if failure == "size" else "第二页"
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call("first", "append_memory", path="memory/one.md", content="新内容")
+        ),
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "second", "create_memory", path="memory/two.md", summary="第二页", content=second
+            )
+        ),
+    ]
+    worker = NotebookMemory(notes, access, model, ConsolidationSettings(enabled=True, model="test"))
+    await worker.consolidate(await access.pending())
+    assert (tmp_path / "notes/memory/one.md").read_text(encoding="utf-8") == "原始内容"
+    assert not (tmp_path / "notes/memory/two.md").exists()
+    assert (await access.pending())[0].attempts == 1
+    assert not await access.publications()
+
+
+async def test_restart_rolls_back_only_uncommitted_file_versions(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+    tmp_path: Path,
+) -> None:
+    """模拟文件落位后、数据库提交前退出；重启只恢复仍与发布结果匹配的页。"""
+    _, notes, access, _ = resources
+    await notes.mkdir("memory")
+    for name in ("mine", "external"):
+        path = f"memory/{name}.md"
+        before = await notes.write(path, "原始内容")
+        after = await notes.write(path, "未提交", expected_version=str(before["version"]))
+        await access.intend(
+            Publication(
+                identity=name,
+                batch_id="interrupted",
+                path=path,
+                rollback_content="原始内容",
+                expected_version=str(before["version"]),
+                result_version=str(after["version"]),
+            )
         )
-    await access.reset_cursor(stale_work)
-    with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:
-        row = connection.execute(
-            "SELECT attempts, reason FROM notebook_work WHERE plugin = 'notes'"
-        ).fetchone()
-        assert row == (2, "keep")
+    folder = tmp_path / "notes/memory"
+    (folder / "external.md").write_text("后续外部编辑", encoding="utf-8")
+    await notes.close()
+    reopened = Notebook(
+        tmp_path / "notes", notes.evidence, instance_id="notes", store=access, seed_examples=False
+    )
+    try:
+        await reopened.start()
+        await reopened.synchronize()
+        assert (folder / "mine.md").read_text(encoding="utf-8") == "原始内容"
+        assert (folder / "external.md").read_text(encoding="utf-8") == "后续外部编辑"
+        assert not await access.publications()
+    finally:
+        await reopened.close()
+
+
+async def test_memory_rename_and_segment_restore_keep_reconciliation(
+    resources: tuple[Store, Notebook, NotebookAccess, ScriptedModel],
+) -> None:
+    """重命名后保留其他来源的引用，恢复显式段时替换已失效的删除复核。"""
+    _, notes, access, model = resources
+    worker = NotebookMemory(notes, access, model, ConsolidationSettings(enabled=True, model="test"))
+    original = await notes.write("a.md", "### 计划 [#abcdef01]\n原计划")
+    source = (await access.pending())[0]
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call(
+                "create",
+                "create_memory",
+                path="memory/a.md",
+                summary="摘要",
+                content="原计划",
+                sources=["S1"],
+            )
+        )
+    ]
+    await worker.consolidate((source,))
+    await notes.write("b.md", "整理分类")
+    model.steps = [
+        lambda _m, _s: ModelResponse(
+            _tool_call("move", "move_memory", src="memory/a.md", dest="memory/b.md")
+        )
+    ]
+    await worker.consolidate(await access.pending())
+    await notes.delete("a.md", expected_version=str(original["version"]))
+    deleted = (await access.pending())[0]
+    assert deleted.kind == "reconcile" and deleted.target_memory_path == "memory/b.md"
+    await notes.write("a.md", "### 计划 [#abcdef01]\n恢复计划")
+    tasks = await access.pending()
+    assert {w.kind for w in tasks} == {"ingest", "reconcile"}
+    assert all(w.target_rev > deleted.target_rev and w.seg_id == source.seg_id for w in tasks)
+    await worker.consolidate((deleted,))
+    assert await access.pending() == tasks
+    await worker.consolidate(tasks)
+    assert not await access.pending()

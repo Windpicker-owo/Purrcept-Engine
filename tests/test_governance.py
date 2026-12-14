@@ -327,7 +327,8 @@ async def test_panel_projection_does_not_restore_checkpoint_or_read_media(tmp_pa
     await store.close()
     with sqlite3.connect(path) as connection:
         connection.execute(
-            "INSERT INTO subject_sessions VALUES('foreground',7,'not-a-checkpoint',NULL)"
+            "INSERT INTO subject_sessions(scope, version, checkpoint_json, active_turn) "
+            "VALUES('foreground',7,'not-a-checkpoint',NULL)"
         )
         connection.commit()
         trace: list[str] = []

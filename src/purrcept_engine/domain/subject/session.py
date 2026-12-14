@@ -20,19 +20,38 @@ from purrcept_core.models import (
     ModelStreamCompleted,
     ModelStreamEvent,
     SystemInstruction,
+    SystemReminder,
     ToolLoopLimitError,
     ToolSet,
 )
 
+from purrcept_engine.domain.context.bookmarks import (
+    PinnedQuote,
+    add_pinned_quote,
+    decode_bookmarks,
+    encode_bookmarks,
+    extract_doc_anchors_from_messages,
+    mark_recovered,
+    record_doc_anchor,
+)
 from purrcept_engine.domain.context.capacity import CapacityAssessment, history_fingerprint
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint, encode_checkpoint
 from purrcept_engine.domain.context.delivery import CapacityCheck, ToolDeliveryGate
 from purrcept_engine.domain.context.history import (
     DEFAULT_MEDIA_CLEANUP_THRESHOLD_BYTES,
+    DEFAULT_TOOL_PRUNE_KEEP_TURNS,
     HistoryMedia,
+    HistoryToolPruning,
+)
+from purrcept_engine.domain.context.home_note import (
+    HomeSnapshot,
+    decode_home_snapshot,
+    encode_home_snapshot,
 )
 from purrcept_engine.domain.context.notes_index import NotesIndexHistory, external_input
 from purrcept_engine.domain.context.presentation import DynamicReminder, DynamicState
+from purrcept_engine.domain.context.recovery import MaterializeRecovery as MaterializeRecovery
+from purrcept_engine.domain.context.recovery import TurnMemory
 from purrcept_engine.domain.model_requests.models import RequestScope
 from purrcept_engine.domain.model_requests.ports import (
     MaterialCompiler,
@@ -55,6 +74,7 @@ from purrcept_engine.values import JsonObject, decode_object, encode_json
 
 type RefreshState = Callable[[RequestBudget], Awaitable[DynamicState]]
 type TurnInput = Message | Callable[[], Awaitable[Message]]
+type LoadHome = Callable[[], Awaitable[HomeSnapshot | None]]
 
 
 class PrepareHistory(Protocol):
@@ -132,6 +152,8 @@ class PreparedGenerationBackend:
         history_digest: str | None = None,
         intake: TurnIntakeLedger | None = None,
         history_media: HistoryMedia | None = None,
+        history_tools: HistoryToolPruning | None = None,
+        ephemeral_reminders: tuple[SystemReminder, ...] = (),
     ) -> None:
         self.backend = backend
         self.reminder = reminder
@@ -141,6 +163,8 @@ class PreparedGenerationBackend:
         self.history_digest = history_digest
         self.intake = intake
         self.history_media = history_media
+        self.history_tools = history_tools
+        self.ephemeral_reminders = ephemeral_reminders
         self.last_capacity: CapacityAssessment | None = None
 
     async def generate(
@@ -150,17 +174,7 @@ class PreparedGenerationBackend:
         if self.refresh is not None:
             self.reminder.state = await self.refresh(self.backend.budget)
         self.backend.budget.check()
-        current = replace(
-            request,
-            reminders=(
-                *(
-                    reminder
-                    for reminder in request.reminders
-                    if reminder.key != self.reminder.source_id
-                ),
-                self.reminder.reminder(),
-            ),
-        )
+        current = self.reminder.apply(request, self.ephemeral_reminders)
         current = await prepare_off_loop(lambda: self._prepare(current, model))
         self.backend.budget.check()
 
@@ -192,9 +206,13 @@ class PreparedGenerationBackend:
                 host_state=self.reminder.state.host_payload,
                 reminder_key=self.reminder.source_id,
                 history_media=self.history_media,
+                history_tools=self.history_tools,
             )
-        elif self.history_media is not None:
-            current = self.history_media.prepare(current, model=model)
+        else:
+            if self.history_media is not None:
+                current = self.history_media.prepare(current, model=model)
+            if self.history_tools is not None:
+                current = self.history_tools.prepare(current, model=model, capacity=self.capacity)
         materials, _ = self.backend.compiler(current, model=model)
         envelope = decode_object(materials.encode("utf-8"))
         payload = envelope["payload"]
@@ -318,6 +336,10 @@ class ContinuousSession:
         prepare_history: PrepareHistory | None = None,
         observe_usage: UsageObserver | None = None,
         intake: TurnIntake | None = None,
+        load_home: LoadHome | None = None,
+        materialize_recovery: MaterializeRecovery | None = None,
+        ephemeral_reminders: tuple[SystemReminder, ...] = (),
+        pinned_quotes: list[PinnedQuote] | None = None,
     ) -> SessionResult:
         """推进一轮连续对话：恢复检查点、运行 Core 工具循环并原子落盘新检查点。"""
         if self._closing or self.busy:
@@ -351,6 +373,10 @@ class ContinuousSession:
                 prepare_history=prepare_history,
                 observe_usage=observe_usage,
                 intake=intake,
+                load_home=load_home,
+                materialize_recovery=materialize_recovery,
+                ephemeral_reminders=ephemeral_reminders,
+                pinned_quotes=pinned_quotes,
             ),
             name=f"subject-{self.scope}-{generation}",
         )
@@ -379,6 +405,10 @@ class ContinuousSession:
         prepare_history: PrepareHistory | None,
         observe_usage: UsageObserver | None,
         intake: TurnIntake | None,
+        load_home: LoadHome | None,
+        materialize_recovery: MaterializeRecovery | None,
+        ephemeral_reminders: tuple[SystemReminder, ...],
+        pinned_quotes: list[PinnedQuote] | None,
     ) -> SessionResult:
         wrapped: ModelGenerationBackend | None = None
         turn: TurnRecord | None = None
@@ -394,6 +424,13 @@ class ContinuousSession:
             while True:
                 budget.check()
                 dynamic = await refresh(budget)
+                # 预览和本轮实际派发共享同一份磁盘快照，版本竞争重试时整体刷新。
+                memory = TurnMemory(
+                    await load_home() if load_home is not None else None,
+                    ephemeral_reminders,
+                    materialize_recovery,
+                )
+                dynamic = replace(dynamic, memory=memory)
                 if prepare_history is not None:
                     previous = await prepare_history(
                         previous,
@@ -437,6 +474,21 @@ class ContinuousSession:
             if previous_checkpoint is not None:
                 restored = await prepare_off_loop(lambda: decode_checkpoint(previous_checkpoint))
                 budget.check()
+
+            bookmarks = decode_bookmarks(previous.bookmarks_json)
+            layout = await memory.layout(
+                instructions,
+                restored,
+                decode_home_snapshot(previous.home_snapshot_json),
+                bookmarks,
+                dynamic.host_payload,
+            )
+            recovery_applied = (
+                bookmarks.pending_recovery_version is not None
+                and restored is not None
+                and memory.recover is not None
+            )
+
             history_media = HistoryMedia(
                 restored.history.turn_boundaries[-1]
                 if restored is not None and restored.history.turn_boundaries
@@ -444,9 +496,23 @@ class ContinuousSession:
                 compiler=self.compiler,
                 threshold_bytes=self.media_cleanup_threshold_bytes,
             )
+            prunable_boundary = (
+                restored.history.turn_boundaries[
+                    len(restored.history.turn_boundaries) - DEFAULT_TOOL_PRUNE_KEEP_TURNS - 1
+                ]
+                if restored is not None
+                and len(restored.history.turn_boundaries) > DEFAULT_TOOL_PRUNE_KEEP_TURNS
+                else 0
+            )
+            history_tools = HistoryToolPruning(
+                prunable_boundary,
+                compiler=self.compiler,
+            )
             index = (
                 NotesIndexHistory(dynamic.notes_index_instance, restored)
-                if self.scope == "foreground" and dynamic.notes_index_instance is not None
+                if self.scope == "foreground"
+                and dynamic.notes_index_instance is not None
+                and layout.home is None
                 else None
             )
             prepared = PreparedGenerationBackend(
@@ -458,9 +524,11 @@ class ContinuousSession:
                 history_digest=history_fingerprint(previous.checkpoint_json),
                 intake=ledger,
                 history_media=history_media,
+                history_tools=history_tools,
+                ephemeral_reminders=layout.reminders,
             )
             conversation = Model(prepared, model).conversation(
-                instructions=instructions,
+                instructions=layout.instructions,
                 tools=tools,
                 settings=settings,
                 reminder_sources=(reminder,),
@@ -525,13 +593,30 @@ class ContinuousSession:
                 checkpoint,
                 history=replace(
                     checkpoint.history,
-                    messages=history_media.project(checkpoint.history.messages),
+                    messages=history_tools.project(
+                        history_media.project(checkpoint.history.messages)
+                    ),
                 ),
             )
             if index is not None:
                 checkpoint = index.seal(
                     checkpoint, len(restored.history.messages) if restored else 0
                 )
+            prev_msg_count = len(restored.history.messages) if restored is not None else 0
+            new_turn_messages = checkpoint.history.messages[prev_msg_count:]
+            next_bookmarks = mark_recovered(bookmarks) if recovery_applied else bookmarks
+            for anchor in extract_doc_anchors_from_messages(
+                new_turn_messages, turn_index=checkpoint.history.turn_index
+            ):
+                next_bookmarks = record_doc_anchor(next_bookmarks, anchor)
+            if pinned_quotes:
+                for quote in pinned_quotes:
+                    next_bookmarks = add_pinned_quote(next_bookmarks, quote)
+            next_bookmarks_json = (
+                encode_bookmarks(next_bookmarks)
+                if next_bookmarks != bookmarks or previous.bookmarks_json is not None
+                else None
+            )
             checkpoint_json = await prepare_off_loop(lambda: encode_checkpoint(checkpoint))
             budget.check()
             # Note: 封存代次后再提交终态，防止迟到抢占取消已经进入落盘的结案。
@@ -542,6 +627,9 @@ class ContinuousSession:
                     "succeeded",
                     checkpoint_json=checkpoint_json,
                     accepted_failures=accepted_failures,
+                    home_snapshot_json=encode_home_snapshot(layout.home),
+                    clear_home_snapshot=layout.home is None,
+                    bookmarks_json=next_bookmarks_json,
                 )
             )
             return SessionResult(turn, committed, checkpoint, result.response.message.text)

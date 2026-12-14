@@ -24,7 +24,7 @@ from purrcept_engine.serialization import encode
 from purrcept_engine.values import JsonObject, JsonValue, decode_object
 
 if TYPE_CHECKING:
-    from purrcept_engine.domain.context.history import HistoryMedia
+    from purrcept_engine.domain.context.history import HistoryMedia, HistoryToolPruning
 
 _TAIL_ARGUMENTS_MAX_BYTES = 1024
 
@@ -240,13 +240,21 @@ class ToolDeliveryGate:
         host_state: JsonObject | None = None,
         reminder_key: str | None = None,
         history_media: HistoryMedia | None = None,
+        history_tools: HistoryToolPruning | None = None,
     ) -> ModelRequest:
-        """执行历史媒体清理、工具结果容量决策以及动态尾部调用去重投影。"""
+        """执行历史媒体清理、旧工具文本微压缩、工具结果容量决策以及动态尾部调用去重投影。"""
         current = replace(request, messages=self.project(request.messages))
         if history_media is not None:
             current = history_media.prepare(
                 current,
                 model=model,
+                measured_request=self._project_tail(current, host_state, reminder_key),
+            )
+        if history_tools is not None:
+            current = history_tools.prepare(
+                current,
+                model=model,
+                capacity=capacity,
                 measured_request=self._project_tail(current, host_state, reminder_key),
             )
         if not self._pending:

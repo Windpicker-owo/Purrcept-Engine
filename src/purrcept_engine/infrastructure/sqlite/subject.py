@@ -67,7 +67,9 @@ SCHEMA = (
     "scope TEXT PRIMARY KEY CHECK(scope = 'foreground'), "
     "version INTEGER NOT NULL, "
     "checkpoint_json TEXT, "
-    "active_turn TEXT)",
+    "active_turn TEXT, "
+    "home_snapshot_json TEXT, "
+    "bookmarks_json TEXT)",
     "CREATE TABLE session_media ("
     "scope TEXT NOT NULL REFERENCES subject_sessions(scope) ON DELETE CASCADE, "
     "media_id TEXT NOT NULL, "
@@ -592,21 +594,31 @@ def finish_minimum_wake_assessment(
 
 
 def session_state(connection: sqlite3.Connection, scope: SessionScope) -> SessionRecord:
-    """只读会话版本号与当前在途轮次标识（不加载完整检查点正文）。"""
+    """只读会话版本号、在途轮次及轻量的 HOME 快照与书签元数据（不加载完整检查点正文）。"""
     checked = _check_scope(scope)
     row: tuple[object, ...] | None = connection.execute(
-        "SELECT version, active_turn FROM subject_sessions WHERE scope = ?", (checked,)
+        "SELECT version, active_turn, home_snapshot_json, bookmarks_json "
+        "FROM subject_sessions WHERE scope = ?",
+        (checked,),
     ).fetchone()
     if row is None:
         return SessionRecord(checked, 0, None, None)
-    return SessionRecord(checked, as_int(row[0]), None, as_opt_text(row[1]))
+    return SessionRecord(
+        checked,
+        as_int(row[0]),
+        None,
+        as_opt_text(row[1]),
+        as_opt_text(row[2]),
+        as_opt_text(row[3]),
+    )
 
 
 def session(connection: sqlite3.Connection, scope: SessionScope) -> SessionRecord:
-    """读取前台连续会话版本与完整还原后的 Core 检查点 JSON。"""
+    """读取前台连续会话版本、完整还原后的 Core 检查点、冻结 HOME 快照与压缩书签。"""
     checked = _check_scope(scope)
     row: tuple[object, ...] | None = connection.execute(
-        "SELECT version, checkpoint_json, active_turn FROM subject_sessions WHERE scope = ?",
+        "SELECT version, checkpoint_json, active_turn, home_snapshot_json, bookmarks_json "
+        "FROM subject_sessions WHERE scope = ?",
         (checked,),
     ).fetchone()
     if row is None:
@@ -617,6 +629,8 @@ def session(connection: sqlite3.Connection, scope: SessionScope) -> SessionRecor
         as_int(row[0]),
         None if encoded is None else media_storage.restore_core_media(connection, encoded),
         as_opt_text(row[2]),
+        as_opt_text(row[3]),
+        as_opt_text(row[4]),
     )
 
 
@@ -702,6 +716,9 @@ def finish_turn(
     error_json: str | None,
     accepted_failures: tuple[str, ...] = (),
     released_inputs: tuple[str, ...] = (),
+    clear_home_snapshot: bool = False,
+    home_snapshot_json: str | None = None,
+    bookmarks_json: str | None = None,
 ) -> SessionRecord:
     """原子提交轮次终态：成功时安装新检查点，失败时记录待承接失败并可释放未回应中途输入。"""
     checked = _check_scope(turn.scope)
@@ -759,9 +776,19 @@ def finish_turn(
         if checkpoint_json is not None:
             stored, media_ids = media_storage.intern_core_media(connection, checkpoint_json)
             version += 1
+            next_home = (
+                home_snapshot_json
+                if clear_home_snapshot or home_snapshot_json is not None
+                else current.home_snapshot_json
+            )
+            next_bookmarks = (
+                bookmarks_json if bookmarks_json is not None else current.bookmarks_json
+            )
             connection.execute(
-                "UPDATE subject_sessions SET version=?, checkpoint_json=? WHERE scope=?",
-                (version, stored, checked),
+                "UPDATE subject_sessions "
+                "SET version=?, checkpoint_json=?, home_snapshot_json=?, bookmarks_json=? "
+                "WHERE scope=?",
+                (version, stored, next_home, next_bookmarks, checked),
             )
             connection.execute("DELETE FROM session_media WHERE scope=?", (checked,))
             connection.executemany(
@@ -1114,7 +1141,8 @@ def initialize(connection: sqlite3.Connection) -> None:
         "level, reason, request_id, created_at FROM minimum_wake_assessments LIMIT 0"
     )
     connection.execute(
-        "SELECT scope, version, checkpoint_json, active_turn FROM subject_sessions LIMIT 0"
+        "SELECT scope, version, checkpoint_json, active_turn, home_snapshot_json, bookmarks_json "
+        "FROM subject_sessions LIMIT 0"
     )
     connection.execute("SELECT scope, media_id FROM session_media LIMIT 0")
     connection.execute("SELECT turn_id, scope, state FROM subject_turns LIMIT 0")

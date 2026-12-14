@@ -30,8 +30,10 @@ from purrcept_core.models import (
     ToolResultBlock,
     ToolSet,
 )
+from purrcept_core.models.tools import ToolResult
 
 from purrcept_engine.app.config import RetrySettings
+from purrcept_engine.domain.context.bookmarks import PinnedQuote
 from purrcept_engine.domain.context.capacity import (
     CapacityError,
     GenerationCapacity,
@@ -256,6 +258,30 @@ def foreground(store: Store, gate: ToolDeliveryGate, ports: Ports | None = None)
         check=lambda: None,
         delivery=gate,
     )
+
+
+async def test_pin_quote_requires_active_evidence_and_original_words(store: Store) -> None:
+    """压缩恢复只能使用有效证据里的原话和原始时间。"""
+    await source(store, "proof", "小雨约在周日见面。")
+    quotes: list[PinnedQuote] = []
+    ports = Ports(store)
+    tools = ForegroundTools(
+        store.evidence,
+        play_action=ports.play_action,
+        media_blocks=ports.media_blocks,
+        wakeup_committed=ports.wakeup_committed,
+        check=lambda: None,
+        on_pin_quote=quotes.append,
+    )
+    for identity, quote in (("missing", "周日见面"), ("proof", "周一见面")):
+        result = await tools.pin_quote(identity, quote)
+        assert isinstance(result, ToolResult) and result.is_error
+    assert not quotes
+    await tools.pin_quote("proof", "周日见面")
+    assert len(quotes) == 1 and quotes[0].occurred_at == 10.0
+    await store.evidence.revoke_evidence("proof", 1)
+    rejected = await tools.pin_quote("proof", "周日见面")
+    assert isinstance(rejected, ToolResult) and rejected.is_error and len(quotes) == 1
 
 
 def delivered(result: SessionResult) -> tuple[ToolResultBlock, ...]:

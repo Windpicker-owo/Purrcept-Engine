@@ -192,6 +192,7 @@ async def test_host_uses_real_core_worker_and_continuous_history(tmp_path: Path)
             "read_evidence",
             "plan_wakeup",
             "resolve_plan",
+            "pin_quote",
         )
         assert any(
             "me.console.output" in block.text

@@ -90,7 +90,7 @@ async def test_v19_schema_pragmas_table_diet_and_close_wal_truncate(tmp_path: Pa
 
     with sqlite3.connect(path) as conn:
         schema.configure_pragmas(conn)
-        assert conn.execute("PRAGMA user_version").fetchone() == (19,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (20,)
         assert conn.execute("PRAGMA application_id").fetchone() == (0x50555245,)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
@@ -105,11 +105,13 @@ async def test_v19_schema_pragmas_table_diet_and_close_wal_truncate(tmp_path: Pa
             r[0]
             for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'notebook_search_%'"
+                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'notebook_segment_fts_%'"
             ).fetchall()
         }
-        # 精简后为 47 张规范业务表（含插件表、FTS5 与人工审查表），较旧版 ~82 张表大幅瘦身。
-        assert len(tables) == 47
+        # v20 共 49 张规范业务表（含段主表、段级 FTS5/向量、衍生引用反查表与人工审查表）。
+        assert len(tables) == 49
+        assert "notebook_segments" in tables
+        assert "notebook_memory_citations" in tables
         assert "human_feedback_links" in tables
         assert "model_debug_traces" in tables
         for banned in (
@@ -456,7 +458,7 @@ async def test_online_maintenance_stats_vacuum_and_cli_commands(tmp_path: Path) 
     cli_vac = maintenance_cli.maintain(tmp_path, "db-vacuum")
     assert isinstance(cli_vac["vacuum"], dict)
     cli_mig = maintenance_cli.maintain(tmp_path, "db-migrate")
-    assert cli_mig["migrated"] is False and cli_mig["format_version"] == 19
+    assert cli_mig["migrated"] is False and cli_mig["format_version"] == 20
 
 
 async def test_storage_error_preserves_original_sqlite_error_message(tmp_path: Path) -> None:

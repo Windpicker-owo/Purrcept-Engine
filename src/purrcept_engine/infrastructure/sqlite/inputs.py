@@ -49,6 +49,7 @@ SCHEMA = (
     "native_event_id TEXT, "
     "sender_id TEXT, "
     "display_name TEXT, "
+    "reply_to_native_event_id TEXT, "
     "text TEXT NOT NULL, "
     "occurred_at TEXT NOT NULL, "
     "received_at TEXT NOT NULL, "
@@ -57,6 +58,8 @@ SCHEMA = (
     "dedup_key TEXT UNIQUE, "
     "fingerprint TEXT NOT NULL)",
     "CREATE INDEX inputs_received ON inputs(received_at)",
+    "CREATE INDEX inputs_native_event ON inputs("
+    "adapter_id, account_id, conversation_id, native_event_id)",
     # 历史输入媒体采用软引用，不设指向 media 的阻塞外键，便于到期自动 GC。
     "CREATE TABLE input_media ("
     "input_id TEXT NOT NULL REFERENCES inputs(input_id) ON DELETE CASCADE, "
@@ -80,7 +83,8 @@ SCHEMA = (
 
 _INPUT_COLUMNS = (
     "input_id, adapter_id, account_id, conversation_id, event_kind, native_event_id, "
-    "sender_id, display_name, text, occurred_at, received_at, logical_bytes, context_json"
+    "sender_id, display_name, reply_to_native_event_id, text, occurred_at, received_at, "
+    "logical_bytes, context_json"
 )
 
 
@@ -231,6 +235,7 @@ def admit_in_transaction(
         source.native_event_id,
         source.sender_id,
         source.display_name,
+        source.reply_to_native_event_id,
     )
     dedup_key = (
         json.dumps(source_facts[:5], separators=(",", ":"))
@@ -257,7 +262,14 @@ def admit_in_transaction(
         ).fetchone()
         if existing is not None:
             if as_text(existing[1]) != fingerprint:
-                raise StorageError("原生输入身份与已接管事实冲突。", code="source_conflict")
+                # v19 只对七个来源字段签名。只接受同一批事实的精确旧签名，
+                # 避免改变 v20 中已记录的回复目标也能通过重放校验。
+                legacy_facts = (source_facts[:-1], *facts[1:])
+                legacy = hashlib.sha256(
+                    json.dumps(legacy_facts, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if as_text(existing[1]) != legacy:
+                    raise StorageError("原生输入身份与已接管事实冲突。", code="source_conflict")
             identity = as_text(existing[0])
             decision = (
                 connection.execute(
@@ -309,11 +321,11 @@ def admit_in_transaction(
             adapter,
             account,
             conversation,
-            fingerprint,
+            old_fingerprint,
             peer_kind,
         ) in observations:
             if peer_kind is None and not subject_storage.is_observe_overflow(
-                event, (adapter, account, conversation), old_id, fingerprint
+                event, (adapter, account, conversation), old_id, old_fingerprint
             ):
                 continue
             connection.execute("DELETE FROM pending_inputs WHERE input_id=?", (old_id,))
@@ -335,7 +347,7 @@ def admit_in_transaction(
     input_id = uuid4().hex
     connection.execute(
         "INSERT INTO inputs (" + _INPUT_COLUMNS + ", dedup_key, fingerprint) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             input_id,
             *source_facts,
@@ -405,6 +417,7 @@ def get_input(connection: sqlite3.Connection, input_id: str) -> InputRecord | No
             as_opt_text(row[5]),
             as_opt_text(row[6]),
             as_opt_text(row[7]),
+            as_opt_text(row[8]),
         )
     except ValueError as error:
         raise StorageError(f"权威记录中的输入来源无效：{error}", code="invalid_record") from error
@@ -412,16 +425,16 @@ def get_input(connection: sqlite3.Connection, input_id: str) -> InputRecord | No
         MediaReference(as_text(item[0]), as_text(item[1]), as_int(item[2]), as_opt_text(item[3]))
         for item in media_rows
     )
-    context = decode_input_context(row[12])
+    context = decode_input_context(row[13])
     return InputRecord(
         as_text(row[0]),
         source,
-        as_text(row[8]),
-        as_datetime(row[9]),
+        as_text(row[9]),
         as_datetime(row[10]),
+        as_datetime(row[11]),
         media,
         "pending" if pending is not None else "processed",
-        as_int(row[11]),
+        as_int(row[12]),
         context,
     )
 
@@ -511,4 +524,84 @@ def buffered_inputs(connection: sqlite3.Connection) -> tuple[InputRecord, ...]:
         if record is None:
             raise StorageError("缓存引用不存在的原文。", code="invalid_record")
         records.append(record)
+    return tuple(records)
+
+
+def reply_context_inputs(
+    connection: sqlite3.Connection,
+    source: InputSource,
+    *,
+    window: int = 2,
+    exclude_input_ids: frozenset[str] = frozenset(),
+) -> tuple[InputRecord, ...]:
+    """按通用 reply_to_native_event_id 查同会话被回复原消息及其前后局部窗口。"""
+    reply_id = source.reply_to_native_event_id
+    if reply_id is None:
+        return ()
+    anchor: tuple[object, ...] | None = connection.execute(
+        "SELECT rowid, input_id FROM inputs "
+        "WHERE adapter_id = ? AND account_id = ? AND conversation_id = ? AND native_event_id = ? "
+        "ORDER BY rowid DESC LIMIT 1",
+        (source.adapter_id, source.account_id, source.conversation_id, reply_id),
+    ).fetchone()
+    if anchor is None:
+        return ()
+    anchor_rowid = as_int(anchor[0])
+    before_rows = connection.execute(
+        "SELECT input_id FROM inputs "
+        "WHERE adapter_id = ? AND account_id = ? AND conversation_id = ? AND rowid < ? "
+        "ORDER BY rowid DESC LIMIT ?",
+        (source.adapter_id, source.account_id, source.conversation_id, anchor_rowid, window),
+    ).fetchall()
+    after_rows = connection.execute(
+        "SELECT input_id FROM inputs "
+        "WHERE adapter_id = ? AND account_id = ? AND conversation_id = ? AND rowid > ? "
+        "ORDER BY rowid ASC LIMIT ?",
+        (source.adapter_id, source.account_id, source.conversation_id, anchor_rowid, window),
+    ).fetchall()
+    ordered_ids = [
+        *(as_text(r[0]) for r in reversed(before_rows)),
+        as_text(anchor[1]),
+        *(as_text(r[0]) for r in after_rows),
+    ]
+    records: list[InputRecord] = []
+    for iid in dict.fromkeys(ordered_ids):
+        if iid in exclude_input_ids:
+            continue
+        rec = get_input(connection, iid)
+        if rec is not None:
+            records.append(rec)
+    return tuple(records)
+
+
+def recent_conversation_inputs(
+    connection: sqlite3.Connection,
+    source: InputSource,
+    *,
+    limit: int = 3,
+    exclude_input_ids: frozenset[str] = frozenset(),
+) -> tuple[InputRecord, ...]:
+    """读取同一会话最近若干条历史输入，用于无显式回复链时的指代语境补全。"""
+    rows = connection.execute(
+        "SELECT input_id FROM inputs "
+        "WHERE adapter_id = ? AND account_id = ? AND conversation_id = ? "
+        "ORDER BY rowid DESC LIMIT ?",
+        (
+            source.adapter_id,
+            source.account_id,
+            source.conversation_id,
+            limit + len(exclude_input_ids),
+        ),
+    ).fetchall()
+    records: list[InputRecord] = []
+    for row in rows:
+        iid = as_text(row[0])
+        if iid in exclude_input_ids:
+            continue
+        rec = get_input(connection, iid)
+        if rec is not None:
+            records.append(rec)
+        if len(records) >= limit:
+            break
+    records.reverse()
     return tuple(records)
