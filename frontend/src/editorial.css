@@ -966,6 +966,12 @@ body.night .nd-role { color: #ff9c96; }
 .studio-fact span, .m-sum-row span { flex: none; max-width: 42%; }
 .studio-fact strong, .m-sum-row strong { color: var(--ink); text-align: end; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .preview-frame-img { max-width: 100%; max-height: 50dvh; border-radius: 14px; margin-top: 18px; object-fit: contain; }
+.phone-connection { display: grid; gap: 12px; justify-items: start; overflow-wrap: anywhere; }
+.phone-connection .studio-head, .phone-connection .voice-fields { width: 100%; margin: 0; }
+.phone-connection .voice-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
+.phone-connection .cmd-dialog { padding: 22px; overflow: auto; }
+.phone-connection .cmd-dialog p { margin: 12px 0; }
+.qr-preview-box svg { max-width: 100%; height: auto; }
 .qr-preview-box { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
 
 /* 用量与模型明细 */
@@ -1238,7 +1244,8 @@ body.night .nd-role { color: #ff9c96; }
   .hub-caption { margin: 0 0 0 auto; text-align: right; font-size: 12px; }
   .hub-ring { display: none; }
   .senses-col { max-height: 304px; overflow-y: auto; gap: 8px; padding: 4px; margin: -4px; }
-  .sense-card { padding: 12px; border-radius: 14px; min-width: 0; grid-template-columns: 20px minmax(0,1fr); }
+  .sense-card { padding: 12px; border-radius: 14px; min-width: 0; grid-template-columns: 26px minmax(0,1fr); column-gap: 8px; }
+  .sense-card-icon { width: 26px; height: 26px; border-radius: 8px; }
   .dense-usage-rail { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 9px; }
   .dense-usage-rail > * { grid-column: 1 / -1; }
   .dense-usage-rail .poster-cat-stack { grid-column: 1; }

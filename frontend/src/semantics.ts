@@ -1,13 +1,17 @@
 /**
- * 把权威状态映射到 Cel 反馈语义与用户文案，不从未知值猜测运行/成功。
+ * 把权威状态映射到 界面状态与用户文案，不从未知值猜测运行/成功。
  * 控制观察与业务实际结果分层；活动恢复资格只表达页面可用性，最终由 Host 核验。
- * 状态词遵循 Design：运行中 / 等待中 / 等你确认 / 已暂停 / 已完成 / 失败；
- * 原始状态值保留给 Inspector 的技术细节，不在这里改写。
+ * 常见状态词包括：运行中 / 等待中 / 等你确认 / 已暂停 / 已完成 / 失败；
+ * 原始状态值保留给 轨迹页的技术细节，不在这里改写。
  */
-import type { AgentState } from "@purrcept/cel";
 import type { Activity, ControlResult, Device, Json } from "./contracts";
 
-/** 从原始业务事实推导的 Cel 形状与可读状态词，不反向修改业务状态。 */
+export type AgentState =
+  | "idle" | "perceiving" | "reasoning" | "acting"
+  | "waiting-external" | "waiting-user" | "warning"
+  | "paused" | "completed" | "failed";
+
+/** 从原始业务事实推导的 标记与可读状态词，不反向修改业务状态。 */
 export interface Mark { state: AgentState; label: string }
 const STATES: Readonly<Record<string, Mark>> = {
   ready: { state: "completed", label: "已就绪" },
@@ -32,7 +36,7 @@ const STATES: Readonly<Record<string, Mark>> = {
  * 将宿主原始状态映射为统一标记与用户文案。
  *
  * @param value 实际状态字符串；undefined 表示宿主未提供。
- * @returns 已知状态的 Cel 表示，或明确显示未知原值的 warning 标记。
+ * @returns 已知状态的 显示状态，或明确显示未知原值的 warning 标记。
  */
 export function mark(value: string | undefined): Mark {
   return value === undefined ? { state: "warning", label: "状态未提供" } : STATES[value] ?? { state: "warning", label: `未知状态：${value}` };

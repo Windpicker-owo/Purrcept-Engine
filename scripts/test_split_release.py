@@ -3,23 +3,15 @@
 import argparse
 import json
 import os
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import split_release as cli
-from split_release import ADAPTER, CORE, ENGINE, REPOS, WHEEL, git
+from split_release import ADAPTER, CORE, ENGINE, REPOS, git
 
 FILES = [{"packagetype": kind, "yanked": False} for kind in ("sdist", "bdist_wheel")]
-DOCS = (
-    "README.md",
-    "docs/getting-started.md",
-    "docs/operations.md",
-    ".github/workflows/ci.yml",
-    ".github/ISSUE_TEMPLATE/bug_report.md",
-)
 
 
 def change(path: Path, file: str, content: str) -> str:
@@ -43,6 +35,8 @@ class ReleaseTests(unittest.TestCase):
                     "GIT_ALLOW_PROTOCOL": "file",
                     "HOME": str(self.tmp),
                     "XDG_CONFIG_HOME": str(self.tmp),
+                    # 只隔离演练子进程，避免继承外部 Git 配置中的路径重写或空值。
+                    "GIT_CONFIG_COUNT": "0",
                     "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_AUTHOR_NAME": "fixture",
@@ -86,7 +80,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("--only-binary", args)
             self.events.append(args[-1])
         elif "pytest" in args:
-            self.assertIn("pythonpath=", args)
+            self.assertIn("pythonpath=." if path.name == ENGINE else "pythonpath=", args)
             self.events.append(f"测试 {path.name}")
         elif args[:2] == ("uv", "sync"):
             self.assertIn("--locked", args)
@@ -97,7 +91,7 @@ class ReleaseTests(unittest.TestCase):
 
     def lock(self, path, pins):
         if pins:
-            self.assertFalse((path / WHEEL).exists())
+            self.assertNotIn("sources", cli.metadata(path).get("tool", {}).get("uv", {}))
             for name, v in pins.items():
                 self.assertIn(v, self.pypi[name])
         elif path.name == ADAPTER:
@@ -151,14 +145,7 @@ class ReleaseTests(unittest.TestCase):
             if path == self.engine:
                 data += (
                     'dependencies = ["purrcept_core>=0.6.0,<0.7", "purrcept_litellm>=0.2.3,<0.3"]\n'
-                    f'[tool.uv.sources]\npurrcept-litellm = {{ path = "{WHEEL}" }}\n\n'
-                    '[tool.hatch.build.targets.sdist]\nonly-include = ["vendor", "assets"]\n'
                 )
-                change(path, "vendor/README.md", "旧说明")
-                change(path, WHEEL, "演练")
-                change(path, "frontend/vendor/design", "保留")
-                for doc in DOCS:
-                    change(path, doc, "pip install --find-links vendor .")
             change(path, "pyproject.toml", data)
             if path != self.engine:
                 git(path, "tag", f"v{v}")
@@ -181,7 +168,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "工作流失败"):
             cli.release(self.paths, self.args)
         self.assertFalse(self.prs)
-        self.assertTrue((self.engine / WHEEL).exists())
+        self.assertFalse(git(self.engine, "status", "--porcelain"))
         self.assertEqual(self.created, [(ADAPTER, "v0.2.3")])
         self.assertEqual(self.events[:3], ["测试 " + name for name in REPOS])
         self.failed = False
@@ -194,14 +181,9 @@ class ReleaseTests(unittest.TestCase):
             git(remote, "rev-parse", head + "^"), git(self.engine, "rev-parse", "HEAD")
         )
         self.assertEqual(git(remote, "rev-parse", "main"), git(self.engine, "rev-parse", "main"))
-        files = git(remote, "ls-tree", "-r", "--name-only", head).splitlines()
-        self.assertNotIn(WHEEL, files)
-        self.assertNotIn("vendor/README.md", files)
-        self.assertIn("frontend/vendor/design", files)
         project = git(remote, "show", head + ":pyproject.toml")
         self.assertIn("purrcept_litellm==0.2.3", project)
         self.assertIn("purrcept_core==0.6.0", project)
-        self.assertNotIn("vendor", project)
         cli.release(self.paths, self.args)
         self.assertEqual(len(self.prs), 1)
         change(self.adapter, "src/a.py", "a = 3")
@@ -233,19 +215,6 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "未提交"):
             cli.release(self.paths, self.args)
         self.assertFalse(self.events)
-
-    def test_existing_docs(self):
-        if not (cli.ROOT / WHEEL).exists():
-            self.skipTest("首次迁移已完成")
-        for file in [*DOCS, "pyproject.toml", "vendor/README.md", WHEEL]:
-            target = self.tmp / file
-            target.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copyfile(cli.ROOT / file, target)
-        cli.migrate(self.tmp)
-        for file in [*DOCS, "pyproject.toml"]:
-            text = (self.tmp / file).read_text(encoding="utf-8")
-            self.assertNotIn("vendor", text)
-        self.assertIn("### 升级仓库", (self.tmp / DOCS[1]).read_text(encoding="utf-8"))
 
     def test_network_failure_and_partial_files(self):
         with patch.object(cli.urllib.request, "urlopen", side_effect=TimeoutError):

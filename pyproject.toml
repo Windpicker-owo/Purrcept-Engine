@@ -82,9 +82,6 @@ dev = [
   "ruff==0.16.0",
 ]
 
-[tool.uv.sources]
-purrcept-litellm = { path = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl" }
-
 [tool.uv]
 environments = ["sys_platform == 'win32'", "sys_platform == 'linux'"]
 
@@ -94,7 +91,7 @@ packages = ["src/purrcept_engine"]
 [tool.hatch.build.targets.sdist]
 # 明确发行输入，避免扫描工作区历史临时库或把开发依赖带入源码包。
 only-include = [
-  "src", "frontend", "scripts", "tests", "examples", "docs", "vendor", "assets",
+  "src", "frontend", "scripts", "tests", "examples", "docs", "assets",
   ".github", "LICENSE", "README.md", "AGENTS.md", "uv.lock",
 ]
 

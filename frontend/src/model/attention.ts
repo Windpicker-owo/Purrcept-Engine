@@ -3,10 +3,9 @@
  * 首页、导航徽标和待处理页共用同一结果；条件从快照中消失即自然退出，不靠 Toast。
  * 全局断线属于 system 范围，由顶栏横幅表达，不进入列表。
  */
-import type { AgentState } from "@purrcept/cel";
 import type { Entry } from "../client";
 import type { Snapshot } from "../contracts";
-import { deviceMark } from "../semantics";
+import { type AgentState, deviceMark } from "../semantics";
 import { actionSubjects, deviceName } from "./names";
 import type { Route } from "./routes";
 

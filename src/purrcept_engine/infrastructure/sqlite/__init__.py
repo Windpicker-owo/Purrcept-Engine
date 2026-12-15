@@ -1,4 +1,4 @@
-"""SQLite v19 权威存储子包公开导出。"""
+"""SQLite v20 权威存储子包公开导出。"""
 
 from purrcept_engine.infrastructure.sqlite.audio import AudioLedger
 from purrcept_engine.infrastructure.sqlite.controls import ControlLedger

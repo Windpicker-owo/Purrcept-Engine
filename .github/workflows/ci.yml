@@ -1,4 +1,3 @@
-# 只借用仓内冻结依赖和公开索引，不要求开发机同级仓库。
 name: Engine 离线验收
 
 on:
@@ -28,11 +27,11 @@ jobs:
       - run: npm run typecheck --prefix frontend
       - run: npm test --prefix frontend
       - run: npm run build --prefix frontend
-      - run: uv sync --locked --all-groups --all-extras
+      - run: git diff --exit-code -- src/purrcept_engine/app/static
+      - run: uv sync --locked --no-sources --all-groups --all-extras
       # 首次拉取词表可能超过单次模型调用期限。把网络准备留在离线测试之前。
       - name: 准备 LiteLLM 测试词表
         run: uv run --no-sync python -c "from litellm.litellm_core_utils import default_encoding; import tiktoken; tiktoken.get_encoding('o200k_base')"
-      - run: uv run --no-sync python frontend/node_modules/@purrcept/cel/scripts/lint_styles.py frontend/src/styles.css frontend/index.html
       - run: uv run --no-sync python -m pytest -q
       - run: uv run --no-sync python scripts/test_split_release.py
       - run: uv run --no-sync ruff check src tests examples scripts
@@ -45,7 +44,7 @@ jobs:
         run: |
           uv venv --python 3.12 build/ci-install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --python build/ci-install/Scripts/python.exe --find-links vendor 'dist/purrcept_engine-0.1.0-py3-none-any.whl[all]'
+          uv pip install --python build/ci-install/Scripts/python.exe 'dist/purrcept_engine-0.1.0-py3-none-any.whl[all]'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip check --python build/ci-install/Scripts/python.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -64,7 +63,7 @@ jobs:
           python-version: "3.12"
       - name: 安装调音室离线测试依赖
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: uv sync --locked --all-groups --all-extras
+      - run: uv sync --locked --no-sources --all-groups --all-extras
       # 首次拉取词表可能超过单次模型调用期限。把网络准备留在离线测试之前。
       - name: 准备 LiteLLM 测试词表
         run: uv run --no-sync python -c "from litellm.litellm_core_utils import default_encoding; import tiktoken; tiktoken.get_encoding('o200k_base')"
@@ -74,6 +73,6 @@ jobs:
         run: |
           uv build --wheel --no-sources
           uv venv --python 3.12 build/ci-install
-          uv pip install --python build/ci-install/bin/python --find-links vendor 'dist/purrcept_engine-0.1.0-py3-none-any.whl[web,browser]'
+          uv pip install --python build/ci-install/bin/python 'dist/purrcept_engine-0.1.0-py3-none-any.whl[web,browser]'
           uv pip check --python build/ci-install/bin/python
           build/ci-install/bin/python -I -X utf8 scripts/verify_installation.py

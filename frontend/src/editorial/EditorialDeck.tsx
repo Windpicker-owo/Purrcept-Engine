@@ -9,8 +9,6 @@ import type { PanelClient, PanelState } from "../client";
 import type { AgentView } from "../model/agent";
 import type { AttentionItem } from "../model/attention";
 import { PAGES, routeHref, type Page, type Route } from "../model/routes";
-import { BrandMark } from "../ui/common";
-import { useMediaQuery } from "../ui/Navigation";
 import { PanelIcon, type PanelIconName } from "./PanelIcon";
 import { PageRail } from "./PageRail";
 import { SpreadLive } from "./SpreadLive";
@@ -42,6 +40,27 @@ export interface EditorialDeckProps {
   onToggleDark: () => void;
   onToggleReduceMotion: () => void;
   onRefresh: () => void;
+}
+
+function BrandMark(): ReactElement {
+  return (
+    <svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <path fill="currentColor" d="M5 15V5l8 5a22 22 0 0 1 6 0l8-5v10c2 3 2 7-1 10-5 5-15 5-20 0-3-3-3-7-1-10Z" />
+      <path className="brand-eyes" d="M11 16v4m10-4v4" fill="none" strokeWidth="2.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const changed = (): void => setMatches(media.matches);
+    changed();
+    media.addEventListener("change", changed);
+    return () => media.removeEventListener("change", changed);
+  }, [query]);
+  return matches;
 }
 
 function navigate(page: Page): void {

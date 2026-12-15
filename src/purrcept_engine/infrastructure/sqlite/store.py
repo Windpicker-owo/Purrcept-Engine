@@ -1,4 +1,4 @@
-"""SQLite v19 权威存储门面：统一拥有专属连接线程、有界队列、各业务账本与在线维护入口。"""
+"""SQLite v20 权威存储门面：统一拥有专属连接线程、有界队列、各业务账本与在线维护入口。"""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ class Store:
         unknown_call_protection_seconds: float = 86400.0,
         retention_policy: StorageRetentionPolicy = DEFAULT_RETENTION_POLICY,
     ) -> Store:
-        """打开 SQLite 权威库（必要时自动 Copy-Compact 升级旧版 v16/v17/v18 至 v19）。"""
+        """打开 SQLite 权威库，自动将 v16–v19 数据库备份并迁移至 v20。"""
         if not isinstance(path, Path):
             raise ValueError("path 必须是 Path。")
         require_positive(max_inputs, "max_inputs")

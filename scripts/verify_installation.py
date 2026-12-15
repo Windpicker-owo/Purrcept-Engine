@@ -218,14 +218,16 @@ async def main() -> None:
         raise RuntimeError("请使用待验收的 Windows 或 Linux Python 3.12，以 -I 运行本脚本。")
     versions = installed_packages()
     asset_count = 0
-    for folder, minimum in (
-        ("app/static", 4),
-        ("app/studio/static", 4),
-        ("app/live2d_studio/static", 3),
+    # 按各入口实际引用的文件核验，避免无关资源掩盖缺失的脚本或样式。
+    for folder, names in (
+        ("app/static", ("index.html", "panel.css", "panel.js")),
+        ("app/studio/static", ("index.html", "studio.css", "studio.js", "purrcept.css")),
+        ("app/live2d_studio/static", ("index.html", "studio.css", "studio.js")),
     ):
-        assets = tuple(files("purrcept_engine").joinpath(folder).iterdir())
-        assert len(assets) >= minimum and all(asset.read_bytes() for asset in assets)
-        asset_count += len(assets)
+        directory = files("purrcept_engine").joinpath(folder)
+        for name in names:
+            assert directory.joinpath(name).read_bytes(), f"静态资源为空：{folder}/{name}"
+            asset_count += 1
     with tempfile.TemporaryDirectory(prefix="purrcept-installed-") as temporary:
         async with asyncio.timeout(60.0):
             result = await verify_host(Path(temporary))

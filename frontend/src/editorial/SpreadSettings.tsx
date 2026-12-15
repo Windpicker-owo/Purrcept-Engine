@@ -704,7 +704,7 @@
                                         setDirty(true);
                                       }}
                                     >
-                                      {models.map((m) => (
+                                      {models.filter((m) => m.kind === "generation").map((m) => (
                                         <option key={m.name} value={m.name}>{m.name}</option>
                                       ))}
                                     </select>
@@ -727,7 +727,7 @@
                                       }}
                                     >
                                       <option value="">不单独启用</option>
-                                      {models.map((m) => (
+                                      {models.filter((m) => m.kind === "decision").map((m) => (
                                         <option key={m.name} value={m.name}>{m.name}</option>
                                       ))}
                                     </select>

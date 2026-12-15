@@ -20,7 +20,6 @@ REPOS = {
     ADAPTER: "Windpicker-owo/Purrcept-LiteLLM",
     ENGINE: "Windpicker-owo/Purrcept-Engine",
 }
-WHEEL = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl"
 INDEX = "https://pypi.org/simple"
 MONOREPO_COMMIT = "395cb351fc4ac2555fb0d5d54097123c5f446224"
 VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
@@ -61,9 +60,13 @@ def python_in(env: Path) -> str:
 
 
 def test_projects(paths: list[Path], python: str) -> None:
+    """在隔离解释器中运行各仓测试，只允许导入当前环境安装的 SDK。"""
     for path in paths:
-        markers = ["-m", "not integration"] if metadata(path)["project"]["name"] == ADAPTER else []
-        run(path, python, "-I", "-m", "pytest", "-q", "-o", "pythonpath=", *markers)
+        name = metadata(path)["project"]["name"]
+        markers = ["-m", "not integration"] if name == ADAPTER else []
+        # Engine 的手机用例通过 tests.* 共享夹具。只加仓根，避免 src 覆盖待验收的包。
+        search_path = "pythonpath=." if name == ENGINE else "pythonpath="
+        run(path, python, "-I", "-m", "pytest", "-q", "-o", search_path, *markers)
 
 
 def joint_install(
@@ -293,50 +296,6 @@ def edit_project(path: Path, replacements: dict[str, str]) -> None:
     file.write_text(text, encoding="utf-8", newline="\n")
 
 
-def migrate(path: Path) -> list[str]:
-    """公开索引安装成功后，仅迁移首次发布所用的适配库文件。"""
-    sources = metadata(path).get("tool", {}).get("uv", {}).get("sources", {})
-    if "purrcept-litellm" not in sources:
-        require(not (path / WHEEL).exists(), "旧 wheel 仍存在，请核对来源")
-        return []
-    require(sources["purrcept-litellm"] == {"path": WHEEL}, "未知的适配器来源")
-    files = ["vendor/README.md", WHEEL]
-    for file in files:
-        (path / file).unlink()
-    source = f'purrcept-litellm = {{ path = "{WHEEL}" }}\n'
-    if len(sources) == 1:
-        source = "[tool.uv.sources]\n" + source + "\n"
-    edit_project(path, {source: "", '"vendor", ': ""})
-    for file in (
-        "README.md",
-        "docs/getting-started.md",
-        "docs/operations.md",
-        ".github/workflows/ci.yml",
-        ".github/ISSUE_TEMPLATE/bug_report.md",
-    ):
-        doc = path / file
-        text = doc.read_text(encoding="utf-8")
-        text = re.sub(r"；由于 .+?vendor/.+?。", "。", text)
-        text = text.replace("，请显式指定 `vendor/` 目录", "")
-        text = re.sub(
-            r"`purrcept_litellm` 适配库当前随仓库 .+?vendor`：",
-            "请先激活 Python 3.12 虚拟环境：",
-            text,
-        )
-        text = re.sub(
-            r"(?ms)^### `pip install \.` 提示找不到 `purrcept_litellm.*?(?=^### |\Z)", "", text
-        )
-        text = re.sub(r"(?ms)^### 关于 `vendor/purrcept_litellm.*?(?=^#|\Z)", "", text)
-        text = text.replace("--find-links vendor ", "")
-        require(
-            "--find-links vendor" not in text and "`vendor/" not in text,
-            f"请检查 {file} 中的旧安装说明",
-        )
-        doc.write_text(text.rstrip() + "\n", encoding="utf-8", newline="\n")
-        files.append(file)
-    return files
-
-
 def lock(path: Path, pins: dict[str, str]) -> None:
     run(path, "uv", "lock", "--no-sources", "--default-index", INDEX, "--refresh")
     packages = tomllib.loads((path / "uv.lock").read_text(encoding="utf-8"))["package"]
@@ -463,7 +422,6 @@ def publish(lib: Repo, path: Path, state: Path) -> None:
 
 
 def engine_pr(engine: Repo, path: Path, pins: dict[str, str], branch: str) -> None:
-    files = migrate(path)
     deps = metadata(path)["project"]["dependencies"]
     changes = {}
     for name, target in pins.items():
@@ -476,7 +434,7 @@ def engine_pr(engine: Repo, path: Path, pins: dict[str, str], branch: str) -> No
     run(path, "uv", "pip", "check", "--python", python)
     test_projects([path], python)
     title = f"同步 Core {pins[CORE]} 与 LiteLLM {pins[ADAPTER]}"
-    sha = commit(path, [*files, "pyproject.toml", "uv.lock"], title)
+    sha = commit(path, ["pyproject.toml", "uv.lock"], title)
     require(
         sha == engine.head or git(path, "show", "-s", "--format=%P", sha) == engine.head,
         "Engine 候选提交的父提交不符",
@@ -565,7 +523,7 @@ def release(paths: list[Path], args: argparse.Namespace) -> None:
         elif repo.name != ENGINE:
             print("  跳过发版，验证已发布 wheel")
     print(
-        f"先隔离构建并联测。验证发布后固定 {pins}，按需移除旧适配器 wheel 和安装说明，"
+        f"先隔离构建并联测。验证发布后固定 {pins}，"
         f"更新 uv.lock，复测后推送 {branch} → main 的 PR（含本地领先提交，不合并）。"
     )
     if not args.apply:

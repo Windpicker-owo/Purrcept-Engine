@@ -1056,7 +1056,7 @@ requires-dist = [
     { name = "purrcept-core", specifier = ">=0.6.0,<0.7" },
     { name = "purrcept-engine", extras = ["qq", "browser", "cua", "web", "phone", "voice-input", "live2d"], marker = "extra == 'all'" },
     { name = "purrcept-engine", extras = ["web"], marker = "extra == 'phone'" },
-    { name = "purrcept-litellm", path = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl" },
+    { name = "purrcept-litellm", specifier = ">=0.2.3,<0.3" },
     { name = "pydantic", specifier = ">=2.13,<3" },
     { name = "qrcode", marker = "extra == 'web'", specifier = ">=8,<9" },
     { name = "sounddevice", marker = "extra == 'voice-input'", specifier = ">=0.5,<1" },
@@ -1085,26 +1085,16 @@ dev = [
 [[package]]
 name = "purrcept-litellm"
 version = "0.2.3"
-source = { path = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "json-repair", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "litellm", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "purrcept-core", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/b3/dd/c7ba5b693c826adfef536df9ffabc9cc4e3aba23b0e7b3a44751da2d3f1f/purrcept_litellm-0.2.3.tar.gz", hash = "sha256:0700752561c55a5b349d345d716d2ab4cfd7716be991de60a820a60261f340d3", size = 247968, upload-time = "2026-12-15T09:30:47.935Z" }
 wheels = [
-    { filename = "purrcept_litellm-0.2.3-py3-none-any.whl", hash = "sha256:8f9fc8ef702d389b8afa6a4a752993cf8e5ac2c62d82ffb5fa76ac80858a7617" },
+    { url = "https://files.pythonhosted.org/packages/4c/1e/bd23619fdfce34f9241f365f09042fc2d5610b87dfc8c5caa495d9e75181/purrcept_litellm-0.2.3-py3-none-any.whl", hash = "sha256:295f7d12611a14370cb3bf29d1e9f8056d297ed2aa9fc32b52f1a9baca25e0e7", size = 42876, upload-time = "2026-12-15T09:30:46.321Z" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "json-repair", specifier = ">=0.58,<1" },
-    { name = "litellm", specifier = ">=1.109.1,<2" },
-    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.28,<2" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.28,<2" },
-    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.28,<2" },
-    { name = "purrcept-core", specifier = ">=0.6.0,<0.7.0" },
-]
-provides-extras = ["otel"]
 
 [[package]]
 name = "pycparser"

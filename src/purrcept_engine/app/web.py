@@ -236,7 +236,6 @@ def _subject_app(
             "index.html": "text/html",
             "panel.js": "text/javascript",
             "panel.css": "text/css",
-            "purrcept.css": "text/css",
         }
         media_type = types.get(name)
         if media_type is None:

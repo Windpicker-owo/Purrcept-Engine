@@ -5,7 +5,6 @@ EngineHost 的具体形参结构，允许向门面自然增加可选参数或管
 """
 
 import ast
-import hashlib
 import sqlite3
 import tomllib
 from pathlib import Path
@@ -365,18 +364,12 @@ def test_webui_views_hide_internal_telemetry_identifiers() -> None:
     assert violations == []
 
 
-def test_vendor_artifacts_match_documented_sha256() -> None:
-    """存在仓内冻结发行产物时，其 SHA-256 必须与对应清单记录一致。"""
-    checks = (
-        (_ROOT / "vendor/purrcept_litellm-0.2.3-py3-none-any.whl", _ROOT / "vendor/README.md"),
-        (_ROOT / "frontend/vendor/purrcept-cel.tgz", _ROOT / "frontend/vendor/README.md"),
-    )
-    for artifact, manifest in checks:
-        if not artifact.is_file():
-            continue
-        assert manifest.is_file(), f"缺少校验清单：{manifest}"
-        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
-        assert digest in manifest.read_text(encoding="utf-8"), f"{artifact.name} SHA-256 与清单不符"
+def test_engine_dependencies_use_public_index() -> None:
+    """源码安装和 CI 必须能脱离维护者工作区解析两个 SDK。"""
+    lock = tomllib.loads((_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    for name in ("purrcept-core", "purrcept-litellm"):
+        (package,) = [item for item in lock["package"] if item["name"] == name]
+        assert package["source"] == {"registry": "https://pypi.org/simple"}
 
 
 def test_all_builtin_plugins_prepare_purely_and_render_strict_catalog(tmp_path: Path) -> None:

@@ -1,23 +1,17 @@
-/**
- * 将产品源码与真正的 Cel 参考组件编译进 Engine 的有限静态资源。
- * Cel 使用 frontend 锁定的仓内依赖包，工具链由 npm ci 独立安装。
- * 固定资源名与 app/web.py 白名单对应，单个脚本包避免打开任意静态目录。
- */
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+/** 将工作台编译成 web.py 白名单中的固定资源，安装 wheel 时无需 Node.js。 */
+import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 const engine = fileURLToPath(new URL("../", import.meta.url));
 const dependencies = path.join(engine, "frontend/node_modules");
 const { build } = await import(pathToFileURL(path.join(dependencies, "vite/dist/node/index.js")).href);
-const { breakpointMedia } = await import(pathToFileURL(path.join(dependencies, "@purrcept/cel/dist/layout.mjs")).href);
 const output = path.join(engine, "src/purrcept_engine/app/static");
 
 await build({
   configFile: false,
   root: path.join(engine, "frontend"),
   base: "/",
-  css: { postcss: { plugins: [breakpointMedia()] } },
   build: {
     outDir: output,
     emptyOutDir: true,
@@ -38,8 +32,6 @@ await build({
   },
 });
 
-// 产物中的 Token 保持与 Design 完全同源；源码样式不定义第二套 Token。
-await copyFile(path.join(dependencies, "@purrcept/cel/dist/purrcept.css"), path.join(output, "purrcept.css"));
 const indexPath = path.join(output, "index.html");
 const html = await readFile(indexPath, "utf8");
 await writeFile(indexPath, html.replace(/\r+\n/g, "\n").replaceAll('"/panel.', '"/assets/panel.'));

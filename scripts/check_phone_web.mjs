@@ -40,7 +40,7 @@ let pairing = { status: 'closed' };
 let disconnected = false;
 const assets = new Map(await Promise.all([
   ['/', 'index.html', 'text/html'], ['/assets/panel.js', 'panel.js', 'text/javascript'],
-  ['/assets/panel.css', 'panel.css', 'text/css'], ['/assets/purrcept.css', 'purrcept.css', 'text/css'],
+  ['/assets/panel.css', 'panel.css', 'text/css'],
 ].map(async ([route, file, type]) => [route, { body: await readFile(`${root}src/purrcept_engine/app/static/${file}`), type }])));
 const server = createServer(async (request, response) => {
   function json(value, code = 200) { response.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(value)); }
@@ -76,7 +76,7 @@ try {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.route('**/*', (route) => route.request().url().startsWith(base) ? route.continue() : route.abort());
-  await page.goto(`${base}/#/devices`);
+  await page.goto(`${base}/#/devices/phone`);
   await page.getByRole('button', { name: '显示配对二维码', exact: true }).waitFor();
   assert.equal(writes.length, 0, '页面读取不得自动开启配对');
   await page.getByRole('button', { name: '显示配对二维码', exact: true }).click();
@@ -86,7 +86,7 @@ try {
   for (const width of [1440, 390, 320]) {
     await page.setViewportSize({ width, height: 1000 });
     await page.evaluate(() => document.fonts.ready);
-    await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('main .page')).opacity) === 1);
+    await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('.spread[data-index="3"]')).opacity) === 1);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({ path: `${output}/qr-${width}.png`, fullPage: true });
   }
@@ -106,7 +106,7 @@ try {
   assert.equal(writes.length, writesBeforeCancel, '取消重新配对不得写入');
   await page.getByRole('button', { name: '重新配对', exact: true }).click();
   await confirmation.waitFor();
-  await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('[role="dialog"]')).opacity) === 1);
+  await page.waitForFunction(() => Number(getComputedStyle(document.querySelector('dialog[open]')).opacity) === 1);
   await page.screenshot({ path: `${output}/repair-confirm-320.png`, fullPage: true });
   await Promise.all([page.waitForResponse((response) => response.url().endsWith('/pairing/replace')), confirmation.getByRole('button', { name: '撤销旧配对并显示二维码' }).click()]);
   await confirmation.waitFor({ state: 'detached' });

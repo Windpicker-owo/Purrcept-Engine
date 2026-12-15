@@ -19,7 +19,7 @@ labels: bug
 
 - 操作系统：（例如 Windows 11 x64）
 - Python 版本：（例如 3.12.x）
-- 安装方式：（`uv sync --locked` / `pip install --find-links vendor .` / wheel）
+- 安装方式：（`uv sync --locked` / `pip install .` / wheel）
 - 仓库提交或版本号：（`git rev-parse --short HEAD`）
 - 启用的插件：
 

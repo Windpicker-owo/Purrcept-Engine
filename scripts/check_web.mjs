@@ -105,7 +105,7 @@ const vadRequests = [];
 const proactiveResults = new Map();
 const files = new Map([
   ['/', ['index.html', 'text/html']], ['/assets/panel.js', ['panel.js', 'text/javascript']],
-  ['/assets/panel.css', ['panel.css', 'text/css']], ['/assets/purrcept.css', ['purrcept.css', 'text/css']],
+  ['/assets/panel.css', ['panel.css', 'text/css']],
 ]);
 const assets = new Map(await Promise.all([...files].map(async ([route, [name, type]]) => [route, {
   body: await readFile(new URL(`../src/purrcept_engine/app/static/${name}`, import.meta.url)), type,
@@ -170,6 +170,14 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === 'GET' && url.pathname === '/api/reviews') {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ items: example.recent_actions.map((action) => ({ ...action, target_kind: 'action', target_id: action.action_id, label: `${action.calls.length} 项操作` })), next_cursor: null }));
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/reviews/recent') {
+    const action = example.recent_actions[0];
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      ...reviewMaterial, target: { kind: 'action', id: action.action_id, state: action.state },
+      stimuli: [], action: { ...action, source: 'await me.computer.status()', output: '', result_json: null },
+    }));
     return;
   }
   if (req.method === 'GET' && url.pathname === '/api/reviews/uncertain') {
@@ -251,22 +259,21 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 let browser;
 let page;
+// 同一对页可承载多条历史路由。切换后必须只有当前页能接收输入。
+const routes = new Map([
+  ['home', 0], ['chat', 0], ['reviews', 1], ['memory', 2], ['devices', 3],
+  ['timeline', 1], ['activities', 1], ['attention', 1], ['model-usage', 4], ['system', 5],
+]);
 async function openPage(name) {
+  const index = routes.get(name.split('/')[0]);
   await page.goto(`${base}/#/${name}`);
-  await page.locator('.topbar-age').filter({ hasText: '更新于' }).waitFor();
-  await page.waitForFunction((route) => location.hash === `#/${route}`, name);
-  await page.waitForFunction(() => document.querySelectorAll('main .page').length === 1 && Number(getComputedStyle(document.querySelector('main .page')).opacity) === 1);
-}
-async function stableScreenshot(options) {
-  await page.evaluate(() => window.scrollTo(0, 0));
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    const finite = document.getAnimations().filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().iterations));
-    await Promise.all(finite.map((animation) => animation.finished.catch(() => {})));
-  });
-  await page.waitForFunction(() => [...document.querySelectorAll('.pc-enter > *')]
-    .every((node) => getComputedStyle(node).opacity === '1' && getComputedStyle(node).transform === 'none'));
-  await page.screenshot(options);
+  await page.waitForFunction(([route, index]) => {
+    const active = document.querySelectorAll('.spread:not([inert])');
+    return location.hash === '#/' + route && active.length === 1 &&
+      active[0].dataset.index === String(index) && Math.abs(active[0].getBoundingClientRect().top -
+        document.querySelector('.spatial-viewport').getBoundingClientRect().top) < 1;
+  }, [name, index]);
+  assert.equal(await page.locator('.page-rail a[aria-current="page"]').count(), 1);
 }
 try {
   browser = await chromium.launch({ channel: 'msedge' });
@@ -277,178 +284,108 @@ try {
     if (!route.request().url().startsWith(base + '/')) { failures.push(`意外外部请求：${route.request().url()}`); return route.abort(); }
     return route.continue();
   });
+  page.setDefaultTimeout(8000);
   await page.goto(base);
-  await page.getByRole('heading', { name: '正在连接本机服务' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '立即重试' }).count(), 0);
+  await page.locator('.agent-state').filter({ hasText: '正在连接本机服务' }).waitFor();
   firstSnapshot.resolve();
-  await page.getByRole('heading', { name: '有 1 件事需要你看一下' }).waitFor();
+  await page.locator('.agent-state').filter({ hasText: '需要你看一下' }).waitFor();
+  assert.equal(await page.locator('.page-rail a').count(), 6);
+  await page.getByRole('button', { name: '切换明暗' }).click();
+  await page.locator('body.night').waitFor();
+  await page.getByRole('button', { name: '切换明暗' }).click();
+  await page.locator('body.night').waitFor({ state: 'detached' });
+  await page.evaluate(() => Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished.catch(() => {}))));
 
-  // 8 项桌面导航轨验收 + 快速来回切换帧校验
-  assert.equal(await page.locator('.navigation .nav-item').count(), 8, '桌面导航轨应包含 8 个核心入口');
-  const transitionFrames = await page.evaluate(async () => {
-    const routes = ['chat', 'reviews', 'memory', 'devices', 'timeline', 'model-usage', 'system', 'home'];
-    const probe = document.createElement('span');
-    probe.style.background = 'var(--pc-nav-item-current-background)';
-    probe.style.color = 'var(--pc-nav-item-current-color)';
-    document.body.append(probe);
-    const expected = { background: getComputedStyle(probe).backgroundColor, color: getComputedStyle(probe).color };
-    probe.remove();
-    const samples = [];
-    for (const route of routes) {
-      document.querySelector(`.nav-item[href="#/${route}"]`).click();
-      for (let frame = 0; frame < 4; frame++) {
-        await new Promise(requestAnimationFrame);
-        const pages = document.querySelectorAll('main .page');
-        const style = pages[0] ? getComputedStyle(pages[0]) : null;
-        const selectedItem = document.querySelector('.nav-item[aria-current="page"]');
-        const selected = getComputedStyle(selectedItem);
-        const indicator = selectedItem.querySelector('.nav-indicator');
-        const panels = pages[0] ? [...pages[0].children].map((child) => Number(getComputedStyle(child).opacity)) : [];
-        samples.push({ count: pages.length, opacity: style?.opacity, transform: style?.transform,
-          visible: panels.length > 0 && Math.min(...panels) >= 0.4, entering: panels.some((value) => value < 1),
-          navigationReady: selected.color === expected.color && indicator !== null && getComputedStyle(indicator).backgroundColor === expected.background });
-      }
-    }
-    return samples;
-  });
-  for (const { entering, ...frame } of transitionFrames) assert.deepEqual(frame, { count: 1, opacity: '1', transform: 'none', visible: true, navigationReady: true });
-  assert.ok(transitionFrames.some((frame) => frame.entering), '同级切换应当播放到达过渡');
-  await page.waitForTimeout(1000);
-  assert.deepEqual(await page.evaluate(() => [...document.querySelector('main .page').children]
-    .filter((child) => getComputedStyle(child).opacity !== '1' || getComputedStyle(child).transform !== 'none').length), 0);
-
-  // 工作台全页面在桌面与手机宽度下均不能产生横向溢出
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   for (const width of [1440, 1024, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 960 });
-    for (const route of ['home', 'chat', 'reviews', 'memory', 'devices', 'timeline', 'activities', 'model-usage', 'system']) {
+    for (const route of routes.keys()) {
       await openPage(route);
       await page.evaluate(() => document.fonts.ready);
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+      const overflow = await page.evaluate(() => {
+        const active = document.querySelector('.spread:not([inert])');
+        return document.documentElement.scrollWidth > innerWidth || active.scrollWidth > active.clientWidth + 1;
+      });
       assert.equal(overflow, false, `${route} 在 ${width}px 横向溢出`);
-      if (width <= 768) {
-        const targets = await page.locator('.navigation .nav-item').evaluateAll((items) => items.map((item) => {
-          const bounds = item.getBoundingClientRect();
-          return { width: bounds.width, height: bounds.height, label: item.textContent.trim() };
-        }));
-        assert.equal(targets.length, 5);
-        assert.ok(targets.every((target) => target.width >= 44 && target.height >= 44 && target.label.length > 0), '手机五项导航应具名且触控区域至少 44px');
-      }
-      if (width === 1440 || width === 390) await stableScreenshot({ path: `${output}/${route}-${width}.png`, fullPage: true });
+      if (width === 1440 || width === 390) await page.screenshot({ path: `${output}/${route}-${width}.png` });
     }
   }
-
-  await page.getByRole('button', { name: '更多页面' }).click();
-  await page.getByRole('navigation', { name: '更多页面' }).getByRole('link', { name: /行为审查/ }).click();
-  await page.waitForFunction(() => location.hash === '#/reviews');
-  await page.getByRole('dialog').waitFor({ state: 'hidden' });
-
-  // 验证 Chat 页的“回看本轮”直达人工行为审查 + Memory 富文本表格预览
-  await page.setViewportSize({ width: 1440, height: 960 });
-  await openPage('chat');
-  await page.getByRole('button', { name: '回看本轮' }).click();
-  await page.waitForFunction(() => location.hash === '#/reviews/uncertain');
-
-  await openPage('memory');
-  await page.locator('.notebook-entry').filter({ hasText: 'journal/today.md' }).click();
-  await page.locator('.notebook-table').waitFor();
-  assert.equal(await page.getByRole('button', { name: '重命名 / 移动' }).count(), 1);
-  assert.equal(await page.getByRole('button', { name: '删除' }).count(), 1);
-
-  // 验证时间线搜索、过滤、Inspector 与窄屏 Sheet
-  await openPage('timeline');
-  assert.equal(await page.locator('.inspector').count(), 0, '未选择时不占用详情栏');
-  await page.getByRole('button', { name: /使用电脑/ }).waitFor();
-  await page.getByRole('searchbox', { name: '搜索记录' }).fill('电脑');
-  assert.equal(await page.locator('.data-row').count(), 1);
-  await page.getByRole('searchbox', { name: '搜索记录' }).fill('无匹配内容');
-  await page.getByText('没有符合条件的记录。', { exact: false }).waitFor();
-  await page.getByRole('button', { name: '清除筛选' }).click();
-  assert.equal(await page.locator('.data-row').count(), 2);
-  await page.getByRole('radio', { name: '需要核对' }).check();
-  await page.locator('.data-row').click();
-  await page.getByRole('heading', { name: '已经发生 · 1' }).waitFor();
-  await page.getByRole('heading', { name: '结果未知 · 1' }).waitFor();
-  await page.getByRole('heading', { name: '没有发生 · 1' }).waitFor();
-  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '快速跳转' }).click();
   await page.getByRole('dialog').waitFor();
   await page.keyboard.press('Escape');
-  await page.waitForFunction(() => location.hash === '#/timeline');
-
-  // 断线与状态延迟恢复验收
-  await openPage('devices');
-  await page.getByRole('button', { name: '设置收音' }).click();
-  await page.getByRole('combobox', { name: '麦克风' }).waitFor();
-  await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  snapshotDelayed = true;
-  await page.getByText('本机服务可连接，状态更新延迟', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '重新连接 QQ', exact: true }).isDisabled(), true);
-  snapshotDelayed = false;
-  await page.getByText('本机服务可连接，状态更新延迟', { exact: true }).waitFor({ state: 'hidden' });
-  disconnected = true;
-  await page.getByRole('banner').getByText('与本机服务的连接中断', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '重新连接 QQ', exact: true }).isDisabled(), true);
-  disconnected = false;
 
-  // 首页当前行动与安静待命验收
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await openPage('chat');
+  await page.locator('a[href="#/reviews/uncertain"]').first().click();
+  await page.waitForFunction(() => location.hash === '#/reviews/uncertain');
+  await page.getByText('我正在忙，稍后再聊。', { exact: true }).waitFor();
+  await page.getByRole('button', { name: /^异常/ }).click();
+  assert.equal(await page.locator('.trace-item').count(), 1);
+
+  await openPage('memory');
+  await page.locator('.mem-item-path').filter({ hasText: 'journal/today.md' }).click();
+  await page.locator('.mem-md-body table').waitFor();
+  await page.getByRole('button', { name: '移动', exact: true }).waitFor();
+  await page.getByRole('button', { name: '删除', exact: true }).waitFor();
+
+  await openPage('devices/voice');
+  await page.getByRole('combobox', { name: '麦克风' }).waitFor();
+  await openPage('devices/qq');
+  const reconnect = page.getByRole('button', { name: '重新连接 QQ' });
+  await reconnect.waitFor();
+  assert.equal(await reconnect.isEnabled(), true);
+  snapshotDelayed = true;
+  await page.locator('.ed-alert').filter({ hasText: '状态更新延迟' }).waitFor();
+  assert.equal(await reconnect.isDisabled(), true);
+  snapshotDelayed = false;
+  await page.locator('.ed-alert').waitFor({ state: 'hidden' });
+  disconnected = true;
+  await page.locator('.ed-alert').filter({ hasText: '与本机服务连接中断' }).waitFor();
+  assert.equal(await reconnect.isDisabled(), true);
+  disconnected = false;
+  await page.locator('.ed-alert').waitFor({ state: 'hidden' });
+
   snapshot = structuredClone(example);
   snapshot.recent_actions[1].state = 'running';
   snapshot.recent_actions[1].calls = [call('running', 'me.qq.send', 'started')];
-  await page.setViewportSize({ width: 1440, height: 960 });
   await openPage('home');
-  await page.getByRole('heading', { name: '正在使用QQ' }).waitFor();
-  await page.getByRole('button', { name: '查看这次行动' }).click();
-  await page.waitForFunction(() => location.hash === '#/timeline/uncertain');
+  await page.locator('.agent-state').filter({ hasText: '正在使用QQ' }).waitFor();
+  await page.locator('a.status-ribbon').click();
+  await page.waitForFunction(() => location.hash === '#/reviews');
 
   snapshot = { ...host(), activities: [] };
-  await page.emulateMedia({ reducedMotion: 'reduce' });
   await openPage('home');
-  await page.getByRole('heading', { name: '安静待命中' }).waitFor();
+  await page.locator('.agent-state').filter({ hasText: '安静待命中' }).waitFor();
   assert.deepEqual(writes, [], '只读浏览不应提交业务控制');
 
-  // 设置页：主动思考开关、存储健康卡片与一键清理、仅保留 decision 模型的 attention 下拉框、模型新字段与插件指引
   proactiveControls = true;
   storageCleanAllowed = true;
   await openPage('system');
-  await page.getByText('存储空间与一键清理', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '立即清理过期数据', exact: true }).click();
-  await page.getByText('过期数据清理完成', { exact: true }).waitFor();
+  await page.locator('#ed-attention').waitFor();
+  assert.deepEqual(await page.locator('#ed-attention option').allTextContents(), ['不单独启用', 'fast']);
+  assert.deepEqual(await page.locator('#ed-foreground option').allTextContents(), ['main']);
+  const proactive = page.getByRole('switch', { name: '主动思考' });
+  await proactive.click();
+  await page.locator('[aria-label="主动思考"][aria-checked="true"]').waitFor();
+  assert.equal(proactiveRequests.length, 1);
+  await page.getByRole('button', { name: '存储与高级', exact: true }).click();
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: '清理过期数据', exact: true }).click();
+  await page.getByText(/已清理 2 项过期媒体/).waitFor();
   assert.equal(storageCleanRequests.length, 1);
 
-  const attentionOptions = await page.getByLabel(/快速判断模型/).locator('option').allTextContents();
-  assert.ok(attentionOptions.some((t) => t.includes('不使用快速判断')));
-  assert.ok(attentionOptions.some((t) => t.includes('fast')));
-  assert.ok(!attentionOptions.some((t) => t.includes('main')), 'attention 选项必须仅包含 decision 模型');
-
-  const proactive = page.getByRole('switch', { name: '主动思考', exact: true });
-  await proactive.waitFor();
-  assert.equal(await proactive.isChecked(), false);
-  await page.waitForFunction(() => document.querySelector('[aria-label="主动思考"]')?.getAttribute('aria-disabled') !== 'true');
-  await proactive.click();
-  await page.waitForFunction(() => document.querySelector('[aria-label="主动思考"]')?.getAttribute('aria-checked') === 'true');
-  assert.equal(proactiveRequests.length, 1);
-
-  await page.getByRole('radio', { name: '模型与插件', exact: true }).check();
-  await page.getByLabel(/HTTP\(S\) 代理/).first().waitFor();
-  await page.getByLabel(/思考推理强度/).first().waitFor();
-  await page.getByRole('radio', { name: '存储策略', exact: true }).check();
-  await page.getByLabel(/history_retention_days/).waitFor();
-
-  // 人工行为审查工作流（保留直接传达主脑文案，无反思待办）
   snapshot = structuredClone(example);
   reviewControls = true;
-  await openPage('reviews');
-  await page.locator('.item-row').filter({ hasText: '3 项操作' }).click();
-  await page.getByText('我正在忙，稍后再聊。', { exact: true }).waitFor();
-  await page.getByRole('radio', { name: '坏', exact: true }).check();
-  await page.getByRole('textbox', { name: '留言（可选）' }).fill('对方已经说明正在忙，等待回应后再继续。');
-  await page.getByRole('button', { name: '提交评价', exact: true }).click();
-  await page.getByText('评价已保存，你的反馈将直接传达给主脑。', { exact: true }).waitFor();
+  await openPage('reviews/uncertain');
+  await page.getByRole('button', { name: '再改改' }).click();
+  await page.getByLabel('评价建议').fill('对方已经说明正在忙，等待回应后再继续。');
+  await page.getByRole('button', { name: '提交', exact: true }).click();
+  await page.getByText('评价已保存。', { exact: true }).waitFor();
   assert.equal(reviewRequests.length, 1);
   assert.equal(reviewRequests[0].arguments.rating, 'bad');
-
   assert.deepEqual(failures, [], '浏览器不应报错或访问外网');
-  console.log(`通过：8 项导航轨、9 页多视口响应式布局、Chat->Reviews、Memory 富文本表格与删除/重命名、System 决策模型过滤与存储健康卡、人工行为审查提交、断线控制保护。截图：${output}`);
+  console.log(`通过：六个工作区、十条路由、五种宽度、行为审查、手账、断线保护和模型设置。截图：${output}`);
 } catch (error) {
   if (page) {
     await page.screenshot({ path: `${output}/failure.png`, fullPage: true });

@@ -8,7 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
     import { computerReason, deviceSummary } from "../model/devices";
     import { deviceMark } from "../semantics";
     import { deviceName } from "../model/names";
-    import type { PhonePairing, PhoneSetup } from "../model/phone";
+    import { PhoneConnection } from "./PhoneConnection";
 
     import { PanelIcon, type PanelIconName } from "./PanelIcon";
 
@@ -99,10 +99,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
       const [l2dMsg, setL2dMsg] = useState<string | null>(null);
       const [l2dBusy, setL2dBusy] = useState(false);
 
-      const [phoneSetup, setPhoneSetup] = useState<PhoneSetup | null>(null);
-      const [phonePairing, setPhonePairing] = useState<PhonePairing | null>(null);
-      const [phoneMsg, setPhoneMsg] = useState<string | null>(null);
-      const [phoneBusy, setPhoneBusy] = useState(false);
 
       const [microphone, setMicrophone] = useState("");
       const [inputMode, setInputMode] = useState("");
@@ -154,15 +150,15 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
           items.push({
             id: "phone",
             name: "手机配对",
-            status: phoneSetup?.available ? "可配对" : "未启用",
-            online: phonePairing?.status === "paired",
-            meta: phoneSetup?.available ? `${phoneSetup.address}:${phoneSetup.port}` : "Purrcept Go 局域网桥",
+            status: "未启用",
+            online: false,
+            meta: "Purrcept Go 局域网桥",
             note: "局域网扫码连接安卓手机，随时发消息与查状态。",
             kind: "phone",
           });
         }
         return items.sort((a, b) => itemOrder(a) - itemOrder(b));
-      }, [devices, l2dView, phoneDevice, phonePairing?.status, phoneSetup, state.online, state.snapshot, studioStatus, voiceProfile?.enabled]);
+      }, [devices, l2dView, phoneDevice, state.snapshot, studioStatus, voiceProfile?.enabled]);
 
       const connected = orbitItems.filter((item) => item.device && item.online).length;
       const deviceStats = devices.length ? `${connected}/${devices.length} 设备在线` : "感官设备";
@@ -271,12 +267,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
           if (lv.available) setL2dDraft(lv.preferences);
         } catch {
           // 未安装 Live2D 时仍可检查手机配对。
-        }
-        try {
-          const ps = await client.phoneSettings();
-          setPhoneSetup(ps);
-        } catch {
-          // 未启用手机插件时由配对区展示未连接状态。
         }
       }, [client]);
 
@@ -388,21 +378,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
           setL2dMsg(err instanceof Error ? err.message : String(err));
         } finally {
           setL2dBusy(false);
-        }
-      };
-
-      const handleLoadPairing = async (renew = false): Promise<void> => {
-        const target = phoneDevice?.instance_id ?? "phone";
-        setPhoneBusy(true);
-        setPhoneMsg(null);
-        try {
-          const res = await client.phonePairing(target, renew);
-          setPhonePairing(res);
-          setPhoneMsg(renew && res.status === "ready" ? "已获取配对二维码。" : null);
-        } catch (err) {
-          setPhoneMsg(err instanceof Error ? err.message : String(err));
-        } finally {
-          setPhoneBusy(false);
         }
       };
 
@@ -577,46 +552,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
                   )}
                 </div>
               ) : current.kind === "phone" ? (
-                <div>
-                  <div className="studio-head">
-                    <div>
-                      <div className="studio-title">Purrcept Go 手机配对</div>
-                      <div className="studio-sub mono">
-                        {phoneSetup?.available ? `${phoneSetup.address}:${phoneSetup.port}` : phoneSetup?.message || "未开启手机通道插件"}
-                      </div>
-                    </div>
-                    <div className="sense-btn-row" style={{ marginTop: 0 }}>
-                      <button type="button" className="ed-btn" disabled={phoneBusy} onClick={() => void handleLoadPairing(false)}>
-                        读取配对状态
-                      </button>
-                      <button type="button" className="ed-btn primary" disabled={phoneBusy || !state.online} onClick={() => void handleLoadPairing(true)}>
-                        生成新配对码
-                      </button>
-                    </div>
-                  </div>
-                  {phoneMsg ? <div className="inline-ok" style={{ marginTop: 8 }}>{phoneMsg}</div> : null}
-                  {phonePairing ? (
-                    <div className="qr-preview-box" style={{ marginTop: 10 }}>
-                      {phonePairing.status === "ready" && phonePairing.qr_path && phonePairing.qr_size ? (
-                        <svg
-                          viewBox={`0 0 ${phonePairing.qr_size} ${phonePairing.qr_size}`}
-                          width={132}
-                          height={132}
-                          style={{ background: "#fff", borderRadius: 12, padding: 6, border: "1px solid var(--line)" }}
-                          aria-label="手机配对二维码"
-                        >
-                          <path d={phonePairing.qr_path} fill="#111" />
-                        </svg>
-                      ) : null}
-                      <div>
-                        <div className="studio-note">当前状态：<strong>{phonePairing.status}</strong>{phonePairing.name ? ` · ${phonePairing.name}` : ""}</div>
-                        {phonePairing.url ? <div className="studio-sub mono" style={{ marginTop: 4 }}>{phonePairing.url}</div> : null}
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="studio-note" style={{ marginTop: 8 }}>{current.note}</p>
-                  )}
-                </div>
+                active && <PhoneConnection key={device?.instance_id ?? "setup"} client={client}
+                  online={state.online} target={device?.instance_id} />
               ) : (
                 <div>
                   <div className="studio-head">

@@ -3,9 +3,8 @@
  * 首页吉祥物、顶栏状态与标签页标题都读取这里，不在组件里另行判断。
  * 只使用快照中的明确事实；缺失字段显示为未提供，不补成空闲或成功。
  */
-import type { AgentState } from "@purrcept/cel";
 import type { Action, Snapshot } from "../contracts";
-import { mark } from "../semantics";
+import { type AgentState, mark } from "../semantics";
 import type { AttentionItem } from "./attention";
 import { actionSubjects } from "./names";
 

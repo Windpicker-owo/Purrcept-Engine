@@ -130,41 +130,35 @@ return page.get("after")
 
 ### 使用 `pip`
 
-`purrcept_litellm` 适配库当前随仓库 `vendor/` 目录提供 wheel 文件。使用 `pip` 安装时，请先激活 Python 3.12 虚拟环境，并加上 `--find-links vendor`：
+在仓库根目录使用 Python 3.12 创建虚拟环境。以下示例包含 WebUI，两个 Purrcept 依赖均从 PyPI 安装。
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1  # Linux 使用 source .venv/bin/activate
-python -m pip install --find-links vendor ".[web]"
+python -m pip install ".[web]"
 ```
 
 ## 2. 初始化、体检与启动
 
+以下命令适用于上面已同步的 uv 环境。使用 pip 时，保持虚拟环境激活并去掉 `uv run --no-sync` 前缀。
+
 ```powershell
-uv run purrcept-engine init      # 交互式向导生成 purrcept.toml（--template 导出注释模板）
-uv run purrcept-engine doctor    # 检查依赖、占位符、外部程序与 SQLite（--probe 探测模型端点）
-uv run purrcept-engine run       # 启动宿主（--debug 输出详细调试日志）
+uv run --no-sync purrcept-engine init      # 交互式向导生成 purrcept.toml（--template 导出注释模板）
+uv run --no-sync purrcept-engine doctor    # 检查依赖、占位符、外部程序与 SQLite（--probe 探测模型端点）
+uv run --no-sync purrcept-engine run       # 启动宿主（--debug 输出详细调试日志）
 ```
 
 - 仅需 1 个生成模型即可跑通；支持 `${ENV_VAR}` / `${ENV_VAR:-default}` 插值，本机/局域网免密服务可直接留空 `api_key = ""`。
-- 旧版 v1 配置可运行 `uv run purrcept-engine migrate --dry-run` 预览并自动备份升级至 `schema_version = 2`。
-- 查看全部内置插件配置片段与当前 `me.*` 能力目录：运行 `uv run purrcept-engine plugins [名称]` 与 `uv run purrcept-engine catalog`。
-- 启用 Web 后台：安装 `--extra web` 并在 `purrcept.toml` 中设置 `[web] enabled = true`，重启后访问终端打印的本机地址。
+- 旧版 v1 配置可运行 `uv run --no-sync purrcept-engine migrate --dry-run` 预览，确认后去掉 `--dry-run` 执行备份和升级。
+- 查看全部内置插件配置片段与当前 `me.*` 能力目录：运行 `uv run --no-sync purrcept-engine plugins [名称]` 与 `uv run --no-sync purrcept-engine catalog`。
+- 启用 Web 后台：安装 `--extra web` 并在向导中选择开启，或在 `purrcept.toml` 的 `[web]` 段设置 `enabled = true`，重启后访问终端打印的本机地址。
 
 ## 3. 常见问题
 
-### `pip install .` 提示找不到 `purrcept_litellm>=0.2.3`
-
-请改用 `uv sync --locked`，或在 `pip` 命令中加上 `--find-links vendor`：
-
-```powershell
-python -m pip install --find-links vendor .
-```
-
 ### 升级仓库后旧版 `purrcept.toml` 报错
 
-运行 `uv run purrcept-engine migrate --dry-run` 预览变更，确认后执行 `uv run purrcept-engine migrate` 自动备份升级至 `schema_version = 2`。
+运行 `uv run --no-sync purrcept-engine migrate --dry-run` 预览变更，确认后执行 `uv run --no-sync purrcept-engine migrate` 自动备份升级至 `schema_version = 2`。
 
 ### 排查详细异常
 
-在命令前加 `--debug`（如 `uv run purrcept-engine --debug run`），结构化文件日志位于 `<data_dir>/logs/`。
+在命令前加 `--debug`（如 `uv run --no-sync purrcept-engine --debug run`），结构化文件日志位于 `<data_dir>/logs/`。
