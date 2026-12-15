@@ -121,7 +121,7 @@ class PanelController:
         self._tasks: dict[str, tuple[str, asyncio.Task[ControlRecord]]] = {}
         self._closing = False
         paths = {item.declaration.capability_id: item for item in catalog.bindings.values()}
-        self._controls: dict[tuple[str, str], tuple[str, PanelControl]] = {}
+        self._controls: dict[tuple[str, str], tuple[str | None, PanelControl]] = {}
         for instance, runtime in plugins.items():
             panel = runtime.panel
             if panel is None:
@@ -131,7 +131,21 @@ class PanelController:
                 key = (instance, control.key)
                 if key == ("subject", "set_proactive_thinking"):
                     raise ControlError("插件快捷控制与宿主主动思考选项冲突。")
-                if key in self._controls or control.capability_id not in own:
+                if control.local is not None:
+                    if (
+                        key in self._controls
+                        or control.capability_id is not None
+                        or control.fields
+                        or control.arguments({})
+                    ):
+                        raise ControlError("本地授权操作不能重复、绑定能力或携带参数。")
+                    self._controls[key] = (None, control)
+                    continue
+                if (
+                    key in self._controls
+                    or control.capability_id is None
+                    or control.capability_id not in own
+                ):
                     raise ControlError("插件面板重复操作或借用了其他插件能力。")
                 binding = paths[control.capability_id]
                 fixed = control.arguments({})
@@ -277,6 +291,11 @@ class PanelController:
                     arguments = declaration.arguments(request.arguments)
                 except ValueError as error:
                     raise ControlError(str(error)) from error
+                if path is None:
+                    # 授权开关只属于面板，模型无法通过行动脚本或子代理自行升级。
+                    assert declaration.local is not None
+                    declaration.local()
+                    return await self.ledger.finish(request.request_id)
                 stale = False
 
                 def eligible() -> bool:

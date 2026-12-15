@@ -45,7 +45,7 @@ const STAGES: Readonly<Record<string, string>> = {
  * @returns 已知类别或应用保留资源的人话名称；其他对象保留实例身份。
  */
 export function deviceName(device: Device): string {
-  if (device.kind === "computer" && device.state.desktop_capture === false) return "宿主电脑";
+  if (device.kind === "computer" && (device.state.desktop_capture === false || device.state.cua_mode !== undefined)) return "宿主电脑";
   return DEVICE_NAMES[device.kind ?? ""] ?? SUBJECT_RESOURCES[device.instance_id] ?? device.instance_id;
 }
 /**

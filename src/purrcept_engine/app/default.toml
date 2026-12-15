@@ -205,7 +205,8 @@ level = "INFO"
 # instance_id = "computer"
 # entry = "computer"
 # [plugins.config]
-# desktop = false                          # 关闭桌面采集。省略时 Windows 启用，Linux 关闭。
+# desktop = false                          # 仅关闭原生连续采集与截图，默认 Windows 开启、Linux 关闭。
+# cua_mode = "off"                         # 安装 cua extra 后选 observe 只读、background 后台、foreground 允许前台。
 
 # --- [插件 8/13] Browser：网页搜索与自动化阅读（需 uv sync --extra browser，依赖 computer 插件） ---
 # [[plugins]]

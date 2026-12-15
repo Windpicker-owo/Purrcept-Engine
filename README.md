@@ -29,7 +29,7 @@
 
 > [!IMPORTANT]
 > 支持 **Windows x64** 和 **Linux x86_64 无桌面部署**，两者均使用 **Python 3.12**。
-> Linux 可用文件、Shell、后台任务和无头浏览器，Windows 另支持桌面采集与持续观察。
+> Linux 可用文件、Shell、后台任务和无头浏览器，Windows 另支持桌面采集与持续观察。有图形会话时可选装 [Cua Driver 窗口操作](docs/getting-started.md#可选的桌面操作cua-driver)。
 > 推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理环境；由于 `purrcept_litellm` 适配库当前随仓库 `vendor/` 目录分发，`uv sync --locked` 会自动从本地 wheel 解析，无需手动处理。
 
 ```powershell

@@ -8,7 +8,7 @@ import type { Device, Json } from "../contracts";
 /** 每类插件允许在面板上直接发起的控制。 */
 export const ALLOWED_CONTROLS: Readonly<Record<string, readonly string[]>> = {
   qq: ["reconnect"], voice_input: ["devices", "start", "stop"], audio: ["stop_output"],
-  computer: ["connect", "disconnect", "observe_start", "observe_pause"], live2d: [],
+  computer: ["connect", "disconnect", "observe_start", "observe_pause", "cua_pause", "cua_background", "cua_foreground"], live2d: [],
 };
 
 function time(value: number): string { return new Date(value * 1000).toLocaleString("zh-CN", { hour12: false }); }
@@ -73,6 +73,10 @@ export function deviceSummary(device: Device): string[] {
       break;
     }
     case "computer": {
+      if (s.cua_mode === "observe") lines.push(s.cua_max_mode === "observe" ? "桌面只读" : "桌面操作已暂停");
+      if (s.cua_mode === "background") lines.push("仅允许后台操作");
+      if (s.cua_mode === "foreground") lines.push("允许前台操作");
+      if (typeof s.cua_active === "string") lines.push(`正在操作 ${s.cua_active}`);
       if (s.desktop_capture === false) {
         if (typeof s.shell === "string") lines.push(`默认 Shell：${s.shell}`);
         break;
@@ -142,6 +146,9 @@ export function deviceTechnical(device: Device): [string, Json | undefined][] {
 export function computerReason(device: Device, operation: string): string | undefined {
   if (device.kind !== "computer") return undefined;
   if (typeof device.state.connected !== "boolean" || typeof device.state.observing !== "boolean") return "电脑连接或观察状态未提供。";
+  if (operation === "cua_pause") return device.state.cua_mode === "observe" ? "桌面操作已暂停。" : undefined;
+  if (operation === "cua_background" && device.state.cua_mode === "background") return "当前仅允许后台操作。";
+  if (operation === "cua_foreground" && device.state.cua_mode === "foreground") return "已允许前台操作。";
   if (operation === "connect" && device.state.connected) return "电脑已经连接。";
   if (operation !== "connect" && !device.state.connected) return "请先连接电脑。";
   if (operation === "observe_start" && device.state.observing) return "已经在观察。";

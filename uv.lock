@@ -300,6 +300,17 @@ wheels = [
 ]
 
 [[package]]
+name = "cua-driver"
+version = "0.73.7"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a1/b3/156792077a378f5cd4292f026ffb60f58c3333c36888aedcf7ff5cdac309/cua_driver-0.73.7-py3-none-manylinux_2_31_aarch64.whl", hash = "sha256:0065428555a55fe28e03319adeb385c873908a9e606ec6eb74db455839885a15", size = 27638173, upload-time = "2026-12-14T15:12:01.235Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/c5/5279b2b1438ad26bf6505b2d36d81fb39afcab0732c8f441ffc3f94f6678/cua_driver-0.73.7-py3-none-manylinux_2_31_x86_64.whl", hash = "sha256:a76f21267072f2d67aef1431c6b39e6bb3460f67175887ad5e948b749d4c68e9", size = 29637761, upload-time = "2026-12-14T15:11:57.606Z" },
+    { url = "https://files.pythonhosted.org/packages/83/12/0f00fdd5c060241224336af8ef4f3903c3fe1a5f4c8964ed8864eaa6d376/cua_driver-0.73.7-py3-none-win_amd64.whl", hash = "sha256:7b988ced39e488ff86b677b7cca123249a380db5dd438925f4565dad686ed574", size = 30931877, upload-time = "2026-12-14T15:12:04.844Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/28/27a3e718bbebf392058ceb49ea31fe8a021ce57ffd9db5477a22a344da0b/cua_driver-0.73.7-py3-none-win_arm64.whl", hash = "sha256:87189ca7074e423c77381d9c16cc85febda9b90bb39ea91b81e9574aa2e77606", size = 28600024, upload-time = "2026-12-14T15:12:08.422Z" },
+]
+
+[[package]]
 name = "dateparser"
 version = "1.4.3"
 source = { registry = "https://pypi.org/simple" }
@@ -975,6 +986,7 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "cryptography", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "cua-driver", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "numpy", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "onnxruntime", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "patchright", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -988,6 +1000,9 @@ all = [
 browser = [
     { name = "patchright", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "trafilatura", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+cua = [
+    { name = "cua-driver", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 live2d = [
     { name = "websockets", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -1030,6 +1045,7 @@ dev = [
 requires-dist = [
     { name = "av", specifier = ">=16.1,<17" },
     { name = "cryptography", marker = "extra == 'web'", specifier = ">=44,<48" },
+    { name = "cua-driver", marker = "extra == 'cua'", specifier = "==0.73.7" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "litellm", specifier = ">=1.110.0,<2" },
     { name = "numpy", marker = "extra == 'voice-input'", specifier = ">=2.5,<3" },
@@ -1038,7 +1054,7 @@ requires-dist = [
     { name = "patchright", marker = "extra == 'browser'", specifier = ">=1.50,<2" },
     { name = "pillow", specifier = ">=12,<13" },
     { name = "purrcept-core", specifier = ">=0.6.0,<0.7" },
-    { name = "purrcept-engine", extras = ["qq", "browser", "web", "phone", "voice-input", "live2d"], marker = "extra == 'all'" },
+    { name = "purrcept-engine", extras = ["qq", "browser", "cua", "web", "phone", "voice-input", "live2d"], marker = "extra == 'all'" },
     { name = "purrcept-engine", extras = ["web"], marker = "extra == 'phone'" },
     { name = "purrcept-litellm", path = "vendor/purrcept_litellm-0.2.3-py3-none-any.whl" },
     { name = "pydantic", specifier = ">=2.13,<3" },
@@ -1054,7 +1070,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'voice-input'", specifier = ">=15,<16" },
     { name = "websockets", marker = "extra == 'web'", specifier = ">=15,<16" },
 ]
-provides-extras = ["qq", "time", "browser", "web", "phone", "voice-input", "live2d", "all"]
+provides-extras = ["qq", "time", "cua", "browser", "web", "phone", "voice-input", "live2d", "all"]
 
 [package.metadata.requires-dev]
 dev = [

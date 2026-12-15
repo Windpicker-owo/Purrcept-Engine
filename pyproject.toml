@@ -46,6 +46,7 @@ Issues = "https://github.com/Windpicker-owo/Purrcept-Engine/issues"
 qq = ["websockets>=15,<16"]
 # 向后兼容空别名：时区数据 tzdata 已升级为核心依赖。
 time = []
+cua = ["cua-driver==0.73.7"]
 browser = ["patchright>=1.50,<2", "trafilatura>=2,<3"]
 web = [
   "starlette>=0.49,<1",
@@ -63,7 +64,7 @@ voice-input = [
 ]
 live2d = ["websockets>=15,<16"]
 all = [
-  "purrcept_engine[qq,browser,web,phone,voice-input,live2d]",
+  "purrcept_engine[qq,browser,cua,web,phone,voice-input,live2d]",
 ]
 
 [project.scripts]

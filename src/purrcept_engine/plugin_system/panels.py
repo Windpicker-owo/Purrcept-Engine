@@ -11,13 +11,18 @@ from purrcept_engine.values import JsonObject, decode_object
 
 @dataclass(frozen=True, slots=True)
 class PanelControl:
-    """绑定到已声明能力身份的面板快捷操作；固定参数不可被页面覆盖。"""
+    """面板快捷操作，可绑定能力或仅供用户切换本地权限的同步回调。
+
+    仅面板回调不进入模型目录，宿主完成去重和版本校验后在事件循环内调用。
+    回调只能修改当前插件内存里的授权状态，不得接受参数或执行设备操作。
+    """
 
     key: str
     title: str
-    capability_id: str
+    capability_id: str | None
     arguments_json: str = "{}"
     fields: tuple[str, ...] = ()
+    local: Callable[[], None] | None = None
 
     def arguments(self, supplied: JsonObject) -> JsonObject:
         """校验并合并页面提供的允许字段与固定参数。"""

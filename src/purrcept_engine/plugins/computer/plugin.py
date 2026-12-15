@@ -36,6 +36,10 @@ from purrcept_engine.plugins.computer.command import (
     CommandParameters,
     CommandTaskParameters,
 )
+from purrcept_engine.plugins.computer.desktop import catalog as desktop_catalog
+from purrcept_engine.plugins.computer.desktop.driver import CuaWorker, DesktopDriver
+from purrcept_engine.plugins.computer.desktop.parameters import Mode, Parameters
+from purrcept_engine.plugins.computer.desktop.session import DesktopSession
 from purrcept_engine.plugins.computer.driver import ComputerDriver
 from purrcept_engine.plugins.computer.files import (
     EditFile,
@@ -55,6 +59,7 @@ class ComputerSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     computer_id: str = Field(default="computer", pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
     label: str = Field(default="宿主实体机", min_length=1, pattern=r"\S")
+    cua_mode: Mode = Field(default="off", description="CUA 权限上限，与原生连续采集分别配置。")
     desktop: bool | None = Field(default=None, description="启用桌面采集，默认按驱动可用性装配。")
     preferences: Path = Field(default=Path(".purrcept/computer.json"), strict=False)
     screenshot_dir: Path = Field(default=Path(".purrcept/computer-screenshots"), strict=False)
@@ -77,11 +82,16 @@ class _Observe(_Parameters):
     operation: Literal["start", "pause", "status"] = "status"
 
 
-def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginFactory:
+def make_factory(
+    driver_factory: Callable[[], ComputerDriver] | None,
+    *,
+    cua_factory: Callable[[], DesktopDriver] = CuaWorker,
+) -> PluginFactory:
     """按同一生产契约注入实际驱动，调用方不取得主体或任意数据库。
 
     Args:
-        driver_factory: 为当前插件实例创建桌面驱动的工厂，None 表示仅提供文件与命令。
+        driver_factory: 可选的原生采集驱动工厂。
+        cua_factory: 每次显式连接独占的窗口驱动工厂，测试可注入离线实现。
 
     Returns:
         接收实例身份、原始配置及基准目录的纯配置工厂。
@@ -100,6 +110,16 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
         if not screenshot_dir.is_absolute():
             screenshot_dir = base_dir / screenshot_dir
         object_id, path = instance_id + ":computer", "me." + settings.computer_id
+        cua_enabled = settings.cua_mode != "off"
+        desktop_id = instance_id + ":desktop"
+        desktop_objects = (
+            (ObjectDeclaration(desktop_id, "desktop", "窗口观察与操作", object_id),)
+            if cua_enabled
+            else ()
+        )
+        cua_tools = (
+            desktop_catalog.declarations(desktop_id, settings.cua_mode) if cua_enabled else ()
+        )
         status = CapabilityDeclaration(
             instance_id + ":computer.status",
             object_id,
@@ -286,6 +306,19 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                 if capture is not None
                 else ObservationPolicy()
             )
+            desktop = (
+                DesktopSession(
+                    instance_id,
+                    settings.cua_mode,
+                    cua_factory,
+                    evidence,
+                    actor=(ports.subject_name or "Purrcept")
+                    if sys.platform == "win32" and cua_factory is CuaWorker
+                    else None,
+                )
+                if cua_enabled
+                else None
+            )
             computer = ComputerRuntime(
                 instance_id,
                 capture,
@@ -295,6 +328,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                 preferences,
                 screenshot_dir=screenshot_dir,
                 command_base_dir=base_dir,
+                desktop=desktop,
             )
 
             async def run_status(parameters: _Empty, context: CallContext) -> CallOutcome:
@@ -365,10 +399,18 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                 except ComputerError as error:
                     raise CapabilityInputError(str(error)) from error
 
+            async def run_desktop(parameters: Parameters, context: CallContext) -> CallOutcome:
+                """连接资格由电脑复核，窗口会话负责输入授权与效果验证。"""
+                try:
+                    return await computer.desktop_call(parameters, context)
+                except ComputerError as error:
+                    raise CapabilityInputError(str(error)) from error
+
             def revision() -> str:
                 """返回当前已取得业务状态的版本标记，供面板观察变化。"""
                 state = computer.snapshot()
-                return f"{state['connection_id']}:{state['generation']}:{state['observing']}"
+                value = f"{state['connection_id']}:{state['generation']}:{state['observing']}"
+                return value if desktop is None else f"{value}:{desktop.revision}"
 
             def preview() -> PreviewFrame | None:
                 """读取已有设备画面，缺失时返回明确的不可用响应。"""
@@ -409,6 +451,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                     FunctionCapability(search_files, run_file),
                     FunctionCapability(command, run_command),
                     FunctionCapability(command_task, run_command_task),
+                    *(FunctionCapability(tool, run_desktop) for tool in cua_tools),
                 ),
                 stop_inputs=computer.stop_inputs,
                 close=computer.close,
@@ -420,6 +463,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                         PanelControl("connect", "连接电脑", connect.capability_id),
                         PanelControl("disconnect", "断开电脑", disconnect.capability_id),
                         *desktop_controls,
+                        *(desktop_catalog.controls(desktop) if desktop is not None else ()),
                     ),
                     revision,
                     preview if capture is not None else None,
@@ -431,6 +475,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                 ObjectDeclaration(
                     object_id, settings.computer_id, settings.label.strip(), "subject"
                 ),
+                *desktop_objects,
             ),
             (
                 status,
@@ -444,9 +489,11 @@ def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginF
                 search_files,
                 command,
                 command_task,
+                *cua_tools,
             ),
             build,
-            required_modules=("PIL",) if capture is not None else (),
+            required_modules=(("PIL",) if capture is not None else ())
+            + (("cua_driver",) if cua_enabled and cua_factory is CuaWorker else ()),
         )
 
     return typed_factory(ComputerSettings, declare)

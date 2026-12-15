@@ -73,6 +73,7 @@ _HIGH_RISK = (
     "me.computer.command",
     "me.computer.command_task",
     "me.computer.codex.*",
+    "me.computer.desktop.*",
     *("me.phone." + name for name in ("tap", "swipe", "input_text", "key", "open_app")),
 )
 _BUILTIN_PREFIX = {
@@ -81,6 +82,7 @@ _BUILTIN_PREFIX = {
     "browser": "me.computer.browser",
     "meme": "me.computer.meme",
     "codex": "me.computer.codex",
+    "desktop": "me.computer.desktop",
     "bilibili": "me.phone.bilibili",
     **{
         name: "me." + name

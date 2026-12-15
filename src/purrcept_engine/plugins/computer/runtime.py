@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from purrcept_engine.errors import HostStateError
 from purrcept_engine.plugin_system import (
+    CallContext,
     CallOutcome,
     EvidencePort,
     EvidenceSnapshot,
@@ -36,6 +37,8 @@ from purrcept_engine.plugins.computer.command import (
     CommandRunner,
     CommandTaskParameters,
 )
+from purrcept_engine.plugins.computer.desktop.parameters import Parameters as DesktopParameters
+from purrcept_engine.plugins.computer.desktop.session import DesktopSession
 from purrcept_engine.plugins.computer.driver import ComputerDriver
 from purrcept_engine.plugins.computer.files import (
     EditFile,
@@ -120,6 +123,7 @@ class ComputerRuntime:
         *,
         screenshot_dir: Path,
         command_base_dir: Path,
+        desktop: DesktopSession | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.instance_id, self._factory = instance_id, driver_factory
@@ -134,6 +138,7 @@ class ComputerRuntime:
             monotonic=monotonic,
         )
         self._clock = monotonic
+        self._desktop = desktop
         self._driver: ComputerDriver | None = None
         self._connection: str | None = None
         self._generation = 0
@@ -179,6 +184,13 @@ class ComputerRuntime:
         if self._driver is None:
             raise ComputerError("此电脑未启用桌面采集。")
         return self._driver
+
+    async def desktop_call(self, params: DesktopParameters, context: CallContext) -> CallOutcome:
+        """窗口权限与原生连续观察独立，二者都不能隐式建立电脑连接。"""
+        self._require_connection()
+        if self._stopping or self._desktop is None:
+            raise ComputerError("电脑未启用桌面操作或正在停止。")
+        return await self._desktop.execute(params, context)
 
     async def file_operation(self, parameters: FileParameters, deadline: float) -> CallOutcome:
         """只接管当前连接的文件工作，等待取消时撤销尚未发布的写入。"""
@@ -587,6 +599,14 @@ class ComputerRuntime:
         ):
             return changed
         source = self._source(candidate.frame, "computer.observation")
+        # 只在目标窗口、时间和用户输入时刻都吻合时合并唤醒，保留原始观察证据。
+        if self._desktop is not None:
+            fg = candidate.frame.foreground
+            source.update(
+                self._desktop.observation_origin(
+                    fg.process_id, fg.window_id, candidate.frame.captured_at
+                )
+            )
         submission = InputSubmission(
             InputSource(
                 self.instance_id,
@@ -601,7 +621,7 @@ class ComputerRuntime:
             datetime.now(UTC),
             media=(MediaAsset(candidate.frame.data, "image/jpeg"),),
             # 实时观察只让通用缓冲到期；不取消生成，也不撤销已返回的行动。
-            context=InputContext(minimum_wake=True),
+            context=InputContext(minimum_wake="recent_desktop_call" not in source),
         )
         admitted = await self._own(self._inputs.submit(submission))
         if generation != self._generation or not self._observing or self._stopping:
@@ -658,6 +678,7 @@ class ComputerRuntime:
             "platform": sys.platform,
             "shell": DEFAULT_SHELL,
             "desktop_capture": self._factory is not None,
+            **(self._desktop.status() if self._desktop is not None else {}),
         }
 
     def snapshot(self) -> JsonObject:
@@ -731,6 +752,8 @@ class ComputerRuntime:
     async def stop_inputs(self) -> None:
         """撤销新采样及未发布文件，不撤回已接管的观察输入。"""
         self._stopping, self._observing = True, False
+        if self._desktop is not None:
+            self._desktop.revoke()
         for revoked in self._file_jobs.values():
             revoked.set()
         self._generation += 1
@@ -750,6 +773,8 @@ class ComputerRuntime:
             撤销未发布的文件写入并终止在途命令的进程树，不关闭其他电脑应用。
         """
         self._connection, self._observing = None, False
+        if self._desktop is not None:
+            self._desktop.revoke()
         for revoked in self._file_jobs.values():
             revoked.set()
         self._generation += 1
@@ -769,6 +794,11 @@ class ComputerRuntime:
             await self._commands.stop()
         except BaseException as error:
             failures.append(error)
+        if self._desktop is not None:
+            try:
+                await self._desktop.close()
+            except BaseException as error:
+                failures.append(error)
         # 可能已有线程进入原子发布，断开完成与再次连接必须排在它之后。
         if self._file_jobs:
             await asyncio.gather(*tuple(self._file_jobs), return_exceptions=True)

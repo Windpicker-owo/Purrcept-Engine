@@ -45,8 +45,88 @@ headless = true
 ```
 
 - `me.computer.connect()` 显式连接本机。Linux 默认使用 Bash，可指定 `shell="sh"`，安装 PowerShell 后还可指定 `shell="pwsh"`。真实命令继承 Engine 账号的环境和权限。断开会终止托管任务。
-- Linux 不装配前台窗口、截图或持续观察能力。Windows 保留原有 PowerShell、WSL 和桌面采集行为。Windows 无桌面服务可在 `computer` 的 `[plugins.config]` 下设置 `desktop = false`。
+- 无桌面的 Linux 不装配前台窗口、截图或持续观察能力。Windows 保留原有 PowerShell、WSL 和桌面采集行为。Windows 无桌面服务可在 `computer` 的 `[plugins.config]` 下设置 `desktop = false`。
 - `me.computer.status()` 提供 `platform`、`shell`、`desktop_capture` 和连接状态。浏览器独立启动，使用专用配置目录，不依赖屏幕采集。
+
+### 可选的桌面操作（Cua Driver）
+
+默认配置不启用 CUA，也不会启动驱动。Windows 需要已登录且解锁的桌面。安装时保留已用的其他 extra。以下命令在 Engine 仓库根目录执行。
+
+```powershell
+uv sync --locked --extra web --extra cua
+uv run --no-sync python scripts/verify_cua_windows.py
+```
+
+验证脚本创建不激活的临时窗口，只查询本进程的窗口，通过真实 Worker 写入中文并切换复选框。它使用临时数据目录，不读取个人配置，不请求模型。若 Windows 提示启动器正被占用，可先正常停止运行中的 Engine。当前环境已安装驱动时可直接执行第二条命令。
+
+在 `purrcept.toml` 中找到现有的 `computer` 实例，在它的 `[plugins.config]` 中加入 `cua_mode`。没有该实例时才添加整段。
+
+```toml
+[[plugins]]
+instance_id = "computer"
+entry = "computer"
+[plugins.config]
+cua_mode = "background"
+```
+
+重启后用 `uv run --no-sync purrcept-engine catalog` 检查 `me.computer.desktop.*`。原有的 `desktop` 布尔开关只控制 Windows 原生截图和持续观察，两者可以独立使用。
+
+| cua_mode | 可用范围 |
+| --- | --- |
+| `off` | 默认值，不装配窗口工具 |
+| `observe` | 枚举窗口，读控件树、窗口截图和等待标签 |
+| `background` | 允许后台点击、输入、按键、滚动、拖动和助手光标标记 |
+| `foreground` | 增加窗口激活、位置与大小控制。其他输入仍默认后台，须逐次显式传 `foreground=True` 或支持的 `foreground="if_needed"` 才可借用焦点 |
+
+**Windows 接管提示**　覆盖层沿用 WebUI 的猫头标志和配色，深浅色跟随 Windows 应用主题。只读观察不弹窗。后台输入时，目标位置短暂显示带角色名的橙色助手光标。实际请求前台操作时，目标显示器先显示橙色边框与顶部提示条，首次输入前留出 0.65 秒。连续操作同一窗口会复用提示，最后一次前台动作结束约 2 秒后自动隐藏。提示不抢焦点，除停止按钮外可穿透点击。
+
+提示条出现时按 `Esc` 或点击「停止」即可将该电脑的 CUA 切换为只读。Esc 仅在提示显示期间被占用。若快捷键冲突或提示无法显示，Engine 会拒绝这次前台输入。提示使用 Windows 10 2004 及以上版本的截图排除功能，第三方录屏工具不一定遵守。Linux 保留 Web 设备页控制。
+
+只预览接管条和停止入口可运行以下命令。预览会在 8 秒后自动退出，不向应用发送输入。
+
+```powershell
+uv run --no-sync python scripts/verify_cua_windows.py --preview-overlay
+```
+
+Web 设备页可以暂停桌面输入，或在配置上限内切换权限。暂停后仍能读取窗口，断开连接会释放驱动。断开重连保留面板选择，重启恢复配置值。暂停不能撤销已送达系统的输入。Windows 在前台操作前检测用户输入，后台操作时只在目标处于前台时检查。检测到快照之后的新输入会暂停控制，需通过面板恢复或重启。Linux 没有这项输入检测。
+
+**真实权限**　CUA 的模式只约束这些窗口工具。宿主文件和命令仍有当前账号的权限。控件文字、截图和输入参数可能出现在模型上下文与本地回执中，请勿使用敏感窗口或传入密码。首次尝试建议使用测试账号和空白文档。
+
+主脑可先在一次行动中枚举窗口。
+
+```python
+from world import me
+
+await me.computer.connect()
+return await me.computer.desktop.windows()
+```
+
+选择回执中的目标 `window_id` 后，用 `snapshot(window_id=...)` 获取控件引用。需要像素定位时加 `screenshot=True`，再用 `click(snapshot_id=..., x=..., y=...)`。坐标以本次窗口截图左上角为原点。优先使用 `click(ref=...)` 或 `type(ref=..., text=...)`，整体赋值需传 `replace=True`。
+
+**连续操作**　把能确定的步骤写在同一次行动里。点击、输入、按键和滚动默认只走后台。任务允许借用前台时，可以逐次传 `foreground="if_needed"`。仅当前台权限已开启且驱动明确拒绝后台投递时，才在本次调用内重新检查窗口、显示接管条并切换到前台。结果未知、超时或用户干预都不会触发重试。
+
+例如，已知网页只有一个搜索框，搜索结果页标题包含“搜索结果”，可以在同一次行动里完成输入和提交。示例中的 `window_id` 用实际窗口引用替换。
+
+```python
+from world import me
+
+view = await me.computer.desktop.snapshot(window_id="w...", limit=250)
+fields = [e for e in view.elements if e.role == "Edit" and e.get("in_web_content") and e.get("ref")]
+if len(fields) != 1:
+    return "需要定位搜索框"
+typed = await me.computer.desktop.type(ref=fields[0].ref, text="猫", foreground="if_needed")
+if not typed.get("next_snapshot_id"):
+    return "需观察输入结果，不要重复输入"
+page = await me.computer.desktop.press(
+    snapshot_id=typed.next_snapshot_id, key="Enter", foreground="if_needed", expect_title="搜索结果"
+)
+return page.get("after")
+```
+
+- 每次输入消耗一张快照，引用最长有效 120 秒。核实文本插入或替换后可用 `next_snapshot_id` 继续。按键、点击可传 `expect_title` 等待同一窗口的标题出现新片段。网页整页翻动优先用 `press(key="PageDown", ...)` 或 `PageUp`，精细滚动用 `scroll`。命中标题或确认滚动位移时，`after` 包含可直接使用的新快照。仅标题命中不能证明页面已经加载完毕。
+- 需要补看时，在原窗口用 `snapshot` 或 `wait` 等待目标控件。换页后可沿用窗口 ID，移动、换窗口或重连后重新枚举。重新枚举会刷新窗口 ID，重新观察会更新快照。
+- 回执为 `unknown` 时，行动代码可捕获 `RemoteCapabilityError` 并在同一行动内重新观察，禁止盲目重放。助手光标只标记位置，不保证触发悬停。
+- Linux 图形环境需要可用的 X11、D-Bus 和 AT-SPI 等系统组件。用桌面登录账号启动，保留该会话的显示与总线环境。Wayland 的可用操作依赖合成器，详见 [驱动平台说明](https://cua.ai/docs/cua-driver/concepts/platform-support)。无桌面服务器保持 `off` 即可。
 
 ### 使用 `pip`
 
