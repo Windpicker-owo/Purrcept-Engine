@@ -156,6 +156,12 @@ class NotebookStore(Protocol):
         """按事件段粒度执行 FTS5 BM25 + 可选段向量的混合检索。"""
         ...
 
+    async def search_segment_batches(
+        self, queries: tuple[str, ...], *, limit: int = 20
+    ) -> tuple[tuple[SegmentHit, ...], ...]:
+        """按输入顺序返回独立排名的对话候选，语义服务不可用时保留各自词法结果。"""
+        ...
+
     async def maintain_index(self) -> None:
         """增量补充活跃事件段缺失的语义向量索引。"""
         ...

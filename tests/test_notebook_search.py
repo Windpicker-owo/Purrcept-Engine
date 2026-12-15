@@ -114,6 +114,8 @@ async def test_search_returns_exact_bounded_context_and_current_version(notebook
 async def test_embedding_hybrid_keeps_paraphrase_and_keyword_routes(tmp_path: Path) -> None:
     """真实索引融合两条候选路线；语义独有命中仍返回真实摘录并明确无词面命中。"""
 
+    batches_sent: list[tuple[str, ...]] = []
+
     class Embedding:
         """为已知语义样本及其问法提供固定方向，其他资料保持正交。"""
 
@@ -121,6 +123,7 @@ async def test_embedding_hybrid_keeps_paraphrase_and_keyword_routes(tmp_path: Pa
 
         async def embed(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
             """离线计算已声明的有限向量，不创建传输或生成模型请求。"""
+            batches_sent.append(texts)
             return tuple(
                 (1.0, 0.0)
                 if text in ("共同建造", "双人营造住所") or "方块世界" in text
@@ -148,6 +151,10 @@ async def test_embedding_hybrid_keeps_paraphrase_and_keyword_routes(tmp_path: Pa
         await notes.write("semantic.md", text)
         await notes.write("keyword.md", "共同参加活动，留下建造记录。")
         await access.maintain_index()
+        batches_sent.clear()
+        batches = await notes.recall_batches(("双人营造住所", "参加活动"), 2)
+        assert batches_sent == [("双人营造住所", "参加活动")]
+        assert [hits[0].path for hits in batches] == ["semantic.md", "keyword.md"]
         matches = items(await notes.search("共同建造"))
         assert paths(matches) == {"semantic.md", "keyword.md"}
         assert (

@@ -326,6 +326,9 @@ class _DiagnosticFormatter(logging.Formatter):
             value = _subject.get() if name == "subject_id" else record.__dict__.get(name)
             if not isinstance(value, bool) and isinstance(value, str | int | float):
                 public[name] = redact_secrets(value) if isinstance(value, str) else value
+        # 回想诊断仅含内部 ID 和数值。保持普通 extra 的标量白名单，避免意外落盘原文。
+        if record.name == "purrcept_engine.domain.subject.recall" and "recall" in record.__dict__:
+            public["recall"] = record.__dict__["recall"]
         if isinstance(record.exc_info, tuple) and record.exc_info[1] is not None:
             public["exception"] = _exception_frames(record.exc_info[1], set())
         return json.dumps(public, ensure_ascii=False, allow_nan=False)

@@ -356,24 +356,45 @@ async def build_subject(
         )
 
     async def _reply_ctx(source: InputSource, exclude: frozenset[str]) -> tuple[InputRecord, ...]:
-        return await ledger.reply_context_inputs(source, window=2, exclude_input_ids=exclude)
+        return await ledger.reply_context_inputs(source, window=0, exclude_input_ids=exclude)
 
     async def _recent_ctx(source: InputSource, exclude: frozenset[str]) -> tuple[InputRecord, ...]:
         return await ledger.recent_conversation_inputs(source, limit=3, exclude_input_ids=exclude)
 
     async def _build_recall(
-        records: tuple[InputRecord, ...], retained_text: str
+        records: tuple[InputRecord, ...], wake_ids: frozenset[str], retained_text: str, turn_id: str
     ) -> SystemReminder | None:
-        if search_segments_fn is None:
+        if search_segments_fn is None or primary_notebook is None:
             return None
-        return await build_recall_reminder(
+        recall = partial(
+            build_recall_reminder,
             records,
+            wake_ids=wake_ids,
+            turn_id=turn_id,
             search_segments=search_segments_fn,
+            search_batches=primary_notebook.search_segment_batches,
+            assess_needs=partial(service.attention_service.recall_needs, turn_id)
+            if attention is not None
+            else None,
             reply_context=_reply_ctx,
             recent_context=_recent_ctx,
             retained_text=retained_text,
             mode=config.context.recall_mode,
         )
+        if config.context.recall_mode != "shadow":
+            return await recall()
+
+        async def observe() -> None:
+            # 影子请求随主体关闭而取消，独立失败只记录诊断，不打断前台生成。
+            try:
+                await recall()
+            except Exception:
+                _logger.exception("[笔记回想] 影子评估失败。", extra={"turn_id": turn_id})
+
+        task = asyncio.create_task(observe(), name="subject-shadow-recall")
+        service.tasks.add(task)
+        task.add_done_callback(service.worker_done)
+        return None
 
     service = SubjectService(
         store,

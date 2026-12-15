@@ -436,22 +436,29 @@ class Store:
             writing=True,
         )
 
-    async def take_foreground_inputs(self) -> tuple[InputRecord, ...]:
-        """存在唤醒级刺激时原子取出整个收件箱作为新一轮前台输入。"""
+    async def take_foreground_inputs(
+        self, *, wake_ids: set[str] | None = None
+    ) -> tuple[InputRecord, ...]:
+        """领取整个收件箱，可选地将领取前的唤醒来源写入调用方的空集合。"""
 
-        def take(connection: sqlite3.Connection) -> tuple[InputRecord, ...]:
+        def take(connection: sqlite3.Connection) -> tuple[tuple[InputRecord, ...], frozenset[str]]:
             records: list[InputRecord] = []
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 input_storage.record_sleep_inputs(connection)
-                for input_id in subject_storage.take_foreground_inputs(connection):
+                ids, waking = subject_storage.take_foreground_inputs(connection)
+                for input_id in ids:
                     record = input_storage.get_input(connection, input_id)
                     if record is None:
                         raise StorageError("处理队列引用不存在的原文。", code="invalid_record")
                     records.append(record)
-            return tuple(records)
+            return tuple(records), waking
 
-        return await self._submit(take, control=True, writing=True)
+        # 等事务完成再交付快照，SQLite 工作线程不持有调用方的可变集合。
+        records, waking = await self._submit(take, control=True, writing=True)
+        if wake_ids is not None:
+            wake_ids.update(waking)
+        return records
 
     async def absorb_turn_inputs(self, turn_id: str) -> tuple[InputRecord, ...]:
         """存在唤醒级刺激时将收件箱原子并入正在运行的前台轮次。"""

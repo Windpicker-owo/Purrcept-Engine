@@ -1282,23 +1282,32 @@ class Notebook:
 
     async def recall_segments(self, query: str, limit: int = 8) -> tuple[SegmentHit, ...]:
         """执行日常聊天自动预检所需的段级混合检索（仅主体隔离，零全盘扫盘）。"""
+        return (await self.recall_batches((query,), limit))[0]
+
+    async def recall_batches(
+        self, queries: tuple[str, ...], limit: int
+    ) -> tuple[tuple[SegmentHit, ...], ...]:
+        """按语境独立召回，各候选列表共用本轮文件版本复验结果。"""
         if self._store is None:
-            return ()
-        candidates = await self._store.search_segments(query, limit=limit, conversational=True)
+            return tuple(() for _ in queries)
+        batches = await self._store.search_segment_batches(queries, limit=limit)
         # 自动回想可能早于本轮目录同步，向量计算期间也允许外部编辑。只复验候选文件，
         # 旧版本、删除或读取失败的片段均不进入模型请求。
         versions: dict[str, str | None] = {}
-        valid: list[SegmentHit] = []
-        for hit in candidates:
-            if hit.path not in versions:
-                try:
-                    current = await self.read_memory_note(hit.path)
-                except NotebookError:
-                    current = None
-                versions[hit.path] = current.version if current is not None else None
-            if versions[hit.path] == hit.file_version:
-                valid.append(hit)
-        return tuple(valid)
+        result: list[tuple[SegmentHit, ...]] = []
+        for candidates in batches:
+            valid: list[SegmentHit] = []
+            for hit in candidates:
+                if hit.path not in versions:
+                    try:
+                        current = await self.read_memory_note(hit.path)
+                    except NotebookError:
+                        current = None
+                    versions[hit.path] = current.version if current is not None else None
+                if versions[hit.path] == hit.file_version:
+                    valid.append(hit)
+            result.append(tuple(valid))
+        return tuple(result)
 
     async def publish_memory_write(
         self,
@@ -2066,6 +2075,7 @@ def _declare(instance_id: str, settings: NotebookSettings, base_dir: Path) -> Pl
             read_segment=notebook.read_segment_record,
             read_document=notebook.read_document_text,
             search_segments=notebook.recall_segments,
+            search_segment_batches=notebook.recall_batches,
         )
 
     return PluginBlueprint(

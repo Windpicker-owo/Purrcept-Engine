@@ -139,7 +139,11 @@ async def attention_request(
             ChoiceQuestion("emotion", expression_rules, _EMOTION_OPTIONS),
             ChoiceQuestion("focus", expression_rules, _FOCUS_OPTIONS),
         )
-    request = DecisionRequest(tuple(decision_blocks), questions)
+    return await measure_decision(DecisionRequest(tuple(decision_blocks), questions), model)
+
+
+async def measure_decision(request: DecisionRequest, model: AttentionModel) -> DecisionRequest:
+    """按实际编译载荷检查注意或回想请求容量，将同一份容量事实交给证据层。"""
 
     def measure() -> DecisionRequest:
         materials, _ = model.compiler(request, model=model.model)

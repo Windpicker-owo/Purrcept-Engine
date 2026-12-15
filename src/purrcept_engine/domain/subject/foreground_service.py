@@ -64,7 +64,7 @@ class ForegroundService:
     def __init__(self, runtime: SubjectService) -> None:
         self.runtime = runtime
 
-    async def run(self, records: tuple[InputRecord, ...]) -> None:
+    async def run(self, records: tuple[InputRecord, ...], wake_ids: frozenset[str]) -> None:
         """执行一次前台轮次，记录生命周期日志并更新主动思考空闲起点。"""
         started = time.perf_counter()
         outcome = "succeeded"
@@ -75,7 +75,7 @@ class ForegroundService:
             extra={"input_count": len(records), "model": self.runtime.subject.model},
         )
         try:
-            await self.run_foreground(records)
+            await self.run_foreground(records, wake_ids)
         except asyncio.CancelledError:
             outcome = "preempted"
             task = asyncio.current_task()
@@ -276,7 +276,9 @@ class ForegroundService:
         if not self.runtime.session.eligible(generation):
             raise HostStateError("前台工具已失去原轮次资格。")
 
-    async def run_foreground(self, records: tuple[InputRecord, ...]) -> None:
+    async def run_foreground(
+        self, records: tuple[InputRecord, ...], wake_ids: frozenset[str]
+    ) -> None:
         """为本批输入创建工具交付闸门并启动连续会话轮次。"""
         failures = await self.runtime.store.failed_turns("foreground")
         generation = self.runtime.session.generation + 1
@@ -303,6 +305,7 @@ class ForegroundService:
             on_pin_quote=pinned_quotes.append if self.runtime.enable_pin_quote else None,
         )
 
+        turn_id = uuid4().hex
         ephemeral: list[SystemReminder] = []
         if self.runtime.build_recall is not None:
             session_before = await self.runtime.store.get_session("foreground")
@@ -312,13 +315,15 @@ class ForegroundService:
                 retained_text = await prepare_off_loop(
                     lambda: retained_text_corpus(decode_checkpoint(checkpoint_json))
                 )
-            recall_reminder = await self.runtime.build_recall(records, retained_text)
+            recall_reminder = await self.runtime.build_recall(
+                records, wake_ids, retained_text, turn_id
+            )
             if recall_reminder is not None:
                 ephemeral.append(recall_reminder)
 
         await self.runtime.session.run(
             lambda: self.foreground_message(records, failures),
-            turn_id=uuid4().hex,
+            turn_id=turn_id,
             input_ids=tuple(record.input_id for record in records),
             accepted_failures=tuple(failure.turn_id for failure in failures),
             backend=self.runtime.subject.backend,

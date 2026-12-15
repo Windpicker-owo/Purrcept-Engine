@@ -113,13 +113,14 @@ class StimulusCoordinator:
                 if self.foreground is None:
                     ready = await self.runtime.store.staged_inputs("foreground", limit=1)
                     if ready:
+                        wake_ids: set[str] = set()
                         records = await self.runtime.commit(
-                            self.runtime.store.take_foreground_inputs()
+                            self.runtime.store.take_foreground_inputs(wake_ids=wake_ids)
                         )
                         if records:
                             self.runtime.check()
                             self.foreground = asyncio.create_task(
-                                self.runtime.foreground_service.run(records),
+                                self.runtime.foreground_service.run(records, frozenset(wake_ids)),
                                 name="subject-foreground",
                             )
                             self.runtime.tasks.add(self.foreground)

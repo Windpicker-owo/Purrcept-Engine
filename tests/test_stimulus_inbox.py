@@ -27,7 +27,9 @@ async def test_observe_survives_restart_and_next_wake_drains_all_submitted(tmp_p
         priority = await store.input_processing(high.input_id)
         assert priority is not None
         assert await store.submit_inputs((priority,), minimum_wake=True)
-        records = await store.take_foreground_inputs()
+        wake_ids: set[str] = set()
+        records = await store.take_foreground_inputs(wake_ids=wake_ids)
+        assert wake_ids == {high.input_id}
         assert tuple(item.input_id for item in records) == (first.input_id, high.input_id)
         assert not await store.take_foreground_inputs()
         later = await store.admit(submission("later"))

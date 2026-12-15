@@ -214,17 +214,26 @@ def _inbox_ids(connection: sqlite3.Connection) -> tuple[str, ...]:
     return tuple(as_text(row[0]) for row in rows)
 
 
-def take_foreground_inputs(connection: sqlite3.Connection) -> tuple[str, ...]:
-    """存在唤醒级刺激时按最高级统一原则取出整个收件箱作为新一轮初始输入。"""
-    if not _wake_requested(connection):
-        return ()
+def take_foreground_inputs(
+    connection: sqlite3.Connection,
+) -> tuple[tuple[str, ...], frozenset[str]]:
+    """在 claimed 覆盖处理阶段前保留唤醒来源，整批输入仍按原顺序交给主脑。"""
+    wake_ids = frozenset(
+        as_text(row[0])
+        for row in connection.execute(
+            "SELECT p.input_id FROM pending_inputs p JOIN input_processing s USING(input_id) "
+            "WHERE s.stage IN ('priority','foreground')"
+        )
+    )
+    if not wake_ids:
+        return (), wake_ids
     ids = _inbox_ids(connection)
     for input_id in ids:
         connection.execute(
             "UPDATE input_processing SET version=version+1, stage='claimed' WHERE input_id=?",
             (input_id,),
         )
-    return ids
+    return ids, wake_ids
 
 
 def absorb_turn_inputs(connection: sqlite3.Connection, turn_id: str) -> tuple[str, ...]:

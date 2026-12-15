@@ -197,6 +197,9 @@ class PluginRuntime:
     read_segment: Callable[[str], Awaitable[NoteSegment | None]] | None = None
     read_document: Callable[[str], Awaitable[tuple[str, str] | None]] | None = None
     search_segments: Callable[[str, int], Awaitable[tuple[SegmentHit, ...]]] | None = None
+    search_segment_batches: (
+        Callable[[tuple[str, ...], int], Awaitable[tuple[tuple[SegmentHit, ...], ...]]] | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)

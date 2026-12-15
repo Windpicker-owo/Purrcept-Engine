@@ -273,21 +273,35 @@ class NotebookAccess:
         conversational: bool = False,
     ) -> tuple[SegmentHit, ...]:
         """在事件段粒度融合 FTS5 BM25 与归一化段向量（RRF），零额外三方依赖。"""
-        lexical = await self.ledger.search_segments(
-            query, path=path, limit=min(100, max(limit * 2, 40)), conversational=conversational
+        batches = await self.search_segment_batches(
+            (query,), path=path, limit=limit, conversational=conversational
         )
-        hits_by_id: dict[str, SegmentHit] = {}
-        rrf_scores: dict[str, float] = {}
-        for rank, hit in enumerate(lexical, 1):
-            hits_by_id[hit.seg_id] = hit
-            rrf_scores[hit.seg_id] = 1.0 / (60.0 + rank)
+        return batches[0]
 
+    async def search_segment_batches(
+        self,
+        queries: tuple[str, ...],
+        *,
+        path: str = "",
+        limit: int = 20,
+        conversational: bool = True,
+    ) -> tuple[tuple[SegmentHit, ...], ...]:
+        """独立保留各查询的词法排名，一轮共用一次向量读取和批量嵌入。"""
+        if not queries:
+            return ()
+        lexical = [
+            await self.ledger.search_segments(
+                query, path=path, limit=min(100, max(limit * 2, 40)), conversational=conversational
+            )
+            for query in queries
+        ]
+        vectors: tuple[tuple[NoteSegment, str, bytes], ...] = ()
+        embeddings: tuple[tuple[float, ...], ...] = ()
         if self.embedding is not None:
             vectors = await self.ledger.segment_vectors(self.embedding.model_id)
             if vectors or not conversational:
-                query_raw: tuple[float, ...] | None
                 try:
-                    query_raw = validate_vectors(await self.embedding.embed((query,)), 1)[0]
+                    embeddings = validate_vectors(await self.embedding.embed(queries), len(queries))
                 except Exception as error:
                     if not conversational:
                         raise
@@ -296,44 +310,65 @@ class NotebookAccess:
                         type(error).__name__,
                         error,
                     )
-                    query_raw = None
-                if query_raw is not None:
-                    query_vec = array("f", normalize_vector(query_raw))
-                    q_len = len(query_vec)
 
-                    scored: list[tuple[float, NoteSegment, str]] = []
-                    for seg, file_version, blob in vectors:
-                        if path and seg.path != path and not seg.path.startswith(path + "/"):
-                            continue
-                        vec = unpack_vector(blob)
-                        if len(vec) != q_len:
-                            raise ValueError("Notebook 同空间向量维度不一致。")
-                        cos = math.sumprod(query_vec, vec)
-                        scored.append((cos, seg, file_version))
-                    scored.sort(key=lambda item: (-item[0], item[1].path, item[1].ordinal))
-                    for rank, (cos, seg, file_version) in enumerate(scored[:40], 1):
-                        rrf_scores[seg.seg_id] = rrf_scores.get(seg.seg_id, 0.0) + 1.0 / (
-                            60.0 + rank
-                        )
-                        existing = hits_by_id.get(seg.seg_id)
-                        if existing is not None:
-                            hits_by_id[seg.seg_id] = existing.model_copy(
-                                update={"vector_cosine": cos}
-                            )
-                        else:
-                            hits_by_id[seg.seg_id] = SegmentHit(
-                                seg_id=seg.seg_id,
-                                path=seg.path,
-                                seg_rev=seg.seg_rev,
-                                start_char=seg.start_char,
-                                end_char=seg.end_char,
-                                heading=seg.heading,
-                                text=seg.text,
-                                source_context=seg.source_context,
-                                occurred_at=seg.occurred_at,
-                                file_version=file_version,
-                                vector_cosine=cos,
-                            )
+        # 全库相似度计算移出事件循环，避免影子检索拖延主脑或注意处理。
+        return await prepare_off_loop(
+            lambda: tuple(
+                self._rank_segments(
+                    hits, embeddings[i] if embeddings else None, vectors, path, limit
+                )
+                for i, hits in enumerate(lexical)
+            )
+        )
+
+    @staticmethod
+    def _rank_segments(
+        lexical: tuple[SegmentHit, ...],
+        query_raw: tuple[float, ...] | None,
+        vectors: tuple[tuple[NoteSegment, str, bytes], ...],
+        path: str,
+        limit: int,
+    ) -> tuple[SegmentHit, ...]:
+        """每个语境单独融合两路排名，避免不同话题给同一段重复加分。"""
+        hits_by_id: dict[str, SegmentHit] = {}
+        rrf_scores: dict[str, float] = {}
+        for rank, hit in enumerate(lexical, 1):
+            hits_by_id[hit.seg_id] = hit
+            rrf_scores[hit.seg_id] = 1.0 / (60.0 + rank)
+
+        if query_raw is not None:
+            query_vec = array("f", normalize_vector(query_raw))
+            q_len = len(query_vec)
+
+            scored: list[tuple[float, NoteSegment, str]] = []
+            for seg, file_version, blob in vectors:
+                if path and seg.path != path and not seg.path.startswith(path + "/"):
+                    continue
+                vec = unpack_vector(blob)
+                if len(vec) != q_len:
+                    raise ValueError("Notebook 同空间向量维度不一致。")
+                cos = math.sumprod(query_vec, vec)
+                scored.append((cos, seg, file_version))
+            scored.sort(key=lambda item: (-item[0], item[1].path, item[1].ordinal))
+            for rank, (cos, seg, file_version) in enumerate(scored[:40], 1):
+                rrf_scores[seg.seg_id] = rrf_scores.get(seg.seg_id, 0.0) + 1.0 / (60.0 + rank)
+                existing = hits_by_id.get(seg.seg_id)
+                if existing is not None:
+                    hits_by_id[seg.seg_id] = existing.model_copy(update={"vector_cosine": cos})
+                else:
+                    hits_by_id[seg.seg_id] = SegmentHit(
+                        seg_id=seg.seg_id,
+                        path=seg.path,
+                        seg_rev=seg.seg_rev,
+                        start_char=seg.start_char,
+                        end_char=seg.end_char,
+                        heading=seg.heading,
+                        text=seg.text,
+                        source_context=seg.source_context,
+                        occurred_at=seg.occurred_at,
+                        file_version=file_version,
+                        vector_cosine=cos,
+                    )
 
         ranked_ids = sorted(
             hits_by_id,

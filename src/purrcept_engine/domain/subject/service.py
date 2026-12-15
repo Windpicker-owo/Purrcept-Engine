@@ -63,7 +63,9 @@ class SubjectService:
         evidence_page_chars: int = 8000,
         load_home: LoadHome | None = None,
         materialize_recovery: MaterializeRecovery | None = None,
-        build_recall: Callable[[tuple[InputRecord, ...], str], Awaitable[SystemReminder | None]]
+        build_recall: Callable[
+            [tuple[InputRecord, ...], frozenset[str], str, str], Awaitable[SystemReminder | None]
+        ]
         | None = None,
         enable_pin_quote: bool = False,
     ) -> None:
