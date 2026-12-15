@@ -11,7 +11,6 @@ import asyncio
 import builtins
 import hashlib
 import io
-import msvcrt
 import os
 import sys
 import threading
@@ -641,12 +640,17 @@ def main() -> int:
     if len(sys.argv) != 4:
         raise ValueError("Worker 需要 read_handle、write_handle 和 max_frame_bytes。")
     read_handle, write_handle, max_frame_bytes = (int(value) for value in sys.argv[1:])
-    read_fd = msvcrt.open_osfhandle(read_handle, os.O_RDONLY | os.O_BINARY)
-    try:
-        write_fd = msvcrt.open_osfhandle(write_handle, os.O_WRONLY | os.O_BINARY)
-    except OSError:
-        os.close(read_fd)
-        raise
+    if sys.platform == "win32":
+        import msvcrt
+
+        read_fd = msvcrt.open_osfhandle(read_handle, os.O_RDONLY | os.O_BINARY)
+        try:
+            write_fd = msvcrt.open_osfhandle(write_handle, os.O_WRONLY | os.O_BINARY)
+        except OSError:
+            os.close(read_fd)
+            raise
+    else:
+        read_fd, write_fd = read_handle, write_handle
     try:
         channel = FrameChannel(read_fd, write_fd, max_frame_bytes)
     except ActionProtocolError:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import msvcrt
 import os
 import sys
 import threading
@@ -20,7 +19,7 @@ from purrcept_engine.infrastructure.execution.state import (
     WorkerHandle,
     WorkerTerminal,
 )
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess, child_handle
 from purrcept_engine.values import ActionProtocolError, JsonObject, encode_json
 
 if TYPE_CHECKING:
@@ -82,7 +81,7 @@ class WorkerSession:
         action: ScriptAction,
         monitor: asyncio.Task[None] | None,
     ) -> BaseException | None:
-        """按顺序回收读取线程、IPC 通道、Job 进程、监控任务与临时目录，汇总全部回收异常。"""
+        """按顺序回收读取线程、IPC 通道、受管进程、监控任务与临时目录，汇总全部回收异常。"""
         errors: list[BaseException] = []
         try:
             if worker.process.poll() is None and action.stop_error is not None:
@@ -130,7 +129,7 @@ class WorkerSession:
         return None
 
     def launch(self) -> WorkerHandle:
-        """创建独立临时目录与匿名 IPC 管道，并在 Windows Job 约束下启动隔离 Worker 进程。"""
+        """创建独立临时目录与匿名 IPC 管道，并在宿主资源约束下启动隔离 Worker 进程。"""
         root = self.runtime.scratch_root.resolve()
         root.mkdir(parents=True, exist_ok=True)
         directory = TemporaryDirectory(prefix="action-", dir=root)
@@ -145,15 +144,13 @@ class WorkerSession:
             parent_read, child_write = os.pipe()
             descriptors.extend((parent_read, child_write))
             channel = FrameChannel(parent_read, parent_write, self.runtime.settings.frame_bytes)
-            os.set_inheritable(child_read, True)
-            os.set_inheritable(child_write, True)
-            read_handle = msvcrt.get_osfhandle(child_read)
-            write_handle = msvcrt.get_osfhandle(child_write)
+            read_handle = child_handle(child_read)
+            write_handle = child_handle(child_write)
             worker_path = Path(__file__).with_name("worker.py").resolve()
             executable: object = vars(sys)["_base_executable"]
             if not isinstance(executable, str) or not executable:
                 raise RuntimeError("CPython 未提供真实基础解释器路径。")
-            process = WindowsProcess.launch(
+            process = ManagedProcess.launch(
                 (
                     executable,
                     "-I",
@@ -255,7 +252,7 @@ class WorkerSession:
             )
 
     async def monitor(self, action: ScriptAction) -> None:
-        """周期监督 Worker 墙钟、Job 总 CPU 及退出码，超限或关闭时立即停止行动。"""
+        """周期监督 Worker 墙钟、累计 CPU 及退出码，超限或关闭时立即停止行动。"""
         worker = action.worker
         if worker is None:
             raise RuntimeError("Worker 尚未接管。")

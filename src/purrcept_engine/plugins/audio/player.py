@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import re
 import struct
 import subprocess
@@ -59,7 +58,7 @@ async def launch(*arguments: str) -> asyncio.subprocess.Process:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     )
     try:
@@ -128,6 +127,12 @@ class FFplayPlayer:
                 "-loglevel",
                 "error",
                 "-stats",
+                # PCM 格式已知。Debian 12 的 FFplay 默认会等更多数据甚至 EOF 才启动时钟，
+                # 而供给端在预读达到 0.75 秒后会等待时钟，须限制探测窗口。
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "1",
                 "-f",
                 "s16le",
                 "-ar",

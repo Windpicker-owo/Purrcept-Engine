@@ -214,8 +214,8 @@ async def verify_host(directory: Path) -> dict[str, object]:
 
 async def main() -> None:
     """使用独立环境与临时副本验收，不修改现有配置、数据或安装。"""
-    if not sys.flags.isolated or sys.platform != "win32":
-        raise RuntimeError("请使用待验收的 Windows Python 3.12，以 -I 运行本脚本。")
+    if not sys.flags.isolated or sys.platform not in ("win32", "linux"):
+        raise RuntimeError("请使用待验收的 Windows 或 Linux Python 3.12，以 -I 运行本脚本。")
     versions = installed_packages()
     asset_count = 0
     for folder, minimum in (

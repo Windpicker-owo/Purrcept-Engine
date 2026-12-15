@@ -200,10 +200,12 @@ level = "INFO"
 # certificate = ".purrcept/phone/phone-cert.pem" # [必填] TLS 证书路径
 # private_key = ".purrcept/phone/phone-key.pem"  # [必填] TLS 私钥路径
 
-# --- [插件 7/13] Computer：宿主电脑前台窗口感知、截屏、文本文件操作与命令执行 ---
+# --- [插件 7/13] Computer：宿主文件与命令执行，Windows 另支持前台窗口、截屏和持续观察 ---
 # [[plugins]]
 # instance_id = "computer"
 # entry = "computer"
+# [plugins.config]
+# desktop = false                          # 关闭桌面采集。省略时 Windows 启用，Linux 关闭。
 
 # --- [插件 8/13] Browser：网页搜索与自动化阅读（需 uv sync --extra browser，依赖 computer 插件） ---
 # [[plugins]]

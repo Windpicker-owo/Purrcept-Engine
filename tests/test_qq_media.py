@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import os
 import subprocess
 from pathlib import Path
 
@@ -203,19 +204,25 @@ async def test_external_junction_cannot_supply_attachment(tmp_path: Path) -> Non
     outside.mkdir()
     (outside / "secret.png").write_bytes(PNG)
     linked = allowed / "link"
-    result = await asyncio.to_thread(
-        subprocess.run,
-        ["cmd.exe", "/c", "mklink", "/J", str(linked), str(outside)],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    if os.name == "nt":
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["cmd.exe", "/c", "mklink", "/J", str(linked), str(outside)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    else:
+        linked.symlink_to(outside, target_is_directory=True)
     try:
         with pytest.raises(QQMediaError, match="symlink"):
             await owner.io(lambda: owner.image_source(".purrcept/link/secret.png"))
     finally:
-        linked.rmdir()
+        if linked.is_symlink():
+            linked.unlink()
+        else:
+            linked.rmdir()
         await owner.close()
 
 

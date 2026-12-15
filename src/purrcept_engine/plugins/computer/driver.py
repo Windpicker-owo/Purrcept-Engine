@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import msvcrt
 import os
 import sys
 from collections.abc import Callable
@@ -18,7 +17,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from purrcept_engine.infrastructure.execution.protocol import FrameChannel
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess
 from purrcept_engine.plugins.computer.models import (
     ComputerError,
     ComputerFrame,
@@ -80,7 +79,7 @@ class ProcessDriver:
 
     def __init__(self) -> None:
         """构造不触碰设备，只有start才创建进程。"""
-        self._process: WindowsProcess | None = None
+        self._process: ManagedProcess | None = None
         self._channel: FrameChannel | None = None
         self._io: set[asyncio.Future[object]] = set()
         self._lock = asyncio.Lock()
@@ -108,6 +107,8 @@ class ProcessDriver:
         """关闭等待此有限启动真正结束，创建期间取消不能遗留迟到进程。"""
         if os.name != "nt":
             raise ComputerError("实体桌面采集需要Windows。")
+        import msvcrt
+
         worker = Path(__file__).with_name("worker.py")
         interpreter: object = vars(sys)["_base_executable"]
         if not isinstance(interpreter, str):
@@ -133,7 +134,7 @@ class ProcessDriver:
             write_handle = msvcrt.get_osfhandle(child_write_fd)
             os.set_handle_inheritable(read_handle, True)
             os.set_handle_inheritable(write_handle, True)
-            self._process = WindowsProcess.launch(
+            self._process = ManagedProcess.launch(
                 (
                     interpreter,
                     "-I",

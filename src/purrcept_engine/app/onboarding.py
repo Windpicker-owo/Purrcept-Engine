@@ -279,14 +279,15 @@ private_key = ".purrcept/phone/phone-key.pem\"""",
         capability_prefix="me.computer.*",
         extra=None,
         summary=(
-            "显式连接宿主 Windows 桌面，读取前台窗口、截图，以当前账户权限读写和搜索本机文本文件。"
-            "构建和运行程序可用 PowerShell 或 WSL 命令。"
+            "显式连接宿主，以当前账户权限读写和搜索本机文本文件。Windows 可读取前台和截图。"
+            "Windows 使用 PowerShell 或 WSL，Linux 使用 Bash 或 sh。"
         ),
         toml_snippet="""[[plugins]]
 instance_id = "computer"
 entry = "computer\"""",
         key_fields=(
             ("computer_id", "设备节点标识，默认 'computer'（供 browser / meme / gpt_image 挂载）"),
+            ("desktop", "是否启用桌面采集，默认 Windows 开启、Linux 关闭"),
             ("screenshot_dir", "截图保存目录，默认 '.purrcept/computer-screenshots'"),
             ("preferences", "命令与观察偏好文件路径，默认 '.purrcept/computer.json'"),
         ),

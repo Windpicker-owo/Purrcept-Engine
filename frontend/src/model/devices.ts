@@ -73,6 +73,10 @@ export function deviceSummary(device: Device): string[] {
       break;
     }
     case "computer": {
+      if (s.desktop_capture === false) {
+        if (typeof s.shell === "string") lines.push(`默认 Shell：${s.shell}`);
+        break;
+      }
       if (s.connected === true) lines.push(s.observing === true ? "正在持续观察屏幕" : "已连接，未在观察");
       if (typeof s.foreground === "string" && s.foreground !== "") lines.push(`当前窗口：${s.foreground}`);
       if (typeof s.captured_at === "number") lines.push(`最近画面：${time(s.captured_at)}`);
@@ -100,7 +104,7 @@ export function deviceNote(device: Device): string | null {
     case "audio": return "停止语音输出会同时取消正在说和排队等待的语音；之后的新语音仍会正常播放。";
     case "voice_input": return "开启收音只表示麦克风正在采集；收到、处理和语音回复是不同阶段。";
     case "live2d": return "这里只显示身体状态，不提供控制。";
-    case "computer": return "查看画面只读取最近一次的截图，不会额外截屏。";
+    case "computer": return device.state.desktop_capture === false ? "文件和命令使用宿主账号的权限。" : "查看画面只读取最近一次的截图，不会额外截屏。";
     default: return null;
   }
 }
@@ -118,7 +122,9 @@ export function deviceTechnical(device: Device): [string, Json | undefined][] {
       case "qq": return [["连接方式", s.mode], ["重连尝试", s.attempts], ["说明", s.reason], ["等待中的请求", s.pending_calls]];
       case "voice_input": return [["输入模式", s.mode], ["麦克风索引", s.device], ["识别状态", s.recognition_state], ["识别中的文字", s.partial], ["最近发言处理", s.latest_input], ["输入电平", s.level], ["故障", s.error]];
       case "audio": return [["当前播放", s.active], ["候播数量", count(s.queued)], ["候播上限", s.max_pending], ["最近播放结果", s.last], ["故障", s.error]];
-      case "computer": return [["已连接", s.connected], ["持续观察", s.observing], ["当前窗口", s.foreground], ["采集时间", typeof s.captured_at === "number" ? time(s.captured_at) : undefined], ["故障", s.error]];
+      case "computer":
+        if (s.desktop_capture === false) return [["已连接", s.connected], ["运行平台", s.platform], ["默认 Shell", s.shell], ["故障", s.error]];
+        return [["已连接", s.connected], ["持续观察", s.observing], ["当前窗口", s.foreground], ["采集时间", typeof s.captured_at === "number" ? time(s.captured_at) : undefined], ["故障", s.error]];
       case "live2d": return [["播放关联", s.playback_id], ["姿态意图", s.intent_id], ["正在跟随", s.adopted], ["播放进度（秒）", s.elapsed_seconds], ["故障", s.error]];
       default: return [["状态", s.state], ["说明", s.reason], ["故障", s.error]];
     }

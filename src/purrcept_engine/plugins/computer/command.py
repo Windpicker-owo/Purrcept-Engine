@@ -1,6 +1,6 @@
-"""电脑插件的 PowerShell 与 WSL Bash 命令、有限输出与进程树生命周期。
+"""电脑插件的宿主 Shell 命令、有限输出与进程树生命周期。
 
-CommandRunner 由电脑实例持有；每次调用创建独立 Windows Job，命令使用宿主
+CommandRunner 由电脑实例持有；每次调用创建独立受管进程组，命令使用宿主
 账号和环境，属于明确授予的真实机器权限，不是行动 Worker 的沙箱内执行。
 支持同步前景等待与 background=True 后台托管（滚动输出缓冲、增量续读、
 超期/显式停止与断开回收，以及完成时通过宿主输入端口唤醒主脑）。
@@ -11,9 +11,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import msvcrt
 import os
 import re
+import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -22,12 +23,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess, child_handle
 from purrcept_engine.plugin_system import CallOutcome, CapabilityInputError
 from purrcept_engine.values import JsonObject, JsonValue
 
@@ -36,7 +37,17 @@ _LOG = logging.getLogger(__name__)
 MAX_COMMAND_CHARS = 65_536
 # CreateProcessW 命令行硬上限 32,767 字符；base64(UTF-16LE) 超此阈值改用临时 UTF-8 BOM .ps1。
 _MAX_ENCODED_COMMAND_CHARS = 24_000
-Shell = Literal["powershell", "wsl"]
+# 参数模型在装配时生成本机可用的 Shell 枚举，不能把 WSL 参数发布给 Linux。
+if TYPE_CHECKING:
+    Shell = Literal["powershell", "wsl", "bash", "sh", "pwsh"]
+elif sys.platform == "win32":
+    Shell = Literal["powershell", "wsl"]
+elif shutil.which("pwsh"):
+    Shell = Literal["bash", "sh", "pwsh"]
+else:
+    Shell = Literal["bash", "sh"]
+
+DEFAULT_SHELL: Shell = "powershell" if sys.platform == "win32" else "bash"
 
 BackgroundTaskStatus = Literal[
     "running",
@@ -49,7 +60,7 @@ BackgroundTaskStatus = Literal[
 
 
 class CommandParameters(BaseModel):
-    """在宿主 PowerShell 或 WSL Bash 中前台执行脚本或启动后台任务。"""
+    """在宿主 Shell 中前台执行脚本或启动后台任务。"""
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     command: str = Field(
@@ -58,19 +69,27 @@ class CommandParameters(BaseModel):
         pattern=r"\S",
         description="所选 shell 的脚本文本，最多 65536 字符。",
     )
-    shell: Shell = Field(default="powershell", description="默认 PowerShell，可选 WSL2 Bash。")
-    distro: str | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        min_length=1,
-        max_length=128,
-        description="WSL 发行版名，默认用 WSL 默认发行版。",
-    )
+    shell: Shell = Field(default=DEFAULT_SHELL, description="默认使用宿主平台的 Shell。")
+    if sys.platform == "win32" or TYPE_CHECKING:
+        distro: str | None = Field(
+            default=None,
+            exclude_if=lambda value: value is None,
+            min_length=1,
+            max_length=128,
+            description="WSL 发行版名，默认用 WSL 默认发行版。",
+        )
+    else:
+
+        @property
+        def distro(self) -> None:
+            """Linux 回执不携带发行版，也不接受 WSL 专用参数。"""
+            return None
+
     cwd: str | None = Field(
         default=None,
         min_length=1,
         pattern=r"^[^\x00\r\n]+$",
-        description="默认主配置目录；WSL 也接受 /、~ 或 ~/ 开头的 Linux 路径。",
+        description="默认主配置目录，Linux 和 WSL 支持 ~ 或 ~/ 开头的路径。",
     )
     timeout_seconds: float = Field(
         default=30.0,
@@ -264,7 +283,7 @@ class _RollingOutput:
                 self._base_offset += overflow
 
     def drain(self, descriptor: int) -> None:
-        """由独占线程排到 EOF；Job 退出后所有写端关闭，线程才能归还。"""
+        """由独占线程排到 EOF；进程树退出后所有写端关闭，线程才能归还。"""
         while chunk := os.read(descriptor, 8192):
             self._append(chunk)
 
@@ -376,7 +395,7 @@ class BackgroundTaskNotification:
     stdout_truncated: bool
     stderr_truncated: bool
     error: str | None = None
-    shell: Shell = "powershell"
+    shell: Shell = DEFAULT_SHELL
     distro: str | None = None
 
 
@@ -400,7 +419,7 @@ class _BackgroundTask:
     notify_output_bytes: int
     stdout: _RollingOutput
     stderr: _RollingOutput
-    process: WindowsProcess | None
+    process: ManagedProcess | None
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
     watcher: asyncio.Task[None] | None = None
     status: BackgroundTaskStatus = "running"
@@ -542,7 +561,7 @@ class _Output:
     truncated: bool = False
 
     def drain(self, descriptor: int, limit: int) -> None:
-        """由独占线程排到 EOF；Job 退出后所有写端关闭，线程才能归还。"""
+        """由独占线程排到 EOF；进程树退出后所有写端关闭，线程才能归还。"""
         while chunk := os.read(descriptor, 8192):
             remaining = limit - len(self.data)
             self.data.extend(chunk[:remaining])
@@ -553,7 +572,7 @@ class _Output:
 class _Running:
     """正在运行的真实进程及显式断开事实，只由所属事件循环修改。"""
 
-    process: WindowsProcess
+    process: ManagedProcess
     interrupted: bool = False
 
 
@@ -562,7 +581,6 @@ def _pipe(parent: ExitStack, child: ExitStack) -> tuple[int, int]:
     reader, writer = os.pipe()
     parent.callback(os.close, reader)
     child.callback(os.close, writer)
-    os.set_inheritable(writer, True)
     return reader, writer
 
 
@@ -635,11 +653,37 @@ def _powershell(parent: ExitStack, command: str) -> tuple[tuple[str, ...], Path 
     )
 
 
+def _working_directory(base: Path, parameters: CommandParameters) -> tuple[Path, str]:
+    """本机路径在命令入队前校验，WSL 内部路径只交给发行版解析。"""
+    cwd = parameters.cwd
+    if sys.platform == "linux" and cwd and (cwd == "~" or cwd.startswith("~/")):
+        cwd = os.path.expanduser(cwd)
+    directory = base
+    if not (parameters.shell == "wsl" and cwd and (cwd.startswith(("/", "~/")) or cwd == "~")):
+        directory = (base / (cwd or ".")).resolve()
+        if not directory.is_dir():
+            raise CapabilityInputError("命令工作目录不存在或不是目录。")
+        cwd = str(directory)
+    return directory, cwd
+
+
 def _launch_command(
     parent: ExitStack, child: ExitStack, parameters: CommandParameters, directory: Path, cwd: str
-) -> tuple[WindowsProcess, int, int, Path | None]:
-    """准备脚本与标准流，在独立 Windows Job 中启动选定的 shell。"""
-    if parameters.shell == "wsl":
+) -> tuple[ManagedProcess, int, int, Path | None]:
+    """准备脚本与标准流，在独立受管进程组中启动选定的 shell。"""
+    if sys.platform == "linux":
+        # 脚本文件规避单个 argv 的字节限制，尤其是大量多字节文本。
+        executable = shutil.which(parameters.shell)
+        if not executable:
+            raise FileNotFoundError(f"找不到宿主 Shell：{parameters.shell}")
+        script = parameters.command.replace("\r\n", "\n")
+        if parameters.shell == "pwsh":
+            script_path = _temp_script(parent, ".ps1", script.encode())
+            argv = (executable, "-NoProfile", "-NonInteractive", "-File", str(script_path))
+        else:
+            script_path = _temp_script(parent, ".sh", script.encode())
+            argv = (executable, str(script_path))
+    elif parameters.shell == "wsl":
         script = parameters.command.replace("\r\n", "\n").replace("\r", "\n")
         script_path = _temp_script(parent, ".sh", script.encode("utf-8"))
         distro = ("-d", parameters.distro) if parameters.distro is not None else ()
@@ -664,10 +708,9 @@ def _launch_command(
     stderr_read, stderr_write = _pipe(parent, child)
     stdin = os.open(os.devnull, os.O_RDONLY)
     child.callback(os.close, stdin)
-    os.set_inheritable(stdin, True)
-    handles = tuple(msvcrt.get_osfhandle(fd) for fd in (stdin, stdout_write, stderr_write))
+    handles = tuple(child_handle(fd) for fd in (stdin, stdout_write, stderr_write))
     try:
-        process = WindowsProcess.launch(
+        process = ManagedProcess.launch(
             argv,
             cpu_seconds=None,
             memory_bytes=None,
@@ -748,13 +791,7 @@ class CommandRunner:
         """
         if "\0" in parameters.command:
             raise CapabilityInputError("命令不能包含空字符。")
-        cwd = parameters.cwd
-        directory = self._base_dir
-        if not (parameters.shell == "wsl" and cwd and (cwd.startswith(("/", "~/")) or cwd == "~")):
-            directory = (self._base_dir / (cwd or ".")).resolve()
-            if not directory.is_dir():
-                raise CapabilityInputError("命令工作目录不存在或不是目录。")
-            cwd = str(directory)
+        directory, cwd = _working_directory(self._base_dir, parameters)
         if parameters.background:
             return self._start_background(
                 parameters, directory, cwd, deadline, self._generation, connection_id
@@ -792,7 +829,7 @@ class CommandRunner:
         generation: int,
         connection_id: str | None,
     ) -> CallOutcome:
-        """同步建立可回收的后台 Windows Job 进程与持续排空线程，并立即返回 task_id。"""
+        """同步建立可回收的后台受管进程与持续排空线程，并立即返回 task_id。"""
         loop = asyncio.get_running_loop()
         receipt: JsonObject = {
             **_shell_fields(parameters.shell, parameters.distro),
@@ -927,7 +964,7 @@ class CommandRunner:
     async def _watch_background(
         self,
         task: _BackgroundTask,
-        process: WindowsProcess,
+        process: ManagedProcess,
         stdout_read: int,
         stderr_read: int,
         readers: tuple[asyncio.Task[None], asyncio.Task[None]],
@@ -1181,7 +1218,7 @@ class CommandRunner:
                 except TimeoutError:
                     value["timed_out"] = True
             finally:
-                # Job 包含 shell 后代；超时、断开和异常都必须确认整棵树退出后再关闭管道。
+                # 超时、断开和异常都必须确认整棵树退出后再关闭管道。
                 try:
                     if process.poll() is None:
                         process.terminate()

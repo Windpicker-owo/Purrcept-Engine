@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +50,19 @@ def resolve_launch(
     if not channel:
         return BrowserLaunch(None, None, "bundled-chromium")
     env = os.environ if environ is None else environ
+    if os.name == "posix":
+        # 只探测目标系统的可执行文件。未安装 Chrome 时仍可用 Patchright 的 Chromium。
+        candidates = {
+            "chrome": ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"),
+            "msedge": ("microsoft-edge", "microsoft-edge-stable"),
+        }
+        if channel not in candidates:
+            return BrowserLaunch(None, channel, channel)
+        for name in candidates[channel]:
+            executable = shutil.which(name, path=env.get("PATH", ""))
+            if executable:
+                return BrowserLaunch(executable, None, name)
+        return BrowserLaunch(None, None, "bundled-chromium")
     families = (channel, "msedge") if channel == "chrome" else (channel,)
     for family in families:
         if family.startswith("chrome"):
@@ -87,6 +101,8 @@ def resolve_launch(
 
 
 def _registry_paths(executable: str) -> tuple[Path, ...]:
+    if os.name != "nt":
+        return ()
     import winreg
 
     found: list[Path] = []

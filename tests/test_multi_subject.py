@@ -384,7 +384,7 @@ async def test_cli_routes_input_after_one_start_fails(
 
     monkeypatch.setattr(cli, "EngineHost", create)
     monkeypatch.setattr(cli, "_has_readable_stdin", lambda: True)
-    monkeypatch.setattr(cli, "WindowsLineReader", Reader)
+    monkeypatch.setattr(cli, "ConsoleLineReader", Reader)
     lock = InstanceLock(manifest.parent / "miao/data")
     lock.acquire()
     old_handler = signal.getsignal(signal.SIGINT)

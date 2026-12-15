@@ -10,11 +10,15 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import math
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from subprocess import list2cmdline
 from typing import Protocol, Self, cast
+
+if sys.platform != "win32":
+    raise ImportError("Windows Job 仅支持 Windows。")
 
 __all__ = ["WindowsLimits", "WindowsProcess"]
 

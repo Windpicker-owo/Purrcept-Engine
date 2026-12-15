@@ -18,7 +18,7 @@
 **Purrcept Engine** 是一个面向个人场景的实验性连续主体宿主：
 
 - **唯一主体世界**：所有外部事件作为刺激进入统一收件箱，由可选专用判断模型（`kind = "decision"`）分流，主脑在连续会话中自主决策。
-- **显式 Python 行动沙箱**：主脑通过隔离 Windows Worker 运行受限异步 Python 代码显式调用 `me.*` / `world.*` 能力对外产生效果；普通文本仅为内部思考。
+- **显式 Python 行动沙箱**：主脑通过隔离的 Python Worker 运行受限异步 Python 代码显式调用 `me.*` / `world.*` 能力对外产生效果；普通文本仅为内部思考。
 - **Markdown 长期记忆 + 自维护 SQLite v19**：磁盘上的 Markdown 手账是唯一记忆权威，大媒体外置存储并按保留策略自动回收。
 
 <p align="center">
@@ -28,7 +28,8 @@
 ## 快速开始
 
 > [!IMPORTANT]
-> 运行平台支持 **Windows x64 + Python 3.12**。
+> 支持 **Windows x64** 和 **Linux x86_64 无桌面部署**，两者均使用 **Python 3.12**。
+> Linux 可用文件、Shell、后台任务和无头浏览器，Windows 另支持桌面采集与持续观察。
 > 推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理环境；由于 `purrcept_litellm` 适配库当前随仓库 `vendor/` 目录分发，`uv sync --locked` 会自动从本地 wheel 解析，无需手动处理。
 
 ```powershell

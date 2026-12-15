@@ -1,4 +1,4 @@
-"""真实 Windows 匿名管道和 Host 验证标准输入 EOF、完整行与取消寿命。"""
+"""真实匿名管道和 Host 验证标准输入 EOF、完整行与取消寿命。"""
 
 import asyncio
 import os
@@ -10,14 +10,14 @@ from purrcept_core.models import Message, ModelResponse
 from test_host_subject import Backend, config, wait_processed
 
 from purrcept_engine import Admission, EngineHost, InputSubmission, StorageError
-from purrcept_engine.app.stdin import ConsoleIngress, WindowsLineReader
+from purrcept_engine.app.stdin import ConsoleIngress, ConsoleLineReader
 
 
 @pytest.mark.asyncio
 async def test_native_pipe_keeps_full_unicode_lines_and_eof_partial() -> None:
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "r", encoding="utf-8") as stream:
-        reader = WindowsLineReader(stream, max_bytes=100)
+        reader = ConsoleLineReader(stream, max_bytes=100)
         pending = asyncio.create_task(reader.read_line())
         try:
             await asyncio.sleep(0.03)
@@ -38,7 +38,7 @@ async def test_native_pipe_keeps_full_unicode_lines_and_eof_partial() -> None:
 async def test_cancel_wait_does_not_close_borrowed_pipe_or_leave_a_reader() -> None:
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "r", encoding="utf-8") as stream:
-        reader = WindowsLineReader(stream, max_bytes=100)
+        reader = ConsoleLineReader(stream, max_bytes=100)
         waiting = asyncio.create_task(reader.read_line())
         try:
             await asyncio.sleep(0.03)
@@ -56,7 +56,7 @@ async def test_overlong_line_is_explicit_without_partial_admission(tmp_path: Pat
     source = tmp_path / "input.txt"
     source.write_text("完整但超额\n", encoding="utf-8")
     with source.open(encoding="utf-8") as stream:
-        reader = WindowsLineReader(stream, max_bytes=3)
+        reader = ConsoleLineReader(stream, max_bytes=3)
         with pytest.raises(StorageError) as error:
             await reader.read_line()
         assert error.value.code == "input_capacity"

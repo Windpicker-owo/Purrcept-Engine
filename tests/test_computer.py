@@ -438,6 +438,7 @@ async def test_observation_preferences_survive_reopen_but_do_not_restore_connect
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows 桌面采集进程")
 async def test_owned_process_ready_and_close_never_read_actual_desktop() -> None:
     driver = ProcessDriver()
     await driver.start()
@@ -448,6 +449,7 @@ async def test_owned_process_ready_and_close_never_read_actual_desktop() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows 桌面采集进程")
 async def test_cancelled_process_start_observer_does_not_leave_late_process() -> None:
     driver = ProcessDriver()
     observer = asyncio.create_task(driver.start())
@@ -460,6 +462,7 @@ async def test_cancelled_process_start_observer_does_not_leave_late_process() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows 桌面采集进程")
 async def test_pipe_allocation_failure_reclaims_pair_before_job_creation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -486,6 +489,7 @@ async def test_pipe_allocation_failure_reclaims_pair_before_job_creation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows 桌面采集进程")
 async def test_real_job_pipe_transfers_synthetic_frame_without_desktop_api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

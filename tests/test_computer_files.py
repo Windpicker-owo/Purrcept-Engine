@@ -137,3 +137,21 @@ def test_directory_and_search_paging(tmp_path: Path) -> None:
     assert not second["truncated"] and second["count"] == 1
     assert run(tmp_path, SearchFiles(pattern="*.txt", recursive=False))["count"] == 1
     assert run(tmp_path, SearchFiles(pattern="*.txt", case_sensitive=True))["count"] == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 文件名和执行权限")
+def test_posix_atomic_edit_preserves_mode_and_case(tmp_path: Path) -> None:
+    """冒号是 Linux 文件名的一部分，重写可执行文件须保留原有执行位。"""
+    path = tmp_path / "Run:me"
+    path.write_text("old", encoding="utf8")
+    path.chmod(0o750)
+    other = tmp_path / "run:me"
+    other.write_text("other", encoding="utf8")
+    run(
+        tmp_path,
+        WriteFile(
+            path=path.name, content="new", expected_version=hashlib.sha256(b"old").hexdigest()
+        ),
+    )
+    assert path.read_bytes() == b"new" and path.stat().st_mode & 0o777 == 0o750
+    assert other.read_bytes() == b"other"

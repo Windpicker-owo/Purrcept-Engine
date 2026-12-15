@@ -2,12 +2,13 @@
 
 电脑是主体下的设备父节点，浏览器作为独立子应用由自己的工厂装配。react
 及旧宿主租约/内部配置入口不进入目录。测试通过make_factory注入离线驱动，
-生产factory采用独立Windows进程，两者使用同一参数和资源契约。
+Windows 默认使用独立采集进程，Linux 和显式关闭桌面的实例仅装配文件与命令。
 """
 
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -35,7 +36,7 @@ from purrcept_engine.plugins.computer.command import (
     CommandParameters,
     CommandTaskParameters,
 )
-from purrcept_engine.plugins.computer.driver import ComputerDriver, ProcessDriver
+from purrcept_engine.plugins.computer.driver import ComputerDriver
 from purrcept_engine.plugins.computer.files import (
     EditFile,
     FileParameters,
@@ -44,7 +45,7 @@ from purrcept_engine.plugins.computer.files import (
     SearchFiles,
     WriteFile,
 )
-from purrcept_engine.plugins.computer.models import ComputerError, Target
+from purrcept_engine.plugins.computer.models import ComputerError, ObservationPolicy, Target
 from purrcept_engine.plugins.computer.runtime import ComputerRuntime, load_policy
 
 
@@ -54,6 +55,7 @@ class ComputerSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     computer_id: str = Field(default="computer", pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
     label: str = Field(default="宿主实体机", min_length=1, pattern=r"\S")
+    desktop: bool | None = Field(default=None, description="启用桌面采集，默认按驱动可用性装配。")
     preferences: Path = Field(default=Path(".purrcept/computer.json"), strict=False)
     screenshot_dir: Path = Field(default=Path(".purrcept/computer-screenshots"), strict=False)
 
@@ -75,11 +77,11 @@ class _Observe(_Parameters):
     operation: Literal["start", "pause", "status"] = "status"
 
 
-def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
+def make_factory(driver_factory: Callable[[], ComputerDriver] | None) -> PluginFactory:
     """按同一生产契约注入实际驱动，调用方不取得主体或任意数据库。
 
     Args:
-        driver_factory: 为当前插件实例创建独立设备驱动的工厂。
+        driver_factory: 为当前插件实例创建桌面驱动的工厂，None 表示仅提供文件与命令。
 
     Returns:
         接收实例身份、原始配置及基准目录的纯配置工厂。
@@ -87,6 +89,10 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
 
     def declare(instance_id: str, settings: ComputerSettings, base_dir: Path) -> PluginBlueprint:
         """解析已校验配置，生成对象、能力和资源构造声明。"""
+        # 声明和运行时共用同一选择，不能让目录或设备面板发布无法执行的桌面能力。
+        if settings.desktop and driver_factory is None:
+            raise ConfigError("当前平台没有桌面采集驱动，请关闭 computer.desktop。")
+        capture = driver_factory if settings.desktop is not False else None
         preferences = settings.preferences
         if not preferences.is_absolute():
             preferences = base_dir / preferences
@@ -108,11 +114,11 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             instance_id + ":computer.connect",
             object_id,
             "connect",
-            "连接运行Engine的真实宿主电脑，读取真实应用与屏幕，不是虚拟桌面。",
+            "连接运行 Engine 的真实宿主电脑，以当前账号权限访问。",
             _Empty,
             25.0,
             f"await {path}.connect()",
-            "必须显式调用后才能操作文件、执行命令、读取前台或截图。重复连接不创建新采集进程。",
+            "操作前须显式连接，重复连接复用当前会话。",
         )
         disconnect = CapabilityDeclaration(
             instance_id + ":computer.disconnect",
@@ -221,22 +227,34 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             "按 next_offset 续查。跳过链接和不可读项，skipped 为跳过数。"
             "扫描上限 2 万项或 64 MiB，scan_limit_reached 时缩小路径。复杂匹配可读后用 re。",
         )
+        if sys.platform == "win32":
+            shell_description = "默认 PowerShell，可选 WSL2 Bash"
+            shell_example = (
+                f'await {path}.command(command="pwd", shell="wsl", distro="Ubuntu", cwd="~")'
+            )
+            shell_usage = (
+                '默认 PowerShell，例如 command="Get-ChildItem"。shell="wsl" 使用 Bash，'
+                "可用 distro 指定已安装的发行版，省略时使用 WSL 默认发行版。"
+                "cwd 默认主配置目录，Windows 相对路径沿该目录解析；WSL 也接受 /、~ 和 ~/ 子目录。"
+            )
+        else:
+            shell_description = "默认 Bash，可选 sh"
+            shell_example = f'await {path}.command(command="pwd")'
+            shell_usage = "cwd 默认主配置目录，相对路径沿该目录解析，支持 ~ 和 ~/ 子目录。"
         command = CapabilityDeclaration(
             instance_id + ":computer.command",
             object_id,
             "command",
-            "在已连接电脑上运行非交互脚本，默认 PowerShell，可选 WSL2 Bash，支持前台或后台托管。",
+            f"在已连接电脑上运行非交互脚本，{shell_description}，支持前台或后台托管。",
             CommandParameters,
             310.0,
-            f'await {path}.command(command="pwd", shell="wsl", distro="Ubuntu", cwd="~")',
+            shell_example,
             "文件读写、修改和查找优先用内置文件能力，构建和运行程序可用命令。"
             "具备当前账号的真实文件、程序和网络权限，继承宿主环境。"
-            '省略 shell 时执行 PowerShell，例如 command="Get-ChildItem"。shell="wsl" 使用 Bash，'
-            "可用 distro 指定已安装的发行版，省略时使用 WSL 默认发行版。"
-            "cwd 默认主配置目录，Windows 相对路径沿该目录解析；WSL 也接受 /、~ 和 ~/ 子目录。"
+            f"{shell_usage}"
             "每次调用使用独立 shell。"
             "同步模式返回 exit_code、stdout、stderr 和截断标记；非零退出为失败，"
-            "超时或断开终止托管的 Windows 进程树并返回 unknown。"
+            "超时或断开终止托管的进程树并返回 unknown。"
             "传入 background=True 可托管运行下载、构建等长时任务并立即返回 task_id，配合 label、"
             "max_runtime_seconds（1–86400 秒）与 notify_on_exit（结束后自动唤醒主脑），再由 "
             f"{path}.command_task 列出、读取输出或终止任务。",
@@ -263,10 +281,14 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
             evidence = ports.evidence
             if evidence is None:
                 raise ConfigError("computer插件需要宿主原文/媒体端口。")
-            policy = await asyncio.to_thread(load_policy, preferences)
+            policy = (
+                await asyncio.to_thread(load_policy, preferences)
+                if capture is not None
+                else ObservationPolicy()
+            )
             computer = ComputerRuntime(
                 instance_id,
-                driver_factory,
+                capture,
                 ports.inputs,
                 evidence,
                 policy,
@@ -357,14 +379,29 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     else PreviewFrame(frame.data, "image/jpeg", frame.captured_at)
                 )
 
+            desktop_calls = ()
+            desktop_controls = ()
+            if capture is not None:
+                desktop_calls = (
+                    FunctionCapability(foreground, run_foreground),
+                    FunctionCapability(screenshot, run_screenshot),
+                    FunctionCapability(observe, run_observe),
+                )
+                desktop_controls = (
+                    PanelControl(
+                        "observe_start", "开始观察", observe.capability_id, '{"operation":"start"}'
+                    ),
+                    PanelControl(
+                        "observe_pause", "暂停观察", observe.capability_id, '{"operation":"pause"}'
+                    ),
+                )
+
             return PluginRuntime(
                 (
                     FunctionCapability(status, run_status),
                     FunctionCapability(connect, run_connect),
                     FunctionCapability(disconnect, run_disconnect),
-                    FunctionCapability(foreground, run_foreground),
-                    FunctionCapability(screenshot, run_screenshot),
-                    FunctionCapability(observe, run_observe),
+                    *desktop_calls,
                     FunctionCapability(read_file, run_file),
                     FunctionCapability(write_file, run_file),
                     FunctionCapability(edit_file, run_file),
@@ -382,21 +419,10 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                     (
                         PanelControl("connect", "连接电脑", connect.capability_id),
                         PanelControl("disconnect", "断开电脑", disconnect.capability_id),
-                        PanelControl(
-                            "observe_start",
-                            "开始观察",
-                            observe.capability_id,
-                            '{"operation":"start"}',
-                        ),
-                        PanelControl(
-                            "observe_pause",
-                            "暂停观察",
-                            observe.capability_id,
-                            '{"operation":"pause"}',
-                        ),
+                        *desktop_controls,
                     ),
                     revision,
-                    preview,
+                    preview if capture is not None else None,
                 ),
             )
 
@@ -410,9 +436,7 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                 status,
                 connect,
                 disconnect,
-                foreground,
-                screenshot,
-                observe,
+                *((foreground, screenshot, observe) if capture is not None else ()),
                 read_file,
                 write_file,
                 edit_file,
@@ -422,10 +446,15 @@ def make_factory(driver_factory: Callable[[], ComputerDriver]) -> PluginFactory:
                 command_task,
             ),
             build,
-            required_modules=("PIL",),
+            required_modules=("PIL",) if capture is not None else (),
         )
 
     return typed_factory(ComputerSettings, declare)
 
 
-factory = make_factory(ProcessDriver)
+if sys.platform == "win32":
+    from purrcept_engine.plugins.computer.driver import ProcessDriver
+
+    factory = make_factory(ProcessDriver)
+else:
+    factory = make_factory(None)

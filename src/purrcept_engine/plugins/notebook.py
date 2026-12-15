@@ -419,6 +419,9 @@ class _Files:
         target = self.target(raw)
         try:
             mode = target.stat().st_mode
+        except NotADirectoryError as error:
+            # Linux 在父路径为普通文件时直接报告 ENOTDIR，不能当作缺失的可选目录。
+            raise NotebookError("上级路径不是目录。", code="invalid_path") from error
         except FileNotFoundError as error:
             if optional_directory:
                 for relative_parent in target.relative_to(self.root).parents:

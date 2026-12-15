@@ -11,13 +11,17 @@ import base64
 import ctypes
 import io
 import json
-import msvcrt
 import os
 import struct
 import sys
 import time
 from ctypes import wintypes
 from typing import Protocol, cast
+
+if sys.platform != "win32":
+    raise ImportError("Windows 桌面采集仅支持 Windows。")
+
+import msvcrt
 
 _MAX_REQUEST = 256 * 1024
 _MAX_RESPONSE = 12 * 1024 * 1024
@@ -57,13 +61,7 @@ class WindowsDesktop:
     """只在此独立进程绑定桌面API，构造只设置本进程DPI感知。"""
 
     def __init__(self) -> None:
-        """句柄用指针宽度返回，避免64位机器截断。
-
-        Raises:
-            RuntimeError: 实体桌面采集需要Windows。
-        """
-        if os.name != "nt":
-            raise RuntimeError("实体桌面采集需要Windows。")
+        """句柄用指针宽度返回，避免64位机器截断。"""
         self.user = ctypes.WinDLL("user32", use_last_error=True)
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self._function(

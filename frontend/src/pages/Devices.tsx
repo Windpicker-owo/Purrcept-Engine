@@ -43,7 +43,7 @@ function deckCode(device: Device): string {
     case "audio":
       return "DECK // AUDIO OUT";
     case "computer":
-      return "DECK // DESKTOP EYE";
+      return device.state.desktop_capture === false ? "DECK // HOST" : "DECK // DESKTOP EYE";
     case "live2d":
       return "DECK // AVATAR BODY";
     default:

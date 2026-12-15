@@ -1,4 +1,4 @@
-"""以真实文件、同连接 Store 和 Windows Worker 验证 Notebook 的版本及阅读路径。
+"""以真实文件、同连接 Store 和 隔离 Worker 验证 Notebook 的版本及阅读路径。
 
 所有内容由本次临时目录生成，不使用用户笔记或真实模型。外部编辑样例同时
 验证可检测冲突与最终核验后的已知竞争窗口，不把文件系统替换声称为严格 CAS。
@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import os
 import sqlite3
@@ -539,21 +540,27 @@ async def test_external_junction_is_rejected_without_reading_body(fixture: _Fixt
     outside.mkdir()
     (outside / "secret.md").write_text("outside secret", encoding="utf-8")
     linked = fixture.root / "link"
-    result = await asyncio.to_thread(
-        subprocess.run,
-        ["cmd.exe", "/c", "mklink", "/J", str(linked), str(outside)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    if os.name == "nt":
+        result = await asyncio.to_thread(
+            subprocess.run,
+            ["cmd.exe", "/c", "mklink", "/J", str(linked), str(outside)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    else:
+        linked.symlink_to(outside, target_is_directory=True)
     try:
         with pytest.raises(NotebookError) as rejected:
             await fixture.notebook.read("link/secret.md")
         assert rejected.value.code == "path_escape"
         assert (await fixture.notebook.prepare_request())["incomplete"] is True
     finally:
-        linked.rmdir()
+        if linked.is_symlink():
+            linked.unlink()
+        else:
+            linked.rmdir()
 
 
 @pytest.mark.parametrize("operation", ["write", "edit"])
@@ -645,8 +652,24 @@ def _config(directory: Path) -> EngineConfig:
     )
 
 
+def _deny_publication(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows 只读属性直接阻止替换，POSIX 由目录决定替换权限，模拟同一次系统调用失败。"""
+    if os.name == "nt":
+        target.chmod(stat.S_IREAD)
+        return
+    original = os.replace
+
+    def replace(source: Path, destination: Path) -> None:
+        if destination == target:
+            raise PermissionError(errno.EACCES, "拒绝发布", str(target))
+        original(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
 async def test_real_worker_edits_fragment_and_retains_unknown_publication_recovery(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """真实 Worker 只传片段并持久化新版本；发布未知仍保留原生恢复回执。"""
     host = EngineHost(_config(tmp_path), plugin_factories={"fixture-notebook": factory})
@@ -665,7 +688,7 @@ async def test_real_worker_edits_fragment_and_retains_unknown_publication_recove
         assert result["replacements"] == 1 and "content" not in result
         target = tmp_path / "notebook/note.md"
         assert target.read_text(encoding="utf-8") == "# 笔记\n新段\n尾部"
-        target.chmod(stat.S_IREAD)
+        _deny_publication(target, monkeypatch)
         try:
             uncertain = await host.execute(
                 "from world import me\n"
@@ -687,12 +710,15 @@ async def test_real_worker_edits_fragment_and_retains_unknown_publication_recove
             )
             assert target.read_text(encoding="utf-8") == "# 笔记\n新段\n尾部"
         finally:
-            target.chmod(stat.S_IWRITE)
+            if os.name == "nt":
+                target.chmod(stat.S_IWRITE)
     finally:
         await host.close()
 
 
-async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: Path) -> None:
+async def test_real_host_worker_notebook_call_and_persistent_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     host = EngineHost(_config(tmp_path), plugin_factories={"fixture-notebook": factory})
     await host.start()
     try:
@@ -716,7 +742,7 @@ async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: 
         assert conflict.calls[0].state == "failed"
         assert (tmp_path / "notebook/note.md").read_text(encoding="utf-8") == "实际原文"
         target = tmp_path / "notebook/note.md"
-        target.chmod(stat.S_IREAD)
+        _deny_publication(target, monkeypatch)
         try:
             uncertain = await host.execute(
                 "from world import me\n"
@@ -727,7 +753,8 @@ async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: 
             assert receipt.state == "unknown" and receipt.error_type == "PermissionError"
             assert receipt.result_json is not None
             recovery = decode_object(receipt.result_json.encode())
-            assert recovery["code"] == "publication_unknown" and recovery["native_code"] == 5
+            assert recovery["code"] == "publication_unknown"
+            assert recovery["native_code"] == (5 if os.name == "nt" else errno.EACCES)
             observed, staged = recovery["target"], recovery["staged"]
             assert isinstance(observed, dict) and observed["version"] == returned["version"]
             assert isinstance(staged, dict) and staged["state"] == "stable"
@@ -738,7 +765,8 @@ async def test_real_host_worker_notebook_call_and_persistent_evidence(tmp_path: 
                 == "待恢复新文"
             )
         finally:
-            target.chmod(stat.S_IWRITE)
+            if os.name == "nt":
+                target.chmod(stat.S_IWRITE)
     finally:
         await host.close()
     with sqlite3.connect(tmp_path / "engine.sqlite3") as connection:

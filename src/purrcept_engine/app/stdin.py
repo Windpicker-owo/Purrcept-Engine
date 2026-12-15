@@ -1,6 +1,6 @@
 """CLI 的可取消标准输入接入，EOF 只停止此通道，不关闭持续主体。
 
-Windows 终端按已有键盘字符读取；重定向管道先查询可读字节再短读，CLI
+Linux 用 poll 等待标准输入，Windows 终端按已有键盘字符读取，管道先查询再短读。CLI
 独占标准输入，没有另一个读取线程竞争同一句柄。等待发生在事件循环中，
 关闭不留下卡在 readline 的后台线程。读取器借用标准流，不关闭调用者的
 文件句柄；正式输入仍经过宿主原子接管和真实处理查询。
@@ -12,8 +12,9 @@ import asyncio
 import codecs
 import ctypes
 import logging
-import msvcrt
 import os
+import select
+import sys
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -77,34 +78,37 @@ class _Peek(Protocol):
         ...
 
 
-class _InputApi(ctypes.WinDLL):
-    """仅绑定借用标准输入的两项 Win32 API，不取得另一个设备或句柄。"""
+if sys.platform == "win32":
+    import msvcrt
 
-    GetFileType: _FileType
-    PeekNamedPipe: _Peek
+    class _InputApi(ctypes.WinDLL):
+        """仅绑定借用标准输入的两项 Win32 API，不取得另一个设备或句柄。"""
 
-    def __init__(self) -> None:
-        """固定真实调用 ABI。
+        GetFileType: _FileType
+        PeekNamedPipe: _Peek
 
-        Note:
-            没有等待或另一个标准输入句柄所有者。
-        """
-        super().__init__("kernel32", use_last_error=True)
-        self.GetFileType.argtypes = (ctypes.c_void_p,)
-        self.GetFileType.restype = ctypes.c_uint32
-        self.PeekNamedPipe.argtypes = (
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        )
-        self.PeekNamedPipe.restype = ctypes.c_int
+        def __init__(self) -> None:
+            """固定真实调用 ABI。
+
+            Note:
+                没有等待或另一个标准输入句柄所有者。
+            """
+            super().__init__("kernel32", use_last_error=True)
+            self.GetFileType.argtypes = (ctypes.c_void_p,)
+            self.GetFileType.restype = ctypes.c_uint32
+            self.PeekNamedPipe.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            )
+            self.PeekNamedPipe.restype = ctypes.c_int
 
 
-class WindowsLineReader:
-    """CLI 创建并独占读取的 Windows 标准流；不更改流的编码或控制台模式。
+class ConsoleLineReader:
+    """CLI 创建并独占读取的标准流；不更改流的编码或控制台模式。
 
     max_bytes 限制尚未正式接管的一行 UTF-8 正文，长行明确失败。管道必须
     由本读取器独占，已有 TextIO 缓存和并行读取不满足此入口契约。终端不
@@ -120,19 +124,24 @@ class WindowsLineReader:
 
         Raises:
             ValueError: 控制台行额度必须为正整数。
-            ConfigError: 标准输入必须是 Windows 文件、管道或终端；
+            ConfigError: Windows 标准输入必须是文件、管道或终端；
                 标准字符设备不是可读取的交互终端。
         """
         if isinstance(max_bytes, bool) or max_bytes <= 0:
             raise ValueError("控制台行额度必须为正整数。")
         self._fd = stream.fileno()
-        self._handle = msvcrt.get_osfhandle(self._fd)
-        self._api = _InputApi()
-        self._kind = self._api.GetFileType(self._handle)
-        if self._kind not in (1, 2, 3):
-            raise ConfigError("标准输入必须是 Windows 文件、管道或终端。")
-        if self._kind == 2 and not stream.isatty():
-            raise ConfigError("标准字符设备不是可读取的交互终端。")
+        self._kind = 0
+        if sys.platform == "linux":
+            self._poller = select.poll()
+            self._poller.register(self._fd, select.POLLIN)
+        if sys.platform == "win32":
+            self._handle = msvcrt.get_osfhandle(self._fd)
+            self._api = _InputApi()
+            self._kind = self._api.GetFileType(self._handle)
+            if self._kind not in (1, 2, 3):
+                raise ConfigError("标准输入必须是 Windows 文件、管道或终端。")
+            if self._kind == 2 and not stream.isatty():
+                raise ConfigError("标准字符设备不是可读取的交互终端。")
         self._decoder = codecs.getincrementaldecoder(stream.encoding or "utf-8")("strict")
         self._max_bytes = max_bytes
         self._buffer = ""
@@ -166,7 +175,12 @@ class WindowsLineReader:
             if self._eof:
                 return "".join(pieces) if pieces else None
             available = 4096
-            if self._kind == 3:
+            if sys.platform == "linux":
+                # poll 也支持普通文件和 /dev/null。挂断后仍需读完管道尾部才交付 EOF。
+                if not self._poller.poll(0):
+                    await asyncio.sleep(0.02)
+                    continue
+            elif self._kind == 3:
                 count = ctypes.c_uint32()
                 if not self._api.PeekNamedPipe(
                     self._handle, None, 0, None, ctypes.byref(count), None
@@ -178,9 +192,9 @@ class WindowsLineReader:
                     self._buffer = self._decoder.decode(b"", final=True)
                     continue
                 available = count.value
-            if available == 0:
-                await asyncio.sleep(0.02)
-                continue
+                if available == 0:
+                    await asyncio.sleep(0.02)
+                    continue
             data = os.read(self._fd, min(available, 4096))
             self._eof = not data
             self._buffer = self._decoder.decode(data, final=self._eof)
@@ -193,6 +207,8 @@ class WindowsLineReader:
         """
         if self._eof:
             return None
+        if sys.platform != "win32":
+            raise RuntimeError("仅 Windows 控制台需要逐字符读取。")
         characters: list[str] = []
         size = 0
         special = False

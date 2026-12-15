@@ -17,7 +17,6 @@ from test_computer import Inputs, OfflineDriver
 from purrcept_engine import EngineConfig, EngineHost
 from purrcept_engine.app.assembly import EvidenceAccess
 from purrcept_engine.domain.inputs.models import InputSource
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.plugin_system import CapabilityInputError
 from purrcept_engine.plugins.computer.command import (
@@ -30,6 +29,11 @@ from purrcept_engine.plugins.computer.models import ObservationPolicy
 from purrcept_engine.plugins.computer.plugin import make_factory
 from purrcept_engine.plugins.computer.runtime import ComputerRuntime
 from purrcept_engine.values import decode_object
+
+if sys.platform != "win32":
+    raise pytest.skip.Exception("PowerShell 与 WSL 原生接口", allow_module_level=True)
+
+from purrcept_engine.infrastructure.processes.windows import WindowsProcess
 
 
 class _Function(Protocol):

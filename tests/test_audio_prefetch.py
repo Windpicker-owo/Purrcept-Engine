@@ -1,7 +1,6 @@
 """用实际子进程验证媒体时钟背压，管道可写也不能提前吞完身体采样。"""
 
 import asyncio
-import os
 import subprocess
 import sys
 from collections.abc import AsyncGenerator
@@ -27,7 +26,7 @@ async def test_stalled_media_clock_bounds_prefetch_and_remains_interruptible(
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
     monkeypatch.setattr(player_module, "launch", launch)

@@ -256,19 +256,25 @@ async def test_attachment_junction_cannot_publish_into_skill_directory(
     skills = tmp_path / "notes/skills"
     skills.mkdir()
     junction = tmp_path / "notes/attachments"
-    await asyncio.to_thread(
-        subprocess.run,
-        ["cmd", "/c", "mklink", "/J", str(junction), str(skills)],
-        check=True,
-        capture_output=True,
-    )
+    if os.name == "nt":
+        await asyncio.to_thread(
+            subprocess.run,
+            ["cmd", "/c", "mklink", "/J", str(junction), str(skills)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        junction.symlink_to(skills, target_is_directory=True)
     try:
         _http(monkeypatch, lambda request: httpx.Response(200, content=b"foreign"))
         with pytest.raises(NotebookError):
             await notebook.save_file("https://files.example/skill", "attachments/skill.md")
         assert list(skills.iterdir()) == []
     finally:
-        os.rmdir(junction)
+        if junction.is_symlink():
+            junction.unlink()
+        else:
+            os.rmdir(junction)
 
 
 async def test_real_worker_saves_qq_file_then_reopens_same_file(

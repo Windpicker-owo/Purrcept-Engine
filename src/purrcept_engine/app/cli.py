@@ -38,7 +38,7 @@ from purrcept_engine.app.onboarding import (
     render_plugin_guide,
     run_interactive_init,
 )
-from purrcept_engine.app.stdin import ConsoleIngress, WindowsLineReader
+from purrcept_engine.app.stdin import ConsoleIngress, ConsoleLineReader
 from purrcept_engine.domain.health import ComponentHealth
 from purrcept_engine.errors import ConfigError, EngineError, StorageError
 from purrcept_engine.infrastructure.logging import (
@@ -409,7 +409,9 @@ def _cmd_doctor(config_path: Path, *, probe: bool) -> int:
         else:
             checks.append(("WARN", "未检测到 tzdata，Clock/Meme 等时区功能可能不可用"))
     else:
-        checks.append(("OK", f"运行平台：{sys.platform}（系统自带时区数据）"))
+        checks.append(("OK", f"运行平台：{sys.platform}"))
+        if not Path("/proc/self/stat").is_file():
+            checks.append(("FAIL", "行动 Worker 监督需要可读的 /proc/self/stat"))
 
     for binary in ("ffmpeg", "ffplay"):
         found = shutil.which(binary)
@@ -466,6 +468,11 @@ def _cmd_doctor(config_path: Path, *, probe: bool) -> int:
         for plugin in config.plugins:
             if not plugin.enabled:
                 continue
+            if sys.platform == "linux" and plugin.entry == "computer":
+                if not shutil.which("bash"):
+                    checks.append(("FAIL", f"{prefix}computer 默认 Shell 需要安装 bash"))
+                if not Path(f"/proc/self/task/{os.getpid()}/children").is_file():
+                    checks.append(("FAIL", f"{prefix}computer 命令监督需要 /proc 进程子项列表"))
             required = _PLUGIN_EXTRA_MODULES.get(plugin.entry, ())
             missing = [mod for mod in required if importlib.util.find_spec(mod) is None]
             if missing:
@@ -759,7 +766,7 @@ async def _run(config_path: Path, *, level_override: LogLevel | None = None) -> 
             with subject_logging(None if multiple else next(iter(enabled))):
                 ingress = ConsoleIngress(
                     enabled if multiple else next(iter(enabled.values())),
-                    WindowsLineReader(sys.stdin, max_bytes=limit),
+                    ConsoleLineReader(sys.stdin, max_bytes=limit),
                 )
                 ingress.start()
             observers.add(asyncio.create_task(ingress.wait_failed()))

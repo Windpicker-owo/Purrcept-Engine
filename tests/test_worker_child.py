@@ -1,4 +1,4 @@
-"""通过真实 Windows 子进程和有界帧验证可信 Worker，不启用真实服务。
+"""通过真实子进程和有界帧验证可信 Worker，不启用真实服务。
 
 宿主替身明确消费调用帧并返回结果，测试不在 Worker 注入真实 Python 对象。
 管道接收任务有独立所有者；失败清理先终止进程使实际读取结束，再关闭 FD。
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import msvcrt
 import os
 import sys
 from dataclasses import dataclass
@@ -18,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from purrcept_engine.infrastructure.execution.protocol import FrameChannel
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess, child_handle
 from purrcept_engine.values import ActionProtocolError, JsonObject, JsonValue, encode_json
 
 _FRAME_BYTES = 2 * 1024 * 1024
@@ -45,7 +44,7 @@ _BINDINGS: list[JsonValue] = [
 class _Child:
     """隔离目录、进程和管道的测试所有者，不把取消等待当作资源已结束。"""
 
-    process: WindowsProcess
+    process: ManagedProcess
     channel: FrameChannel
     directory: Path
     reader: asyncio.Task[JsonObject] | None = None
@@ -55,16 +54,14 @@ class _Child:
         directory.mkdir(parents=True, exist_ok=True)
         reading, to_worker = os.pipe()
         from_worker, writing = os.pipe()
-        child_read = msvcrt.get_osfhandle(reading)
-        child_write = msvcrt.get_osfhandle(writing)
-        os.set_inheritable(reading, True)
-        os.set_inheritable(writing, True)
-        executable = Path(sys.base_prefix) / "python.exe"
+        child_read = child_handle(reading)
+        child_write = child_handle(writing)
+        executable = Path(vars(sys)["_base_executable"])
         worker_path = (
             Path(__file__).parents[1] / "src/purrcept_engine/infrastructure/execution/worker.py"
         )
         try:
-            process = WindowsProcess.launch(
+            process = ManagedProcess.launch(
                 (
                     str(executable),
                     "-I",
@@ -154,7 +151,7 @@ class _Child:
         """线程仍在读取时先收回进程，正常终止后则通过 EOF 收回 Worker 线程。"""
         if self.reader is not None:
             if self.process.poll() is None:
-                self.process.terminate(74)
+                self.process.terminate()
             await asyncio.wait_for(self.process.wait(), timeout=5)
             try:
                 await self.reader
@@ -165,7 +162,7 @@ class _Child:
         try:
             await asyncio.wait_for(self.process.wait(), timeout=5)
         except TimeoutError:
-            self.process.terminate(74)
+            self.process.terminate()
             await asyncio.wait_for(self.process.wait(), timeout=5)
             raise
         finally:

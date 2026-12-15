@@ -13,7 +13,7 @@ from purrcept_engine.domain.execution.catalog import Binding
 from purrcept_engine.domain.execution.models import CallRecord
 from purrcept_engine.domain.execution.providers import CallContext
 from purrcept_engine.infrastructure.execution.protocol import FrameChannel
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess
 from purrcept_engine.values import JsonObject
 
 
@@ -21,7 +21,7 @@ from purrcept_engine.values import JsonObject
 class WorkerHandle:
     """一次隔离行动持有的子进程、IPC 通道、临时目录与读取线程。"""
 
-    process: WindowsProcess
+    process: ManagedProcess
     channel: FrameChannel
     directory: TemporaryDirectory[str]
     reader: threading.Thread | None = None

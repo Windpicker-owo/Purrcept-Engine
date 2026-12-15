@@ -1,4 +1,4 @@
-"""离线网页/合成图像与真实Store、Windows Worker验证浏览器实际入口。
+"""离线网页/合成图像与真实Store、隔离 Worker验证浏览器实际入口。
 
 替身只实现BrowserDriver契约，不启动真实浏览器或发送网络请求。SDK保护
 另在test_browser_driver验证真实注册回调；此处核对分页、媒体与调用回执。
@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -603,6 +604,13 @@ def test_search_actual_formats_and_defaults() -> None:
 
 
 def test_original_program_selection_is_explicit_and_does_not_retry_launch(tmp_path: Path) -> None:
+    if os.name == "posix":
+        chromium = tmp_path / "chromium"
+        chromium.touch(mode=0o755)
+        chosen = resolve_launch(BrowserSettings(), environ={"PATH": str(tmp_path)})
+        assert chosen.executable_path == str(chromium)
+        assert resolve_launch(BrowserSettings(), environ={}).kind == "bundled-chromium"
+        return
     edge = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
     edge.parent.mkdir(parents=True)
     edge.write_bytes(b"offline program marker")

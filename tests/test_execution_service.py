@@ -37,7 +37,7 @@ from purrcept_engine.domain.execution.providers import (
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.execution.protocol import FrameChannel
 from purrcept_engine.infrastructure.execution.service import ExecutionService
-from purrcept_engine.infrastructure.processes.windows import WindowsProcess
+from purrcept_engine.infrastructure.processes import ManagedProcess
 from purrcept_engine.infrastructure.sqlite.store import Store
 from purrcept_engine.values import JsonObject
 
@@ -666,19 +666,19 @@ async def test_pipe_close_failure_still_reclaims_job_and_preserves_call_facts(
 ) -> None:
     value = await _rig(tmp_path)
     original_pipe_close = FrameChannel.close
-    original_process_close = WindowsProcess.close
+    original_process_close = ManagedProcess.close
     process_closed = asyncio.Event()
 
     def fail_pipe_close(channel: FrameChannel) -> None:
         original_pipe_close(channel)
         raise OSError("synthetic pipe close failure")
 
-    def observe_process_close(process: WindowsProcess) -> None:
+    def observe_process_close(process: ManagedProcess) -> None:
         original_process_close(process)
         process_closed.set()
 
     monkeypatch.setattr(FrameChannel, "close", fail_pipe_close)
-    monkeypatch.setattr(WindowsProcess, "close", observe_process_close)
+    monkeypatch.setattr(ManagedProcess, "close", observe_process_close)
     try:
         with pytest.raises(BaseExceptionGroup, match="Worker 资源回收失败"):
             await value.service.execute(

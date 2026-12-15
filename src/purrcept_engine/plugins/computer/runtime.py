@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +30,7 @@ from purrcept_engine.plugin_system import (
     MediaReference,
 )
 from purrcept_engine.plugins.computer.command import (
+    DEFAULT_SHELL,
     BackgroundTaskNotification,
     CommandParameters,
     CommandRunner,
@@ -110,7 +112,7 @@ class ComputerRuntime:
     def __init__(
         self,
         instance_id: str,
-        driver_factory: Callable[[], ComputerDriver],
+        driver_factory: Callable[[], ComputerDriver] | None,
         inputs: InputPort,
         evidence: EvidencePort,
         policy: ObservationPolicy,
@@ -165,16 +167,22 @@ class ComputerRuntime:
         if not task.cancelled():
             task.exception()
 
-    def _require_driver(self) -> ComputerDriver:
-        if self._close_task is not None or not self._connection or self._driver is None:
+    def _require_connection(self) -> None:
+        """无桌面时连接本身授予访问资格；已绑定的采集进程掉线仍撤销旧连接。"""
+        if self._close_task is not None or not self._connection:
             raise ComputerError("宿主实体机未连接；请先显式调用me.computer.connect()。")
-        if not self._driver.alive:
+        if self._driver is not None and not self._driver.alive:
             raise ComputerError("宿主电脑采集进程已断开。")
+
+    def _require_driver(self) -> ComputerDriver:
+        self._require_connection()
+        if self._driver is None:
+            raise ComputerError("此电脑未启用桌面采集。")
         return self._driver
 
     async def file_operation(self, parameters: FileParameters, deadline: float) -> CallOutcome:
         """只接管当前连接的文件工作，等待取消时撤销尚未发布的写入。"""
-        self._require_driver()
+        self._require_connection()
         if self._stopping:
             raise HostStateError("电脑已停止接管文件操作。")
         revoked = threading.Event()
@@ -182,7 +190,7 @@ class ComputerRuntime:
 
         async def verify_writer() -> None:
             """驱动还可能自行离线，只有所属事件循环可以查询实际连接。"""
-            self._require_driver()
+            self._require_connection()
 
         def check() -> None:
             """目录扫描只查撤销信号，写入还须在发布前交回事件循环复核连接。"""
@@ -208,7 +216,7 @@ class ComputerRuntime:
         return CallOutcome("confirmed", result)
 
     async def command(self, parameters: CommandParameters, deadline: float) -> CallOutcome:
-        """在已连接电脑上运行脚本，默认 PowerShell，传 shell="wsl" 可在指定 distro 中运行 Bash。
+        """在已连接电脑上运行脚本，由平台决定默认 Shell。
 
         Args:
             parameters: 脚本、工作目录、超时/后台参数和输出预算。
@@ -221,7 +229,7 @@ class ComputerRuntime:
             ComputerError: 电脑尚未连接或已经断开。
             HostStateError: 插件已停止接管新命令。
         """
-        self._require_driver()
+        self._require_connection()
         if self._stopping:
             raise HostStateError("电脑已停止接管新命令。")
         return await self._commands.run(parameters, deadline, connection_id=self._connection)
@@ -337,12 +345,17 @@ class ComputerRuntime:
                 await asyncio.shield(self._disconnect_task)
                 self._disconnect_task = None
             if self._connection is not None:
-                self._require_driver()
+                self._require_connection()
                 return self.snapshot()
             if self._driver is not None:
                 raise HostStateError("上次电脑资源尚未确认释放，不能创建另一驱动。")
             self._generation += 1
             generation = self._generation
+            # 无桌面连接不创建采集进程或采样任务，历史观察偏好不能隐式启用桌面。
+            if self._factory is None:
+                self._connection = uuid4().hex
+                self._error = None
+                return self.snapshot()
             driver = self._factory()
             self._driver = driver
             try:
@@ -396,7 +409,12 @@ class ComputerRuntime:
         await self._own(asyncio.to_thread(save_policy, self._preferences, policy))
         self.policy = policy
         self._generation += 1
-        self._observing = bool(self._connection) and policy.enabled and not self._stopping
+        self._observing = (
+            bool(self._connection)
+            and self._driver is not None
+            and policy.enabled
+            and not self._stopping
+        )
         self._candidate = None
         self._inflight = None
         self._latest = None
@@ -633,6 +651,15 @@ class ComputerRuntime:
         """
         return self._latest
 
+    def _connection_state(self) -> JsonObject:
+        """按安装能力描述宿主，连接状态单独表达当前操作资格。"""
+        return {
+            "connected": bool(self._connection) and (self._driver is None or self._driver.alive),
+            "platform": sys.platform,
+            "shell": DEFAULT_SHELL,
+            "desktop_capture": self._factory is not None,
+        }
+
     def snapshot(self) -> JsonObject:
         """展示真实预览身份、接管/处理等待、后台命令与错误，不带编码像素或解释字段。
 
@@ -644,7 +671,7 @@ class ComputerRuntime:
         frame = self._latest
         background_commands: list[JsonValue] = list(self._commands.snapshot_tasks())
         return {
-            "connected": bool(self._connection) and self._driver is not None and self._driver.alive,
+            **self._connection_state(),
             "connection_id": self._connection,
             "observing": self._observing,
             "generation": self._generation,
@@ -665,7 +692,7 @@ class ComputerRuntime:
         """返回面向主体的精简电脑状态回执，策略配置与代次留在 snapshot。"""
         frame = self._latest
         result: JsonObject = {
-            "connected": bool(self._connection) and self._driver is not None and self._driver.alive,
+            **self._connection_state(),
             "observing": self._observing,
         }
         if frame is not None:
@@ -688,10 +715,9 @@ class ComputerRuntime:
             截图仍由正式输入交付；标题和采集时间只说明最后观察到什么窗口，不
             冒充当前画面或重新采集。完整尺寸、策略和连接代次留在 snapshot。
         """
-        state = self.snapshot()
         frame = self._latest
         result: JsonObject = {
-            "connected": state["connected"],
+            **self._connection_state(),
             "observing": self._observing,
             "last_window_title": None if frame is None else frame.foreground.title,
             "captured_at": None if frame is None else frame.captured_at,

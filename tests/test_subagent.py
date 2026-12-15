@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import tomllib
@@ -503,12 +504,15 @@ async def test_draft_cannot_follow_junction_into_memory(tmp_path: Path) -> None:
     try:
         memory = tmp_path / "notes" / "memory"
         memory.mkdir(exist_ok=True)
-        await asyncio.to_thread(
-            subprocess.run,
-            ["cmd.exe", "/c", "mklink", "/J", str(link), str(memory)],
-            capture_output=True,
-            check=True,
-        )
+        if os.name == "nt":
+            await asyncio.to_thread(
+                subprocess.run,
+                ["cmd.exe", "/c", "mklink", "/J", str(link), str(memory)],
+                capture_output=True,
+                check=True,
+            )
+        else:
+            link.symlink_to(memory, target_is_directory=True)
         command = await host.control_activity("start", definition="subagent.draft", goal="保存草稿")
         _, reply = await backend.next()
         reply.set_result(
@@ -529,5 +533,7 @@ async def test_draft_cannot_follow_junction_into_memory(tmp_path: Path) -> None:
         await _state(host, command.activity_id, "completed")
     finally:
         await host.close()
-        if link.is_junction():
+        if link.is_symlink():
+            link.unlink()
+        elif link.is_junction():
             link.rmdir()

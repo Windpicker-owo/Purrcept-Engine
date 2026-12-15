@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -343,7 +342,7 @@ async def test_real_player_interrupt_releases_blocked_stream_and_allows_next_spe
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         processes.append(process)
         return process
@@ -984,7 +983,7 @@ async def test_production_aligned_stream_decoder_and_player_chain_uses_actual_cl
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     encoded, error = await encoder.communicate(encode_wav(bytes(12800), 32000))
     assert encoder.returncode == 0 and not error
@@ -1028,7 +1027,7 @@ async def test_production_aligned_stream_decoder_and_player_chain_uses_actual_cl
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         processes.append(process)
         return process

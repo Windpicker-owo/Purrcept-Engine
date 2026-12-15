@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-import msvcrt
 import os
 import sys
 from pathlib import Path
 from typing import Protocol
 
 import pytest
+
+if sys.platform != "win32":
+    raise pytest.skip.Exception("Windows Job 原生接口", allow_module_level=True)
+
+import msvcrt
 
 import purrcept_engine.infrastructure.processes.windows as windows
 from purrcept_engine.infrastructure.processes.windows import WindowsProcess

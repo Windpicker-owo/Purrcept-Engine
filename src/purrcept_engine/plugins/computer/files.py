@@ -97,12 +97,16 @@ type FileParameters = ReadFile | WriteFile | EditFile | ListDir | SearchFiles
 def _local_path(base: Path, raw: str) -> Path:
     """拒绝设备名、流和网络路径，避免把特殊句柄当作普通文件打开。"""
     path = Path(raw)
-    if (
-        "\0" in raw
-        or path.drive.startswith("\\")
-        or (path.drive and not path.is_absolute())
-        or any(
-            ":" in part or Path(part).is_reserved() for part in path.parts if part != path.anchor
+    if "\0" in raw or (
+        os.name == "nt"
+        and (
+            path.drive.startswith("\\")
+            or (path.drive and not path.is_absolute())
+            or any(
+                ":" in part or Path(part).is_reserved()
+                for part in path.parts
+                if part != path.anchor
+            )
         )
     ):
         raise ComputerError("请指定普通本机文件或目录，不能使用设备名、数据流或网络路径。")
@@ -245,6 +249,9 @@ def _write(path: Path, params: WriteFile | EditFile, check: Callable[[], None]) 
             with os.fdopen(fd, "wb") as output:
                 output.write(data)
                 output.flush()
+                if expected is not None and os.name == "posix":
+                    # 原子替换会更换 inode，保留普通读写执行位，不继承提权位。
+                    os.fchmod(output.fileno(), path.stat().st_mode & 0o777)
                 os.fsync(output.fileno())
             if expected is not None and _read_bytes(path) != current:
                 raise ComputerError("暂存期间文件版本冲突，请重新读取。")
