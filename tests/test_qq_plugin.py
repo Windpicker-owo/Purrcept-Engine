@@ -611,13 +611,14 @@ async def test_late_file_url_uses_same_protocol_validation(tmp_path: Path) -> No
     socket = Socket()
     connector = Connector((socket,))
     host = EngineHost(
-        config(tmp_path, call_timeout=0.03),
+        config(tmp_path, call_timeout=0.5),
         plugin_factories={"qq-fixture": factory_with_connector(connector)},
     )
     await host.start()
     try:
-        await connector.connected.wait()
-        task = asyncio.create_task(
+        await asyncio.wait_for(connector.connected.wait(), 5)
+        # 故意让请求超时再回包。若慢机在发包前就用完预算，应立即报错而非永久等帧。
+        initial = await asyncio.wait_for(
             host.invoke(
                 "me.phone.qq.file_url",
                 {
@@ -625,10 +626,10 @@ async def test_late_file_url_uses_same_protocol_validation(tmp_path: Path) -> No
                     "target_id": "123",
                     "file_id": "file",
                 },
-            )
+            ),
+            timeout=5,
         )
-        request = await socket.sent.get()
-        initial = await task
+        request = socket.sent.get_nowait()
         assert initial.calls[0].state == "unknown"
         socket.reply(request, {"url": "file:///C:/remote/file.zip"})
         async with asyncio.timeout(3):
@@ -648,21 +649,22 @@ async def test_late_echo_appends_real_call_version_without_rewriting_action(tmp_
     socket = Socket()
     connector = Connector((socket,))
     host = EngineHost(
-        config(tmp_path, call_timeout=0.03),
+        config(tmp_path, call_timeout=0.5),
         plugin_factories={"qq-fixture": factory_with_connector(connector)},
     )
     await host.start()
-    await connector.connected.wait()
     try:
-        task = asyncio.create_task(
+        await asyncio.wait_for(connector.connected.wait(), 5)
+        # 故意让请求超时再回包。若慢机在发包前就用完预算，应立即报错而非永久等帧。
+        initial = await asyncio.wait_for(
             host.invoke(
                 "me.phone.qq.send",
                 {"chat": "private", "target_id": "123", "text": "一次"},
                 input_id="source",
-            )
+            ),
+            timeout=5,
         )
-        request = await socket.sent.get()
-        initial = await task
+        request = socket.sent.get_nowait()
         assert initial.calls[0].state == "unknown"
         socket.reply(request, {"message_id": -22})
         async with asyncio.timeout(5):

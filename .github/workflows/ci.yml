@@ -23,6 +23,11 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
+      - name: 安装音频插件与调音室测试依赖
+        run: |
+          choco install ffmpeg -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command ffmpeg, ffplay -ErrorAction Stop
       - run: npm ci --prefix frontend
       - run: npm run typecheck --prefix frontend
       - run: npm test --prefix frontend
