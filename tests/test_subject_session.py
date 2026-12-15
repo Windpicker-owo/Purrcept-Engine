@@ -679,7 +679,8 @@ async def test_directory_tool_roundtrips_capacity_and_size(
         )
         last_messages = messages
         text = encode_json(messages[-1]).decode()
-        assert "synthetic-skill" in text and "notes_truncated" in text
+        assert "synthetic-skill" not in text and "notes_truncated" not in text
+        assert encode_json(messages).decode().count("synthetic-skill") == 1
         assert ("合成/31.md" in text) is not enabled
         if enabled:
             obs = observations(request.messages)

@@ -30,7 +30,6 @@ from purrcept_engine.domain.context.bookmarks import (
     add_pinned_quote,
     decode_bookmarks,
     encode_bookmarks,
-    extract_doc_anchors_from_messages,
     mark_recovered,
     record_doc_anchor,
 )
@@ -48,7 +47,7 @@ from purrcept_engine.domain.context.home_note import (
     decode_home_snapshot,
     encode_home_snapshot,
 )
-from purrcept_engine.domain.context.notes_index import NotesIndexHistory, external_input
+from purrcept_engine.domain.context.observations import ObservationHistory, external_input
 from purrcept_engine.domain.context.presentation import DynamicReminder, DynamicState
 from purrcept_engine.domain.context.recovery import MaterializeRecovery as MaterializeRecovery
 from purrcept_engine.domain.context.recovery import TurnMemory
@@ -203,8 +202,6 @@ class PreparedGenerationBackend:
                 current,
                 model=model,
                 capacity=self.capacity,
-                host_state=self.reminder.state.host_payload,
-                reminder_key=self.reminder.source_id,
                 history_media=self.history_media,
                 history_tools=self.history_tools,
             )
@@ -513,17 +510,17 @@ class ContinuousSession:
                     not bookmarks.microcompact_used and previous.version == preview_version
                 ),
             )
-            index = (
-                NotesIndexHistory(dynamic.notes_index_instance, restored)
-                if self.scope == "foreground"
-                and dynamic.notes_index_instance is not None
-                and layout.home is None
-                else None
-            )
+            observations = None
+            if dynamic.host_payload is not None:
+                notes_instance = dynamic.notes_index_instance if layout.home is None else None
+                observations = await prepare_off_loop(
+                    lambda: ObservationHistory(restored, notes_instance)
+                )
+                observations.observe_input(prepared_message)
             prepared = PreparedGenerationBackend(
                 wrapped,
                 reminder,
-                refresh=refresh if index is None else None,
+                refresh=refresh if observations is None else None,
                 capacity=capacity,
                 delivery=delivery,
                 history_digest=history_fingerprint(previous.checkpoint_json),
@@ -545,14 +542,14 @@ class ContinuousSession:
                 conversation.restore(restored)
 
             input_poll: _TurnIntakeEffect | None = None
-            if intake is not None or index is not None:
+            if intake is not None or observations is not None:
                 started = turn
                 intake_ledger = ledger
                 generation_backend = wrapped
                 before_request = True
 
                 async def poll() -> tuple[Message, ...]:
-                    """Core 在生成前和回复后各 poll 一次；只有前者可追加目录观察。"""
+                    """Core 在生成前和回复后各 poll 一次；只有前者可追加宿主观察。"""
                     nonlocal before_request
                     request_poll = before_request
                     before_request = not before_request
@@ -568,12 +565,15 @@ class ContinuousSession:
                         if batch is not None:
                             intake_ledger.absorbed.extend(batch.input_ids)
                             generation_backend.extend_inputs(batch.input_ids)
-                            incoming.append(external_input(batch.message))
-                    if request_poll and index is not None:
+                            item = external_input(batch.message)
+                            incoming.append(item)
+                            if observations is not None:
+                                observations.observe_input(item)
+                    if request_poll and observations is not None:
                         state = await refresh(budget)
-                        reminder.state, observation = index.project(state)
-                        if observation is not None:
-                            incoming.append(observation)
+                        statuses = delivery.action_statuses if delivery is not None else ()
+                        reminder.state, additions = observations.project(state, statuses)
+                        incoming.extend(additions)
                     return tuple(incoming)
 
                 input_poll = _TurnIntakeEffect(poll)
@@ -603,20 +603,20 @@ class ContinuousSession:
                     ),
                 ),
             )
-            if index is not None:
-                checkpoint = index.seal(
+            if observations is not None and observations.notes is not None:
+                checkpoint = observations.notes.seal(
                     checkpoint, len(restored.history.messages) if restored else 0
                 )
-            prev_msg_count = len(restored.history.messages) if restored is not None else 0
-            new_turn_messages = checkpoint.history.messages[prev_msg_count:]
             next_bookmarks = mark_recovered(bookmarks) if recovery_applied else bookmarks
             # 与折叠后的检查点共用一次成功提交，失败或抢占不会消耗压缩额度。
             if history_tools.applied:
                 next_bookmarks = next_bookmarks.model_copy(update={"microcompact_used": True})
-            for anchor in extract_doc_anchors_from_messages(
-                new_turn_messages, turn_index=checkpoint.history.turn_index
-            ):
-                next_bookmarks = record_doc_anchor(next_bookmarks, anchor)
+            if delivery is not None:
+                for anchor in delivery.doc_anchors:
+                    updated = anchor.model_copy(
+                        update={"last_used_turn": checkpoint.history.turn_index}
+                    )
+                    next_bookmarks = record_doc_anchor(next_bookmarks, updated)
             if pinned_quotes:
                 for quote in pinned_quotes:
                     next_bookmarks = add_pinned_quote(next_bookmarks, quote)

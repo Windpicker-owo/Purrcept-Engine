@@ -174,7 +174,8 @@ def _material(request: ModelRequest, identity: str) -> JsonObject:
     assert isinstance(calls, list) and len(calls) == 1
     call = calls[0]
     assert isinstance(call, dict)
-    result = call.get("result")
+    assert "result" not in call
+    result = action.get("result")
     assert isinstance(result, dict)
     return result
 

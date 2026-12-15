@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import cast
 
-from purrcept_core.models import Message, MessageRole, TextBlock, ToolResultBlock
 from pydantic import BaseModel, ConfigDict, Field
 
+from purrcept_engine.domain.execution.models import CallRecord
 from purrcept_engine.values import decode_object
 
 MAX_PINNED_QUOTES = 4
@@ -160,41 +159,18 @@ def _extract_anchor_from_notebook_result(
     )
 
 
-def extract_doc_anchors_from_messages(
-    messages: Sequence[Message], *, turn_index: int
-) -> tuple[DocAnchor, ...]:
-    """从本轮工具回执中自动抽取成功读取过的 Notebook 文档范围，无需模型手工登记。"""
+def returned_doc_anchors(calls: tuple[CallRecord, ...]) -> tuple[DocAnchor, ...]:
+    """从确实随 return 交付的笔记读取中提取坐标，提交时再填写所属轮次。"""
     found: list[DocAnchor] = []
-    for message in messages:
-        if message.role is not MessageRole.TOOL or message.name != "play_action":
+    for call in calls:
+        if not call.path.endswith("notebook.read") or call.result_json is None:
             continue
-        for block in message.content:
-            if not isinstance(block, ToolResultBlock) or block.is_error:
-                continue
-            for part in block.content:
-                if not isinstance(part, TextBlock):
-                    continue
-                try:
-                    payload = decode_object(part.text.encode("utf-8"))
-                except ValueError:
-                    continue
-                calls = payload.get("calls")
-                if not isinstance(calls, list):
-                    continue
-                for raw_call in calls:
-                    if not isinstance(raw_call, dict):
-                        continue
-                    call_path = raw_call.get("path")
-                    result = raw_call.get("result")
-                    if (
-                        isinstance(call_path, str)
-                        and call_path.endswith("notebook.read")
-                        and raw_call.get("state") == "confirmed"
-                        and isinstance(result, dict)
-                    ):
-                        anchor = _extract_anchor_from_notebook_result(
-                            dict(result), turn_index=turn_index
-                        )
-                        if anchor is not None:
-                            found.append(anchor)
+        try:
+            payload = decode_object(call.result_json.encode("utf-8"))
+        except ValueError:
+            # 插件返回普通文本或数组时没有可恢复的结构化范围。
+            continue
+        anchor = _extract_anchor_from_notebook_result(dict(payload), turn_index=0)
+        if anchor is not None:
+            found.append(anchor)
     return tuple(found)

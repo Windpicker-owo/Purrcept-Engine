@@ -10,7 +10,11 @@ from purrcept_core.models import ContentBlock, SystemInstruction, TextBlock
 from purrcept_core.models.tools import FunctionTool, ToolContext, ToolResult, ToolSet
 from pydantic import ValidationError
 
-from purrcept_engine.domain.context.bookmarks import MAX_PINNED_QUOTE_CHARS, PinnedQuote
+from purrcept_engine.domain.context.bookmarks import (
+    MAX_PINNED_QUOTE_CHARS,
+    PinnedQuote,
+    returned_doc_anchors,
+)
 from purrcept_engine.domain.context.delivery import (
     ToolDelivery,
     ToolDeliveryGate,
@@ -19,10 +23,8 @@ from purrcept_engine.domain.context.delivery import (
 )
 from purrcept_engine.domain.context.presentation import (
     action_receipt,
-    action_timeline,
     audio_text_view,
     evidence_text_view,
-    summarize_file_call,
 )
 from purrcept_engine.domain.evidence.models import (
     EvidenceInputError,
@@ -33,7 +35,7 @@ from purrcept_engine.domain.evidence.models import (
 from purrcept_engine.domain.evidence.ports import EvidenceStore
 from purrcept_engine.domain.execution.catalog import Catalog
 from purrcept_engine.domain.execution.imports import IMPORT_GUIDE
-from purrcept_engine.domain.execution.models import ActionRecord
+from purrcept_engine.domain.execution.models import ActionRecord, CallRecord
 from purrcept_engine.domain.execution.validation import ActionSourceError
 from purrcept_engine.domain.inputs.models import MediaReference
 from purrcept_engine.domain.subject.prompts import (
@@ -45,7 +47,7 @@ from purrcept_engine.domain.subject.prompts import (
     HUMAN_FEEDBACK_PROMPT,
 )
 from purrcept_engine.serialization import encode
-from purrcept_engine.values import decode_object
+from purrcept_engine.values import JsonValue, decode_object, encode_json
 
 
 def model_input_boundary[**P, R](
@@ -99,6 +101,44 @@ def foreground_instructions(
     )
 
 
+def _returned_calls(action: ActionRecord, result: JsonValue) -> tuple[CallRecord, ...]:
+    """在实际交付的 return 中核对完整结果，支持将多份回执组合为对象或数组。"""
+    if result is None:
+        return ()
+    root = encode_json(result).decode()
+    candidates = {
+        call.result_json
+        for call in action.calls
+        if call.state == "confirmed"
+        and call.result_json is not None
+        and call.result_json not in ("null", root)
+        and call.result_json.startswith(("{", "["))
+        and call.result_json in root
+    }
+    # 字段切片、字符串中提及的 JSON 和相同的标量字段都不能证明完整阅读。
+    # 只对可能匹配的容器做序列化，避免为大型数组中的每一个元素构造副本。
+    visible = {root}
+    pending = [result]
+    while pending and candidates:
+        value = pending.pop()
+        if isinstance(value, dict):
+            children = value.values()
+        elif isinstance(value, list):
+            children = value
+        else:
+            continue
+        for child in children:
+            if isinstance(child, (dict, list)) and child:
+                pending.append(child)
+                encoded = encode_json(child).decode()
+                if encoded in candidates:
+                    visible.add(encoded)
+                    candidates.remove(encoded)
+    return tuple(
+        call for call in action.calls if call.state == "confirmed" and call.result_json in visible
+    )
+
+
 class ForegroundTools:
     """绑定单次前台轮次的行动、证据和计划工具，按宿主配置提供原话钉选。"""
 
@@ -149,9 +189,10 @@ class ForegroundTools:
         直接写顶层 await 和 return，可用局部 def 和 lambda 复用逻辑。dotted_path 是调用路径。
         用 from world import RemoteCapabilityError 和 try/except RemoteCapabilityError as error
         处理单个可选能力的失败，可查看 error.error_type 和 str(error)，然后继续独立步骤。
-        return 返回继续查看的结果，print 只输出调试。禁止反射、直接读写文件、联网和类定义。
-        本机文件优先用目录中的 me.computer 文件能力。读、列目录、搜索的中间回执仅显示摘要，
-        脚本可直接使用完整分段做判断，想查看正文请显式 return 所需内容。
+        只有显式 return 的值会作为结果正文返回。中间结果可在脚本内完整使用，请只返回所需字段。
+        无返回值时只报告执行状态。print 留在原始证据，原生媒体仍随回执交付。
+        需要中间原文时用 read_evidence(id="call:<call_id>:<receipt_revision>")，不要重做行动。
+        本机文件优先使用 me.computer 文件能力。禁止反射、直接读写文件、联网和类定义。
         失败后按回执纠正，不猜测已经完成，也不重放 UNKNOWN。
         """
         return (await self._action_result(action_code)).result
@@ -179,12 +220,12 @@ class ForegroundTools:
                 )
             )
         native = await self._media_blocks(media)
-        receipt = encode(action_receipt(result))
-        timeline = action_timeline(result)
+        receipt = action_receipt(result)
+        returned = _returned_calls(result, receipt.get("result"))
         return ToolDelivery(
             ToolResult(
                 content=(
-                    TextBlock(audio_text_view(receipt)),
+                    TextBlock(audio_text_view(encode(receipt))),
                     *native,
                 )
             ),
@@ -192,17 +233,11 @@ class ForegroundTools:
                 "delivery": "reference_only",
                 "original_content": "not_delivered",
                 "stored_ref": {"id": identity, "version": 1},
-                "action_id": result.action_id,
-                "state": result.state,
-                "timing": timeline,
-                "calls": tuple(
-                    {
-                        "call_id": call.call_id,
-                        "state": call.state,
-                        "receipt_revision": call.receipt_revision,
-                    }
-                    for call in result.calls
-                ),
+                **{
+                    key: value
+                    for key, value in receipt.items()
+                    if key not in ("result", "evidence_ref")
+                },
                 "retry": {
                     "tool": "read_evidence",
                     "id": identity,
@@ -211,12 +246,10 @@ class ForegroundTools:
                 },
             },
             failure_is_error=False,
-            presented_calls=frozenset(
-                call.call_id
-                for call in result.calls
-                if call.state == "confirmed"
-                and call.result_json is not None
-                and not summarize_file_call(result, call)
+            presented_calls=frozenset(call.call_id for call in returned),
+            doc_anchors=returned_doc_anchors(returned),
+            action_statuses=frozenset(
+                (call.call_id, call.receipt_revision, call.state) for call in result.calls
             ),
         )
 

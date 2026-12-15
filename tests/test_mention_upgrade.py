@@ -340,7 +340,13 @@ async def test_private_message_reaches_idle_foreground_without_attention_screeni
         record = await _receive_private(rig)
         assert record.context.minimum_wake
         request = await asyncio.wait_for(rig.generation.arrivals.get(), 10)
-        assert "睡了嘛" in request.messages[-1].text
+        stimulus = next(
+            m
+            for m in request.messages
+            if isinstance(ids := m.metadata.get("evidence"), (list, tuple))
+            and record.input_id in ids
+        )
+        assert "睡了嘛" in stimulus.text
         await _processed(rig.host, record.input_id)
         assert len(rig.generation.requests) == 1 and not rig.decision.requests
         assert rig.socket is not None and rig.socket.sent.empty()

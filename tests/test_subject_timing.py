@@ -237,7 +237,8 @@ async def test_late_stimulus_is_dated_before_previous_reply_and_clock_refreshes(
         action = decode_object(original.text.encode())
         calls = action["calls"]
         assert isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict)
-        finished = calls[0]["finished_at"]
+        assert "finished_at" not in calls[0]
+        finished = action["finished_at"]
         assert isinstance(finished, str)
         receipt_time = datetime.fromisoformat(finished)
         assert second_time < effects[0] <= receipt_time <= _clock(after_action)

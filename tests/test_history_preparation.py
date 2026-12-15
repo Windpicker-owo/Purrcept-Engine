@@ -431,7 +431,7 @@ async def test_history_preview_uses_actual_tool_tail_projection(store: Store) ->
         messages = captured[0]["messages"]
         assert isinstance(messages, list)
         tail = encode(messages[-1])
-        assert body not in tail and "result_delivery" in tail and "full_tool_message" in tail
+        assert body not in tail and "result_delivery" not in tail and "call_id" not in tail
         assert "原文标记：" in encode(messages[:-1])
     finally:
         await preparation.close()

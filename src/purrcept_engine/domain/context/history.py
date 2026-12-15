@@ -69,7 +69,7 @@ from purrcept_engine.domain.context.maintenance import (
     shorten_summary_source,
     summary_message,
 )
-from purrcept_engine.domain.context.notes_index import NotesIndexHistory
+from purrcept_engine.domain.context.observations import ObservationHistory
 from purrcept_engine.domain.context.presentation import (
     DynamicReminder,
     DynamicState,
@@ -347,6 +347,8 @@ def _fold_tool_text(tool_name: str | None, text: str, max_chars: int) -> str | N
     if isinstance(payload, dict):
         # 结构化回执即使仍然较长也不能走纯文本截断，否则下一轮会丢失调用身份和版本。
         if tool_name == "play_action":
+            if payload.get("delivery") == "reference_only":
+                return None
             return _fold_play_action_payload(payload, len(text))
         if tool_name == "read_evidence":
             return _fold_read_evidence_payload(payload, len(text))
@@ -465,7 +467,6 @@ class HistoryToolPruning:
         model: str,
         capacity: CapacityCheck,
         measured_request: ModelRequest | None = None,
-        project_tail: Callable[[ModelRequest], ModelRequest] | None = None,
     ) -> ModelRequest:
         """只接受能显著回收预算的批量折叠，硬超限时由派发前的最终校验兜底。"""
         if self.applied or not self.prunable_messages:
@@ -475,8 +476,7 @@ class HistoryToolPruning:
         # 首请求即使未触发也要冻结选择，避免工具循环中途改写已经派发的前缀。
         proactive = self._allow_proactive
         self._allow_proactive = False
-        # 固定尾部可直接提供计量请求，按历史去重的动态尾部则需为两份布局分别投影。
-        measured = project_tail(request) if project_tail else measured_request or request
+        measured = measured_request or request
         payload = self._payload(measured, model)
         try:
             assessment = capacity(payload)
@@ -502,12 +502,8 @@ class HistoryToolPruning:
         if not emergency:
             # 折叠后用量锚点失配，直接相减会把计量方式的偏差误算成收益。
             # 两份完整材料都用同一算法估算差量，再从原始占用扣除。
-            target = (
-                project_tail(candidate)
-                if project_tail
-                else replace(
-                    measured, messages=(*pruned, *measured.messages[self.prunable_messages :])
-                )
+            target = replace(
+                measured, messages=(*pruned, *measured.messages[self.prunable_messages :])
             )
             original_units = (
                 assessment.estimate.input_units
@@ -991,13 +987,11 @@ class HistoryPreparation:
             candidate: ConversationCheckpoint | None,
             material: MemoryLayout = initial,
         ) -> ModelRequest:
-            tail, observation = (
-                NotesIndexHistory(dynamic.notes_index_instance, candidate).project(dynamic)
-                if session.scope == "foreground"
-                and dynamic.notes_index_instance is not None
-                and material.home is None
-                else (dynamic, None)
-            )
+            # 预览拥有独立的临时基线，摘要候选必须根据保留下来的实际历史重新计算。
+            instance = dynamic.notes_index_instance if material.home is None else None
+            observations = ObservationHistory(candidate, instance)
+            observations.observe_input(message)
+            tail, additions = observations.project(dynamic)
             preview = preview_request(
                 self.backend,
                 self.model,
@@ -1010,16 +1004,14 @@ class HistoryPreparation:
                 max_requests=budget.max_requests,
             )
             preview = DynamicReminder(tail).apply(preview, material.reminders)
-            if observation is not None:
-                preview = replace(preview, messages=(*preview.messages, observation))
+            if additions:
+                preview = replace(preview, messages=(*preview.messages, *additions))
             # 预览折叠会破坏服务端用量锚点，导致低估原始占用并推迟完整摘要。
             # 摘要前后都按未经工具折叠的历史计量，实际派发再决定是否微压缩。
             return ToolDeliveryGate(compiler=self.compiler).prepare(
                 preview,
                 model=self.model,
                 capacity=self.assess,
-                host_state=tail.host_payload,
-                reminder_key=DynamicReminder.source_id,
                 history_media=HistoryMedia(
                     candidate.history.turn_boundaries[-1]
                     if candidate is not None and candidate.history.turn_boundaries

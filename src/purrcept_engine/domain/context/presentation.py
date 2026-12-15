@@ -29,7 +29,7 @@ from purrcept_core.models import (
 from purrcept_engine.domain.context.capacity import ENGINE_STATE_REMINDER_KEY
 from purrcept_engine.domain.context.recovery import TurnMemory
 from purrcept_engine.domain.evidence.models import EvidencePage
-from purrcept_engine.domain.execution.models import ActionRecord, CallRecord
+from purrcept_engine.domain.execution.models import ActionRecord
 from purrcept_engine.serialization import encode, render_field_tree, render_yaml
 from purrcept_engine.values import JsonObject, JsonValue, decode_object
 
@@ -160,19 +160,10 @@ def _utc_iso(timestamp: float | None) -> str | None:
     return None if timestamp is None else datetime.fromtimestamp(timestamp, UTC).isoformat()
 
 
-def summarize_file_call(action: ActionRecord, call: CallRecord) -> bool:
-    """仅精简电脑读操作的中间结果，直接 return 整份回执时保留原有去重语义。"""
-    return (
-        call.target_id.endswith(":computer")
-        and call.path.rpartition(".")[2] in {"read_file", "list_dir", "search_files"}
-        and call.state == "confirmed"
-        and call.result_json is not None
-        and call.result_json != action.result_json
-    )
-
-
 def action_receipt(action: ActionRecord, *, summarize_files: bool = True) -> JsonObject:
-    """构造面向模型的精简行动回执，省去源码回显与重复历史。"""
+    """前台仅展开脚本返回值，子代理没有脚本，仍按调用交付完整结果。"""
+    # 沿用旧接口的显式关闭选项，子代理直接消费单次能力结果。
+    include_call_results = not summarize_files
     calls: list[JsonValue] = []
     for call in action.calls:
         entry: JsonObject = {
@@ -180,20 +171,12 @@ def action_receipt(action: ActionRecord, *, summarize_files: bool = True) -> Jso
             "path": call.path,
             "state": call.state,
             "receipt_revision": call.receipt_revision,
-            "started_at": _utc_iso(call.started_at),
-            "finished_at": _utc_iso(call.finished_at),
         }
-        if call.result_json is not None:
-            value = cast(JsonValue, json.loads(audio_text_view(call.result_json)))
-            if summarize_files and isinstance(value, dict) and summarize_file_call(action, call):
-                # 使用独立标记，让历史回放和当前请求都能区分摘要与完整阅读。
-                entry["summary_only"] = True
-                value = {
-                    key: item
-                    for key, item in value.items()
-                    if key not in ("content", "entries", "matches")
-                }
-            entry["result"] = value
+        if include_call_results or call.state != "confirmed":
+            entry["started_at"] = _utc_iso(call.started_at)
+            entry["finished_at"] = _utc_iso(call.finished_at)
+        if include_call_results and call.result_json is not None:
+            entry["result"] = cast(JsonValue, json.loads(audio_text_view(call.result_json)))
         if call.error_type is not None:
             entry["error_type"] = call.error_type
         if call.error is not None:
@@ -207,14 +190,15 @@ def action_receipt(action: ActionRecord, *, summarize_files: bool = True) -> Jso
         "evidence_ref": f"action_result:{action.action_id}",
         "calls": calls,
     }
-    if action.output:
+    if include_call_results and action.output:
         receipt["output"] = action.output
     if action.result_json is not None and action.result_json != "null":
-        for call in action.calls:
-            if call.state == "confirmed" and call.result_json == action.result_json:
-                receipt["result_equals_call"] = call.call_id
-                break
-        else:
+        if include_call_results:
+            for call in action.calls:
+                if call.state == "confirmed" and call.result_json == action.result_json:
+                    receipt["result_equals_call"] = call.call_id
+                    break
+        if "result_equals_call" not in receipt:
             receipt["result"] = cast(JsonValue, json.loads(audio_text_view(action.result_json)))
     if action.error is not None:
         receipt["error"] = action.error
@@ -328,23 +312,21 @@ def render_host_state(payload: JsonObject) -> str:
     budget = payload.get("budget", {})
     if not isinstance(budget, dict):
         raise TypeError("宿主预算材料必须是对象。")
-    return render_material(
-        "宿主当前状态（全部未决工作；设备状态是观察事实，不是行动许可）",
-        {
-            "request_time": payload.get("request_time", {}),
-            "work": current,
-            "capabilities": payload.get("request_materials", {}),
-            "budget": {
-                key: budget[key]
-                for key in (
-                    "used_requests",
-                    "max_requests",
-                    "remaining_seconds_at_assembly",
-                )
-                if key in budget
-            },
-        },
-    )
+    fields: JsonObject = {}
+    request_time = payload.get("request_time")
+    if request_time:
+        fields["request_time"] = request_time
+    if current:
+        fields["work"] = current
+    if materials := payload.get("request_materials"):
+        fields["capabilities"] = materials
+    if budget:
+        fields["budget"] = {
+            key: budget[key]
+            for key in ("used_requests", "max_requests", "remaining_seconds_at_assembly")
+            if key in budget
+        }
+    return render_material("宿主当前状态", fields)
 
 
 @dataclass(frozen=True, slots=True)

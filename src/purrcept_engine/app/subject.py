@@ -250,10 +250,6 @@ async def build_subject(
                 "material_kind": "engine_committed_state",
                 "request_time": {
                     "current_time": now.isoformat(),
-                    "unix_seconds": now.timestamp(),
-                    "meaning": "本次逻辑模型请求组装时的宿主时间，含本地时区偏移；"
-                    "不是模型完成或外部效果发生时刻。同一请求重试保留此时间。"
-                    "后续刺激留到下一批，历史消息位置不保证实际发生顺序。",
                 },
                 "work": work,
                 "request_materials": materials,
@@ -351,12 +347,12 @@ async def build_subject(
         bookmarks: SessionBookmarks,
         latest_work: JsonObject | None,
     ) -> SystemReminder | None:
+        # 未决调用由 ObservationHistory 对照实际历史补齐，恢复提醒只负责引用。
         return await materialize_compaction_recovery(
             checkpoint=checkpoint,
             bookmarks=bookmarks,
             read_segment=read_segment_fn,
             read_doc=read_document_fn,
-            latest_work=latest_work,
         )
 
     async def _reply_ctx(source: InputSource, exclude: frozenset[str]) -> tuple[InputRecord, ...]:

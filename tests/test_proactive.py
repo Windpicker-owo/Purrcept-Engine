@@ -342,8 +342,14 @@ async def test_foreground_timeout_wakes_during_attention_and_late_result_is_stal
         admitted = await host.submit(_input("held-by-attention", minimum=False))
         await asyncio.wait_for(attention.requests.get(), 5)
         request = await asyncio.wait_for(model.requests.get(), 1)
-        assert admitted.input_id in request.messages[-1].text
-        assert "主脑空闲" in request.messages[-1].text
+        stimulus = next(
+            m
+            for m in request.messages
+            if isinstance(ids := m.metadata.get("evidence"), (list, tuple))
+            and admitted.input_id in ids
+        )
+        assert admitted.input_id in stimulus.text
+        assert "主脑空闲" in stimulus.text
         attention_release.set()
         await asyncio.sleep(0.45)
         assert model.requests.empty() and _idle_count(tmp_path) == 1

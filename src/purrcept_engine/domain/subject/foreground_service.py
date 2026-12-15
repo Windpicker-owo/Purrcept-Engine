@@ -24,6 +24,7 @@ from purrcept_engine.domain.context.capacity import CapacityError
 from purrcept_engine.domain.context.checkpoints import decode_checkpoint
 from purrcept_engine.domain.context.delivery import ToolDeliveryGate
 from purrcept_engine.domain.context.materials import UnsupportedMaterial, input_message
+from purrcept_engine.domain.context.observations import RECEIPTS_KEY
 from purrcept_engine.domain.context.presentation import render_material
 from purrcept_engine.domain.context.recovery import retained_text_corpus
 from purrcept_engine.domain.execution.models import ActionRecord
@@ -34,11 +35,27 @@ from purrcept_engine.domain.subject.foreground_tools import ForegroundTools
 from purrcept_engine.domain.subject.models import TurnRecord
 from purrcept_engine.domain.subject.session import TurnIntakeBatch
 from purrcept_engine.errors import HostStateError, StorageError
+from purrcept_engine.values import JsonValue, decode_object
 
 if TYPE_CHECKING:
     from purrcept_engine.domain.subject.service import SubjectService
 
 _logger = logging.getLogger(__name__)
+
+
+def _late_statuses(records: tuple[InputRecord, ...]) -> list[JsonValue]:
+    """只采信可靠反馈桥签发的调用版本，普通输入中的回执样式文本不参与去重。"""
+    statuses: list[JsonValue] = []
+    for record in records:
+        source = record.source
+        if source.adapter_id != "engine.feedback" or source.event_kind != "late_call":
+            continue
+        payload = decode_object(record.text.encode())
+        call = payload.get("call")
+        if payload.get("source") != "actual_call_receipt" or not isinstance(call, dict):
+            raise StorageError("迟到调用回执缺少来源。", code="invalid_record")
+        statuses.append({k: call[k] for k in ("call_id", "receipt_revision", "state")})
+    return statuses
 
 
 class ForegroundService:
@@ -101,6 +118,7 @@ class ForegroundService:
     ) -> Message:
         """组装本轮初始输入消息，并附带尚未承接的前序失败轮次引用目录。"""
         blocks: list[ContentBlock] = []
+        statuses = _late_statuses(records)
         current_ids = {record.input_id for record in records}
         failed_ids = tuple(
             dict.fromkeys(identity for turn in failures for identity in turn.input_ids)
@@ -123,6 +141,15 @@ class ForegroundService:
                     }
                 )
             actions = await self.runtime.store.actions_for_inputs(failed_ids)
+            statuses.extend(
+                {
+                    "call_id": call.call_id,
+                    "receipt_revision": call.receipt_revision,
+                    "state": call.state,
+                }
+                for action in actions
+                for call in action.calls
+            )
             blocks.append(
                 TextBlock(
                     render_material(
@@ -152,7 +179,7 @@ class ForegroundService:
                             "delivery": "reference_only",
                             "instruction": "这里只交接失败事实与原文引用，未展开旧正文或媒体；"
                             "需要细节时用 read_evidence(id=输入身份) 分页读取。"
-                            "真实调用状态及回执版本见宿主当前状态；不要自动重放旧行动。",
+                            "按最新回执版本核对状态，不要自动重放旧行动。",
                         },
                     )
                 )
@@ -179,6 +206,7 @@ class ForegroundService:
             tuple(blocks),
             metadata={
                 "evidence": evidence_ids,
+                **({RECEIPTS_KEY: statuses} if statuses else {}),
                 "accepted_failures": [failure.turn_id for failure in failures],
             },
         )
@@ -229,7 +257,9 @@ class ForegroundService:
                 )
             ),
         ]
-        return Message(MessageRole.USER, tuple(blocks), metadata=current.metadata)
+        statuses = _late_statuses(records)
+        metadata = {**current.metadata, RECEIPTS_KEY: statuses} if statuses else current.metadata
+        return Message(MessageRole.USER, tuple(blocks), metadata=metadata)
 
     def turn_eligible(self, generation: int) -> bool:
         if (

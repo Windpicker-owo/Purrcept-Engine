@@ -33,7 +33,7 @@ from purrcept_core.models import (
 from purrcept_core.models.tools import ToolResult
 
 from purrcept_engine.app.config import RetrySettings
-from purrcept_engine.domain.context.bookmarks import PinnedQuote
+from purrcept_engine.domain.context.bookmarks import PinnedQuote, decode_bookmarks
 from purrcept_engine.domain.context.capacity import (
     CapacityError,
     GenerationCapacity,
@@ -154,7 +154,11 @@ class Ports:
                 error=None,
             )
         await self.store.finish_action(
-            "actual-action", state="completed", result_json="null", output="", error=None
+            "actual-action",
+            state="completed",
+            result_json=encode({"content": "X" * 60_000}) if source == "return large" else "null",
+            output="仅留作诊断",
+            error=None,
         )
         result = await self.store.get_action("actual-action")
         assert result is not None
@@ -409,42 +413,48 @@ def png_pixels(size: int) -> bytes:
     return buffer.getvalue()
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 async def test_action_capacity_receipt_preserves_each_actual_effect_and_saved_original(
     store: Store,
+    explicit: bool,
 ) -> None:
     gate = ToolDeliveryGate(compiler=compile_materials)
     ports = Ports(store)
     tools = foreground(store, gate, ports)
+    source_code = "return large" if explicit else "return None"
     result, _ = await run(
         store,
         tools.tools,
         gate,
-        ((ToolCallBlock("action", "play_action", arguments={"action_code": "return 1"}),), "结束"),
+        ((ToolCallBlock("action", "play_action", arguments={"action_code": source_code}),), "结束"),
     )
     block = delivered(result)[0]
     assert not block.is_error
     receipt = payload(block)
     assert receipt["state"] == "completed"
-    assert receipt["calls"] == [
-        {"call_id": "actual-call-0", "state": "confirmed", "receipt_revision": 1},
-        {"call_id": "actual-call-1", "state": "unknown", "receipt_revision": 1},
+    calls = [obj(call) for call in items(receipt["calls"])]
+    assert [(c["call_id"], c["state"], c["receipt_revision"]) for c in calls] == [
+        ("actual-call-0", "confirmed", 1),
+        ("actual-call-1", "unknown", 1),
     ]
-    assert obj(receipt["capacity"])["code"] == "over_capacity" and ports.actions == 1
+    assert all("result" not in call for call in calls)
+    assert "output" not in receipt and "result" not in receipt
+    assert ports.actions == 1 and not gate.presented_call_ids
+    if explicit:
+        assert obj(receipt["capacity"])["code"] == "over_capacity"
+    else:
+        assert "capacity" not in receipt
     original = await store.evidence.get_evidence("action_result:actual-action")
     action = await store.get_action("actual-action")
     assert action is not None and original is not None and original.text == encode(action)
-    assert action.source == "return 1" and action.calls[1].state == "unknown"
+    assert action.source == source_code and action.calls[1].state == "unknown"
     assert action.finished_at is not None
-    timing = obj(receipt["timing"])
-    assert timing["finished_at"] == datetime.fromtimestamp(action.finished_at, UTC).isoformat()
-    times = timing["calls"]
-    assert isinstance(times, list) and len(times) == 2
-    for actual, projected in zip(action.calls, times, strict=True):
-        assert actual.finished_at is not None
-        assert (
-            obj(projected)["finished_at"]
-            == datetime.fromtimestamp(actual.finished_at, UTC).isoformat()
-        )
+    assert "仅留作诊断" in original.text and "X" * 60_000 in original.text
+    assert receipt["finished_at"] == datetime.fromtimestamp(action.finished_at, UTC).isoformat()
+    assert "finished_at" not in calls[0]
+    unknown = action.calls[1]
+    assert unknown.finished_at is not None
+    assert calls[1]["finished_at"] == datetime.fromtimestamp(unknown.finished_at, UTC).isoformat()
 
 
 async def test_internal_media_failure_is_not_a_correctable_capacity_receipt(store: Store) -> None:
@@ -657,6 +667,18 @@ def tail_text(sdk: JsonObject) -> str:
     return last["content"]
 
 
+def observed_calls(sdk: JsonObject) -> list[JsonObject]:
+    """只统计宿主追加的调用观察，排除历史工具正文和临时提醒。"""
+    calls: list[JsonObject] = []
+    for entry in items(sdk["messages"]):
+        message = obj(entry)
+        text = message.get("content")
+        if message["role"] == "user" and isinstance(text, str) and text.startswith("宿主观察（"):
+            update = decode_object(text.split("\n", 1)[1].encode())
+            calls.extend(obj(call) for call in items(update.get("calls", [])))
+    return calls
+
+
 async def test_tail_folds_large_arguments_only_with_a_receipt(store: Store) -> None:
     """同一输入受未知调用保护时，大参数只留引用，仍可按回执取回原文。"""
     now = datetime.now(UTC)
@@ -706,14 +728,15 @@ async def test_tail_folds_large_arguments_only_with_a_receipt(store: Store) -> N
         refresh_state=lambda budget: actual_work_state(store, budget),
     )
     tail = tail_text(transport.payloads[0])
-    assert limit in tail and inflight in tail
-    assert "喵" * 20 not in tail and "abcd" * 20 not in tail
-    assert tail.count('"arguments_omitted_bytes"') == 2
-    assert '"arguments_omitted_bytes": 1025' in tail
-    assert '"state": > unknown' in tail and '"state": > started' in tail
+    assert "batch:" not in tail
+    calls = observed_calls(transport.payloads[0])
+    assert [call["call_id"] for call in calls] == ["batch:1", "batch:3"]
+    assert calls[1]["arguments_json"] == inflight
+    assert "arguments_json" not in calls[0]
+    assert calls[0]["state"] == "unknown" and calls[1]["state"] == "started"
     assert gate.presented_call_ids == frozenset()
     for ref, expected in (("call:batch:1:1", over), ("call:batch:2:1", large)):
-        assert ref in tail
+        assert (ref in [c.get("ref") for c in calls]) == (expected == over)
         receipt = await store.evidence.get_evidence(ref)
         assert receipt is not None
         assert obj(decode_object(receipt.text.encode())["call"])["arguments_json"] == expected
@@ -752,9 +775,10 @@ async def test_failed_action_result_is_referenced_without_installed_tool_history
     )
     tail = tail_text(transport.payloads[0])
     assert '"result_json"' not in tail
-    assert tail.count('"mode": > reference_only') == 3
-    assert tail.count('"details_presented": false') == 3
-    assert '"state": > unknown' in tail and '"receipt_revision": 1' in tail
+    assert "unknown-send" not in tail
+    missing = observed_calls(transport.payloads[0])
+    assert len(missing) == 1 and missing[0]["state"] == "unknown"
+    assert missing[0]["ref"] == "call:unknown-send:1"
     assert "platform-confirmed-42" not in encode(transport.payloads[0])
     assert "L" * 60_000 not in encode(transport.payloads[0])
     assert gate.presented_call_ids == frozenset()
@@ -828,23 +852,17 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
         refresh_state=current,
     )
     call_material = tail_text(transport.payloads[1])
-    assert call_material.count('"state": > confirmed') == 2
-    assert call_material.count('"state": > unknown') == 1
-    assert (
-        call_material.index('"call_id": > long-read')
-        < call_material.index('"call_id": > platform-send')
-        < call_material.index('"call_id": > unknown-send')
-    )
-    assert '"result_json"' not in call_material
-    for call_id in ("long-read", "platform-send", "unknown-send"):
-        assert call_material.count(f'"id": > call:{call_id}:1') == 2
-    expected_mode = "full_tool_message" if full_delivery else "reference_only"
-    assert call_material.count(f'"mode": > {expected_mode}') == 3
-    assert '"arguments_json": > {"target_id":"qq-scope","text":"实际发送内容"}' in call_material
-    assert '"target_id": > platform-instance' in call_material
+    assert "unknown-send" not in call_material and "platform-send" not in call_material
+    assert not observed_calls(transport.payloads[1])
+    receipt = payload(delivered(result)[0])
+    calls = [obj(item) for item in items(receipt["calls"])]
+    assert [c["call_id"] for c in calls] == ["long-read", "platform-send", "unknown-send"]
+    assert calls[2]["state"] == "unknown" and calls[2]["receipt_revision"] == 1
+    assert all("result" not in call for call in calls)
+    assert gate.presented_call_ids == ({"long-read"} if full_delivery else set())
     transmitted = encode(transport.payloads[1]["messages"])
     assert transmitted.count("L" * 60_000) == (1 if full_delivery else 0)
-    assert ("platform-confirmed-42" in transmitted) is full_delivery
+    assert "platform-confirmed-42" not in transmitted
     original = await store.evidence.get_evidence("action_result:work-action")
     assert original is not None
     page = await store.evidence.read_evidence(original.evidence_id, max_chars=len(original.text))
@@ -852,15 +870,12 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
     if not full_delivery:
         instruction = obj(payload(delivered(result)[0])["retry"])["instruction"]
         assert isinstance(instruction, str) and "平台详细字段尚未交付" in instruction
-        assert call_material.count('"details_presented": false') == 3
+        assert "result" not in receipt
     else:
-        receipt = payload(delivered(result)[0])
         assert receipt["type"] == "ActionReceipt"
-        assert receipt["result_equals_call"] == "long-read" and "result" not in receipt
+        assert obj(receipt["result"])["content"] == "L" * 60_000
         assert "source" not in receipt and "catalog_version" not in receipt
-        second_call = obj(items(receipt["calls"])[1])
-        assert "history" not in second_call and "arguments_json" not in second_call
-        assert obj(second_call["result"])["message_id"] == "platform-confirmed-42"
+        assert "history" not in calls[1] and "arguments_json" not in calls[1]
 
     resumed_gate = ToolDeliveryGate(compiler=compile_materials)
     resumed_tools = foreground(store, resumed_gate)
@@ -875,7 +890,7 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
     )
     resumed_calls = tail_text(resumed_transport.payloads[0])
     assert '"result_json"' not in resumed_calls
-    assert resumed_calls.count(f'"mode": > {expected_mode}') == 3
+    assert "unknown-send" not in resumed_calls and not observed_calls(resumed_transport.payloads[0])
 
     late_result = await store.record_call_result(
         "unknown-send",
@@ -895,16 +910,15 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
         window=200_000 if full_delivery else 8_000,
         refresh_state=current,
     )
-    late_calls = tail_text(late_transport.payloads[0])
-    assert '"call_id": > unknown-send' in late_calls
-    assert late_calls.count('"state": > confirmed') == 3
-    assert '"receipt_revision": 2' in late_calls
-    assert '"result_json"' not in late_calls
-    assert '"id": > call:unknown-send:2' in late_calls
-    assert late_calls.count('"result_delivery":') == 3
+    assert "unknown-send" not in tail_text(late_transport.payloads[0])
+    updates = observed_calls(late_transport.payloads[0])
+    assert len(updates) == 1
+    late = updates[0]
+    assert late["state"] == "confirmed" and late["receipt_revision"] == 2
+    assert "result_json" not in late and late["ref"] == "call:unknown-send:2"
     assert ports.actions == 1
     assert late_result.finished_at is not None
-    assert datetime.fromtimestamp(late_result.finished_at, UTC).isoformat() in late_calls
+    assert datetime.fromtimestamp(late_result.finished_at, UTC).isoformat() == late["finished_at"]
 
     if not full_delivery:
         # 真实 bridge 之后才有最新调用原文；旧 action_result 仍固定在未知版。
@@ -928,14 +942,10 @@ async def test_current_tail_does_not_duplicate_or_bypass_frozen_action_delivery(
             turn_id="work-receipt",
             refresh_state=current,
         )
-        before = tail_text(receipt_transport.payloads[0])
-        after = tail_text(receipt_transport.payloads[1])
-        assert '"result_json"' not in before and '"id": > call:unknown-send:2' in before
-        assert before.count('"details_presented": false') == 3
-        assert '"result_json"' not in after and '"receipt_revision": 2' in after
-        assert '"id": > call:unknown-send:2' in after and '"version": 1' in after
-        assert after.count('"mode": > full_tool_message') == 1
-        assert after.count('"mode": > reference_only') == 2
+        for sdk in receipt_transport.payloads:
+            assert "unknown-send" not in tail_text(sdk)
+            assert observed_calls(sdk) == [late]
+        assert receipt_gate.presented_call_ids == {"unknown-send"}
         assert "platform-late-99" in encode(receipt_transport.payloads[1]["messages"])
 
 
@@ -1061,15 +1071,61 @@ async def test_file_intermediates_preserve_evidence_and_explicit_return(
     assert "private-snippet" not in transmitted and "private-entry" not in transmitted
     assert transmitted.count("unique-file-content") == int(return_read)
     assert gate.presented_call_ids == ({"read_file"} if return_read else set())
-    assert tail_text(transport.payloads[1]).count('"details_presented": false') == 3 - int(
-        return_read
-    )
-    if return_read:
-        assert receipt["result_equals_call"] == "read_file"
-    else:
-        assert receipt["result"] == {"found": True}
+    assert not observed_calls(transport.payloads[1])
+    assert "read_file" not in tail_text(transport.payloads[1])
+    assert receipt["result"] == (records["read_file"] if return_read else {"found": True})
     original = await store.evidence.get_evidence("action_result:files")
     assert original and "unique-file-content" in original.text and "private-entry" in original.text
     assert "private-snippet" in original.text
     description = encode(transport.payloads[0]["tools"])
     assert "urllib.parse" in description and "gather" in description and "tomllib" in description
+
+
+@pytest.mark.parametrize("mode", ["nested", "partial", "fallback"])
+async def test_notebook_anchor_requires_actual_delivery(store: Store, mode: str) -> None:
+    """嵌套返回完整笔记时记录锚点，局部字段与容量回退均不登记。"""
+    document = {
+        "path": "journal.md",
+        "version": "v1",
+        "range": {"start": 0, "end": 3},
+        "slice_ref": "slice:doc",
+        "content": "正文",
+    }
+    if mode == "fallback":
+        document["content"] = "x" * 60_000
+
+    class NotebookPorts(Ports):
+        async def play_action(self, source: str) -> ActionRecord:
+            """保存真实调用与脚本选择的最终结果。"""
+            await store.begin_action("book", catalog_version="cat", source=source)
+            await store.begin_call(
+                "note",
+                action_id="book",
+                sequence=0,
+                path="me.notebook.read",
+                target_id="me:notebook",
+                arguments_json="{}",
+            )
+            await store.mark_call_started("note")
+            await store.record_call_result(
+                "note", state="confirmed", result_json=encode(document), error_type=None, error=None
+            )
+            chosen = {"path": document["path"]} if mode == "partial" else {"pages": [document]}
+            await store.finish_action(
+                "book", state="completed", result_json=encode(chosen), output="", error=None
+            )
+            action = await store.get_action("book")
+            assert action
+            return action
+
+    gate = ToolDeliveryGate(compiler=compile_materials)
+    result, _ = await run(
+        store,
+        foreground(store, gate, NotebookPorts(store)).tools,
+        gate,
+        ((ToolCallBlock("book", "play_action", arguments={"action_code": "read"}),), "完成"),
+    )
+    assert gate.presented_call_ids == ({"note"} if mode == "nested" else set())
+    anchors = decode_bookmarks(result.session.bookmarks_json).doc_anchors
+    assert [a.slice_ref for a in anchors] == (["slice:doc"] if mode == "nested" else [])
+    assert ("capacity" in payload(delivered(result)[0])) == (mode == "fallback")
