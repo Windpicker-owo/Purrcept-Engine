@@ -190,6 +190,7 @@ async def test_shadow_decision_does_not_block_foreground(
         "api_key": "synthetic",
     }
     raw["subject"]["attention"] = "attention"
+    raw["context"]["recall_mode"] = "shadow"
     raw["plugins"] = [
         {
             "instance_id": "notes",

@@ -22,7 +22,7 @@ uv run --no-sync purrcept-engine doctor
 ```powershell
 uv build --no-sources
 uv venv --python 3.12 build/install-smoke
-uv pip install --python build/install-smoke/Scripts/python.exe "dist/purrcept_engine-0.1.0-py3-none-any.whl[all]"
+uv pip install --python build/install-smoke/Scripts/python.exe "dist/purrcept_engine-0.1.1-py3-none-any.whl[all]"
 uv pip check --python build/install-smoke/Scripts/python.exe
 $env:LITELLM_LOCAL_MODEL_COST_MAP = "True"
 build/install-smoke/Scripts/python.exe -I -X utf8 scripts/verify_installation.py

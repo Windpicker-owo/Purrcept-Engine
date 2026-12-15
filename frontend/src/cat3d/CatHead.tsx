@@ -131,10 +131,10 @@
       };
 
       const paintFrame = (frame: CatRenderFrame): void => {
-        if (rootGRef.current) {
-          rootGRef.current.setAttribute("transform", `translate(${frame.tx.toFixed(2)} ${frame.ty.toFixed(2)})`);
-        }
+        const transform = `translate(${frame.tx.toFixed(2)} ${frame.ty.toFixed(2)})`;
+        rootGRef.current?.setAttribute("transform", transform);
         if (cutoutRef.current) {
+          cutoutRef.current.setAttribute("transform", transform);
           cutoutRef.current.setAttribute("d", frame.silPath);
           cutoutRef.current.setAttribute("stroke-width", frame.cutoutWidth.toFixed(1));
           cutoutRef.current.style.display = frame.cutoutWidth > 0.5 ? "" : "none";
@@ -387,10 +387,13 @@
             }
           }}
         >
+          {/* 底色描边只隔开页面文字。背面的体素仅由猫头实体遮挡。 */}
+          <svg className="ed-cat-svg ed-cat-cutout" viewBox="0 0 300 300" aria-hidden="true">
+            <path ref={cutoutRef} fill={cutoutColor} stroke={cutoutColor} strokeLinejoin="round" strokeLinecap="round" style={{ display: "none" }} />
+          </svg>
           <canvas ref={backCanvasRef} className="ed-cat-fx ed-cat-fx-back" aria-hidden="true" />
           <svg className="ed-cat-svg" viewBox="0 0 300 300" aria-hidden="true">
             <g ref={rootGRef}>
-              <path ref={cutoutRef} fill={cutoutColor} stroke={cutoutColor} strokeLinejoin="round" strokeLinecap="round" style={{ display: "none" }} />
               <path ref={bodyRef} fill="var(--ed-cat-fill)" />
               <ellipse ref={blush0Ref} rx="12.5" ry="6.2" fill="var(--ed-blush)" style={{ display: "none" }} />
               <ellipse ref={blush1Ref} rx="12.5" ry="6.2" fill="var(--ed-blush)" style={{ display: "none" }} />

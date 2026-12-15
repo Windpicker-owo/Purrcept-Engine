@@ -993,6 +993,7 @@ async def test_host_worker_action_and_next_foreground_share_only_notebook_files(
             "models": {"main": declaration, "organize": declaration},
             "subject": {
                 "foreground": "main",
+                "attention_batch_seconds": 0.0,
             },
             "plugins": [
                 {

@@ -64,7 +64,10 @@ const syntheticConfig = {
     foreground: 'main',
     attention: '',
     proactive_thinking: false,
-    proactive_idle_seconds: 300,
+    proactive_idle_seconds: 600,
+    attention_batch_seconds: 10, attention_batch_size: 20, observe_inbox_per_source_limit: 20,
+    foreground_turn: { max_requests: 24, total_seconds: 1200 },
+    foreground_retry: { attempts: 2, attempt_seconds: 240, total_seconds: 420 },
     character: { name: '小咕', one_line: '测试伙伴', persona: '', relationship: '', speech_style: '', notes: '' },
   },
   storage: {
@@ -290,6 +293,11 @@ try {
   firstSnapshot.resolve();
   await page.locator('.agent-state').filter({ hasText: '需要你看一下' }).waitFor();
   assert.equal(await page.locator('.page-rail a').count(), 6);
+  // 底色描边只遮住页面内容，前后两层体素仍应分别位于猫脸两侧。
+  const layers = await page.locator('.ed-cat-wrap').evaluate((wrap) =>
+    ['.ed-cat-cutout', '.ed-cat-fx-back', '.ed-cat-svg:not(.ed-cat-cutout)', '.ed-cat-fx-front']
+      .map((selector) => Number(getComputedStyle(wrap.querySelector(selector)).zIndex)));
+  assert.ok(layers.every((z, i) => i === 0 || z > layers[i - 1]), '猫头描边、后层特效、猫脸和前层特效的遮挡顺序错误');
   await page.getByRole('button', { name: '切换明暗' }).click();
   await page.locator('body.night').waitFor();
   await page.getByRole('button', { name: '切换明暗' }).click();
@@ -365,6 +373,21 @@ try {
   await page.locator('#ed-attention').waitFor();
   assert.deepEqual(await page.locator('#ed-attention option').allTextContents(), ['不单独启用', 'fast']);
   assert.deepEqual(await page.locator('#ed-foreground option').allTextContents(), ['main']);
+  await page.getByRole('button', { name: '编辑消息与轮次' }).click();
+  assert.equal(await page.getByLabel('合批等待（秒）').inputValue(), '10');
+  assert.equal(await page.getByLabel('每轮最多模型请求数').inputValue(), '24');
+  await page.screenshot({ path: output + '/schedule-1440.png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: output + '/schedule-390.png' });
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.setViewportSize({ width: 1440, height: 960 });
+  for (const [name, input, value] of [['main', '#ed-m-output', '4096'], ['fast', '#ed-m-input', '12000']]) {
+    await page.locator('.set-row').filter({ has: page.getByText(name, { exact: true }) })
+      .getByRole('button', { name: '编辑', exact: true }).click();
+    assert.equal(await page.locator(input).inputValue(), value);
+    assert.equal(await page.locator('#ed-m-ctx').count(), name === 'main' ? 1 : 0);
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+  }
   const proactive = page.getByRole('switch', { name: '主动思考' });
   await proactive.click();
   await page.locator('[aria-label="主动思考"][aria-checked="true"]').waitFor();

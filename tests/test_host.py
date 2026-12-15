@@ -348,6 +348,7 @@ async def test_starting_plugin_can_admit_input_but_public_operations_wait_until_
         return PluginBlueprint((), (), build)
 
     raw = _config(tmp_path).model_dump()
+    raw["subject"]["attention_batch_seconds"] = 0.0
     raw["models"]["test"]["context_window"] = 100000
     raw["plugins"] = [{"instance_id": "probe", "entry": "probe"}]
     host = EngineHost(

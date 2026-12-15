@@ -864,6 +864,55 @@ async def test_v2_config_storage_maintenance_and_notebook_rename_delete_endpoint
         assert not (tmp_path / "notes" / "journal" / "new-note.md").exists()
 
 
+def test_visual_save_preserves_implicit_limits_and_ephemeral_port(tmp_path: Path) -> None:
+    """只修改调度参数时，动态端口、小窗口和局部重试配置都应保留。"""
+    config = tmp_path / "purrcept.toml"
+    config.write_text(
+        '[models.main]\nmodel="openai/test"\napi_key="synthetic"\ncontext_window=8192\n'
+        '[subject]\nforeground="main"\nattention_batch_seconds=0.0\n'
+        "[subject.foreground_retry]\nattempts=3\n[web]\nport=0\n",
+        encoding="utf-8",
+    )
+    view = read_config_view(config)
+    subject = view["subject"]
+    models = view["models"]
+    assert isinstance(subject, dict) and isinstance(models, list) and isinstance(models[0], dict)
+    assert models[0]["max_output_tokens"] == 8192 // 3
+    assert subject["attention_batch_seconds"] == 0
+    assert subject["foreground_retry"] == {
+        "attempts": 3,
+        "attempt_seconds": 240.0,
+        "total_seconds": 420.0,
+    }
+    payload = VisualSave.model_validate(
+        {
+            "mode": "visual",
+            "revision": view["revision"],
+            "general": view["general"],
+            "subject": {
+                **subject,
+                "attention_batch_size": 15,
+                "foreground_turn": {"max_requests": 10, "total_seconds": 1200},
+            },
+            "models": [
+                {
+                    "name": "main",
+                    "model": "openai/test",
+                    "context_window": 8192,
+                    "max_output_tokens": models[0]["max_output_tokens"],
+                }
+            ],
+        }
+    )
+    save_config_file(config, payload, owner_data_dir=None)
+    written = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert written["web"]["port"] == 0
+    assert "max_output_tokens" not in written["models"]["main"]
+    assert written["subject"]["foreground_retry"] == {"attempts": 3}
+    assert written["subject"]["foreground_turn"] == {"max_requests": 10}
+    assert written["subject"]["attention_batch_size"] == 15
+
+
 def test_mascot_variant_persists_in_config_and_subjects(tmp_path: Path) -> None:
     """角色猫头变体默认回退 classic，可视化保存写入 purrcept.toml 后可稳定读回。"""
     from purrcept_engine.app.config import load_config

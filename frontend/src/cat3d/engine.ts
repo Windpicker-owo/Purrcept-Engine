@@ -237,6 +237,11 @@
       headCenter: [number, number, number];
       headRadii: [number, number, number];
       ears: EarCapsule[];
+      tuft?: {
+        root: [number, number, number];
+        bend: [number, number, number];
+        tip: [number, number, number];
+      };
       blendK: number;
       eyeScale: [number, number];
     }
@@ -546,9 +551,12 @@
           ears: [
             { a: [-29, -23, -2 + backZ * 0.35], ra: 22.5, b: [lTipX, lTipY, -2 + backZ], rb: 8.5, k: 11.8 },
             { a: [29, -23, -2 + backZ * 0.35], ra: 22.5, b: [rTipX, rTipY, -2 + backZ], rb: 8.5, k: 11.8 },
-            { a: [-2, -35, 3], ra: 11.0, b: [7 + sway * 0.5, -59, 6], rb: 7.4, k: 8.2 },
-            { a: [7 + sway * 0.5, -58, 6], ra: 7.0, b: [20 + sway, -74 - (earLPerk + earRPerk) * 2.4, 8], rb: 4.0, k: 6.0 },
           ],
+          tuft: {
+            root: [-2, -35, 3],
+            bend: [4 + sway * 0.5, -63, 6],
+            tip: [20 + sway, -74 - (earLPerk + earRPerk) * 2.4, 8],
+          },
         };
       }
       if (variantId === "round") {
@@ -597,6 +605,31 @@
           { a: [29, -24, -2 + backZ * 0.35], ra: 24, b: [rTipX, rTipY, -2 + backZ], rb: 8.6 },
         ],
       };
+    }
+
+    /**
+     * 斜挑的呆毛会让同一条径向射线多次穿过轮廓，二分搜索会在发梢和额头间跳变。
+     * 单独投影发束的三个控制点，根部埋入头部，与脸保持同向绕行以便叠加填充。
+     */
+    function projectTuft(tuft: NonNullable<CatModel["tuft"]>, m: Mat3, squashX: number, squashY: number): string {
+      function project(point: [number, number, number], radius: number) {
+        const [x, y, z] = applyMat(m, ...point);
+        const scale = CAM_D / (CAM_D - z);
+        return { x: CX + x * scale * squashX, y: CY + y * scale * squashY, r: radius * scale };
+      }
+      const root = project(tuft.root, 11);
+      const bend = project(tuft.bend, 7);
+      const tip = project(tuft.tip, 4);
+      const dx = tip.x - root.x, dy = tip.y - root.y;
+      const length = Math.max(Math.hypot(dx, dy), 1e-6);
+      const nx = dy / length, ny = -dx / length;
+      const edge = (point: typeof root, side: number): string =>
+        `${(point.x + side * nx * point.r).toFixed(2)} ${(point.y + side * ny * point.r).toFixed(2)}`;
+
+      const radius = tip.r.toFixed(2);
+      return `M${edge(root, 1)}Q${edge(bend, 1)} ${edge(tip, 1)}`
+        + `A${radius} ${radius} 0 0 1 ${edge(tip, -1)}`
+        + `Q${edge(bend, -1)} ${edge(root, -1)}Z`;
     }
 
     function computeSilhouette(model: CatModel, m: Mat3, squashX: number, squashY: number): [number, number][] {
@@ -1513,7 +1546,8 @@
         const sq = clamp(this.squash.x, 0.82, 1.2), squashY = sq, squashX = 1 / Math.sqrt(sq);
         const m = rotMatrix(totalYaw, pitch, roll);
         const model = buildCatModel(this.earL.x, this.earR.x, this.earBack.x, this.earSplay.x, this.variant);
-        const silPath = closedCatmullPath(computeSilhouette(model, m, squashX, squashY));
+        const head = closedCatmullPath(computeSilhouette(model, m, squashX, squashY));
+        const silPath = model.tuft ? head + projectTuft(model.tuft, m, squashX, squashY) : head;
 
         const eyePolys = this.currentEyePolys();
         const baseLon = 0.42, baseLat = 0.09;

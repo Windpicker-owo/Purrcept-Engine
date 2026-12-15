@@ -2,7 +2,7 @@
      * Codex 风格极简设置页：一级列表严格一行一项，绝不堆砌多行文本框；
      * 长文本（简介/性格/说话习惯/补充设定）、模型细项与 TOML 源码均通过「编辑」进入独立二级子页修改。
      */
-    import { useCallback, useEffect, useState, type ReactElement } from "react";
+    import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
     import { CAT_PALETTES, CAT_VARIANTS, normalizePalette, normalizeVariant, type MascotPalette, type MascotVariant } from "../cat3d/engine";
     import type { PanelClient, PanelState } from "../client";
     import type {
@@ -25,6 +25,7 @@
 
     type SubView =
       | null
+      | { readonly kind: "schedule" }
       | {
           readonly kind: "persona-field";
           readonly field: "one_line" | "persona" | "speech_style";
@@ -82,6 +83,7 @@
       onConfigMetaChange?: (meta: { model: string; storageMB: number }) => void;
     }): ReactElement {
       const [sec, setSec] = useState<SectionTab>("all");
+      const scheduleForm = useRef<HTMLFormElement>(null);
       const [subView, setSubView] = useState<SubView>(null);
       const [cfgView, setCfgView] = useState<ConfigView | null>(null);
       const [general, setGeneral] = useState<ConfigGeneral | null>(null);
@@ -224,6 +226,31 @@
         }
         if (!general || !subject) return;
 
+        if (subView.kind === "schedule") {
+          const form = scheduleForm.current;
+          if (!form?.reportValidity()) return;
+          const data = new FormData(form);
+          const value = (name: string): number => Number(data.get(name));
+          if (["idleSeconds", "turnSeconds", "attemptSeconds", "requestSeconds"].some((key) => value(key) <= 0)) {
+            setError("空闲间隔和各项时限必须大于 0。");
+            return;
+          }
+          const nextSubject: ConfigSubject = {
+            ...subject,
+            attention_batch_seconds: value("batchSeconds"),
+            attention_batch_size: value("batchSize"),
+            observe_inbox_per_source_limit: value("observeLimit"),
+            proactive_idle_seconds: value("idleSeconds"),
+            foreground_turn: { max_requests: value("requests"), total_seconds: value("turnSeconds") },
+            foreground_retry: {
+              attempts: value("attempts"),
+              attempt_seconds: value("attemptSeconds"),
+              total_seconds: value("requestSeconds"),
+            },
+          };
+          if (await persistVisual(general, nextSubject, models, plugins)) setSubView(null);
+          return;
+        }
         if (subView.kind === "persona-field") {
           const nextChar: ConfigCharacter = { ...subject.character, [subView.field]: subView.draft };
           const nextSubject: ConfigSubject = { ...subject, character: nextChar };
@@ -243,6 +270,17 @@
           return;
         }
         if (subView.kind === "model") {
+          const model = subView.draft;
+          if (model.kind === "generation" && (!Number.isSafeInteger(model.context_window) ||
+            !Number.isSafeInteger(model.max_output_tokens) || model.max_output_tokens <= 0 ||
+            model.max_output_tokens >= model.context_window)) {
+            setError("请输入正整数，最大输出必须小于上下文窗口。");
+            return;
+          }
+          if (model.kind === "decision" && (!Number.isSafeInteger(model.input_limit) || (model.input_limit ?? 0) <= 0)) {
+            setError("判断模型的输入上限必须是正整数。");
+            return;
+          }
           const nextModels = [...models];
           nextModels[subView.index] = subView.draft;
           const ok = await persistVisual(general, subject, nextModels, plugins);
@@ -323,7 +361,33 @@
 
                     <div className="settings-sub-scroll" data-inner-scroll="true">
                       <div className="settings-sub-inner">
-                        {subView.kind === "persona-field" ? (
+                        {subView.kind === "schedule" ? (
+                          <form ref={scheduleForm} className="schedule-form" onSubmit={(event) => {
+                            event.preventDefault();
+                            void handleSaveSubView();
+                          }}>
+                            <h3 className="set-sub-title">消息与轮次</h3>
+                            <p className="set-sub-desc">保存后重启生效。普通消息从首条开始计时，满批提前提交。私聊和直接 @ 优先。</p>
+                            {([
+                              ["batchSeconds", "合批等待（秒）", subject?.attention_batch_seconds],
+                              ["batchSize", "每批最多消息数", subject?.attention_batch_size],
+                              ["observeLimit", "每个来源保留的观察消息数", subject?.observe_inbox_per_source_limit],
+                              ["idleSeconds", "启用主动思考后的空闲间隔（秒）", subject?.proactive_idle_seconds],
+                              ["requests", "每轮最多模型请求数", subject?.foreground_turn?.max_requests],
+                              ["turnSeconds", "整轮时限（秒）", subject?.foreground_turn?.total_seconds],
+                              ["attempts", "每次请求最多尝试次数", subject?.foreground_retry?.attempts],
+                              ["attemptSeconds", "单次尝试时限（秒）", subject?.foreground_retry?.attempt_seconds],
+                              ["requestSeconds", "含重试的请求时限（秒）", subject?.foreground_retry?.total_seconds],
+                            ] as const).map(([name, label, value]) => (
+                              <label className="set-sub-field" key={name}>
+                                <span className="set-sub-label">{label}</span>
+                                <input className="set-sub-input mono" type="number" name={name} required
+                                  defaultValue={value} step={name.endsWith("Seconds") ? "any" : 1}
+                                  min={name.endsWith("Seconds") ? 0 : 1} />
+                              </label>
+                            ))}
+                          </form>
+                        ) : subView.kind === "persona-field" ? (
                           <>
                             <h3 className="set-sub-title">{subView.title}</h3>
                             <p className="set-sub-desc">{subView.description}</p>
@@ -385,26 +449,43 @@
                                 placeholder="https://api.openai.com/v1"
                               />
                             </div>
-                            <div className="set-sub-field">
-                              <label className="set-sub-label" htmlFor="ed-m-effort">思考强度 (reasoning_effort)</label>
-                              <input
-                                id="ed-m-effort"
-                                className="set-sub-input mono"
-                                value={subView.draft.reasoning_effort}
-                                onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, reasoning_effort: e.target.value } })}
-                                placeholder="留空按模型默认，如 low / medium / high"
-                              />
-                            </div>
-                            <div className="set-sub-field">
-                              <label className="set-sub-label" htmlFor="ed-m-ctx">上下文窗口 (tokens)</label>
-                              <input
-                                id="ed-m-ctx"
-                                type="number"
-                                className="set-sub-input mono"
-                                value={subView.draft.context_window}
-                                onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, context_window: Number(e.target.value) || 0 } })}
-                              />
-                            </div>
+                            {subView.draft.kind === "generation" ? (
+                              <>
+                                <div className="set-sub-field">
+                                  <label className="set-sub-label" htmlFor="ed-m-effort">思考强度 (reasoning_effort)</label>
+                                  <input
+                                    id="ed-m-effort"
+                                    className="set-sub-input mono"
+                                    value={subView.draft.reasoning_effort}
+                                    onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, reasoning_effort: e.target.value } })}
+                                    placeholder="留空按模型默认，如 low / medium / high"
+                                  />
+                                </div>
+                                <div className="set-sub-field">
+                                  <label className="set-sub-label" htmlFor="ed-m-ctx">上下文窗口（tokens）</label>
+                                  <input
+                                    id="ed-m-ctx"
+                                    type="number"
+                                    className="set-sub-input mono"
+                                    value={subView.draft.context_window || ""}
+                                    onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, context_window: Number(e.target.value) || 0 } })}
+                                  />
+                                </div>
+                                <div className="set-sub-field">
+                                  <label className="set-sub-label" htmlFor="ed-m-output">最大输出（tokens）</label>
+                                  <input id="ed-m-output" type="number" min={1} className="set-sub-input mono"
+                                    value={subView.draft.max_output_tokens || ""}
+                                    onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, max_output_tokens: Number(e.target.value) } })} />
+                                </div>
+                              </>
+                            ) : (
+                              <div className="set-sub-field">
+                                <label className="set-sub-label" htmlFor="ed-m-input">判断输入上限（tokens）</label>
+                                <input id="ed-m-input" type="number" min={1} className="set-sub-input mono"
+                                  value={subView.draft.input_limit || ""}
+                                  onChange={(e) => setSubView({ ...subView, draft: { ...subView.draft, input_limit: Number(e.target.value) } })} />
+                              </div>
+                            )}
                           </>
                         ) : (
                           <>
@@ -664,6 +745,18 @@
                         <section className="set-section">
                           <h3 className="set-sec-title">模型与思考调度</h3>
                           <div className="set-list">
+                            {subject?.foreground_turn && subject.foreground_retry && (
+                              <div className="set-row">
+                                <div className="set-row-info">
+                                  <div className="set-row-title">消息与轮次</div>
+                                  <div className="set-row-desc">
+                                    {subject.attention_batch_seconds} 秒或 {subject.attention_batch_size} 条合批 · 每轮最多 {subject.foreground_turn.max_requests} 次请求
+                                  </div>
+                                </div>
+                                <button className="set-edit-btn" type="button" aria-label="编辑消息与轮次"
+                                  onClick={() => setSubView({ kind: "schedule" })}>编辑</button>
+                              </div>
+                            )}
                             {pt ? (
                               <div className="set-row">
                                 <div className="set-row-info">

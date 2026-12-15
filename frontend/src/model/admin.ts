@@ -84,6 +84,11 @@ export interface ConfigSubject {
   attention: string;
   proactive_thinking: boolean;
   proactive_idle_seconds: number;
+  attention_batch_seconds?: number;
+  attention_batch_size?: number;
+  observe_inbox_per_source_limit?: number;
+  foreground_turn?: { max_requests: number; total_seconds: number };
+  foreground_retry?: { attempts: number; attempt_seconds: number; total_seconds: number };
   character: ConfigCharacter;
 }
 
@@ -113,7 +118,7 @@ export const DEFAULT_CONFIG_STORAGE: ConfigStorage = {
   maintenance_interval_minutes: 15,
 };
 
-export type ContentSupport = "text" | "image" | "audio";
+export type ContentSupport = "text" | "image" | "audio" | "video";
 
 export interface ConfigModelItem {
   name: string;
@@ -459,7 +464,7 @@ function parseStorageConfig(raw: unknown): ConfigStorage {
 }
 
 function parseSupportsContents(raw: unknown, kind: "generation" | "decision"): ContentSupport[] {
-  const allowed: readonly ContentSupport[] = kind === "decision" ? ["text", "image"] : ["text", "image", "audio"];
+  const allowed: readonly ContentSupport[] = kind === "decision" ? ["text", "image"] : ["text", "image", "audio", "video"];
   if (!Array.isArray(raw)) {
     return kind === "decision" ? ["text", "image"] : ["text"];
   }
@@ -481,6 +486,9 @@ export function parseConfigView(raw: unknown): ConfigView {
   const gen = record(root.general, "config.general");
   const subj = record(root.subject, "config.subject");
   const char = record(subj.character, "config.subject.character");
+  // 旧面板接口或无效配置可能没有调度字段，不能在客户端猜测后覆盖文件。
+  const turn = subj.foreground_turn === undefined ? undefined : record(subj.foreground_turn, "foreground_turn");
+  const retry = subj.foreground_retry === undefined ? undefined : record(subj.foreground_retry, "foreground_retry");
   const levelRaw = str(gen.log_level, "log_level");
   const logLevel: ConfigGeneral["log_level"] =
     levelRaw === "DEBUG" || levelRaw === "WARNING" || levelRaw === "ERROR" ? levelRaw : "INFO";
@@ -514,6 +522,20 @@ export function parseConfigView(raw: unknown): ConfigView {
       attention: typeof subj.attention === "string" ? subj.attention : "",
       proactive_thinking: bool(subj.proactive_thinking, "proactive_thinking"),
       proactive_idle_seconds: num(subj.proactive_idle_seconds, "proactive_idle_seconds"),
+      ...(turn && retry ? {
+        attention_batch_seconds: num(subj.attention_batch_seconds, "attention_batch_seconds"),
+        attention_batch_size: num(subj.attention_batch_size, "attention_batch_size"),
+        observe_inbox_per_source_limit: num(subj.observe_inbox_per_source_limit, "observe_inbox_per_source_limit"),
+        foreground_turn: {
+          max_requests: num(turn.max_requests, "foreground_turn.max_requests"),
+          total_seconds: num(turn.total_seconds, "foreground_turn.total_seconds"),
+        },
+        foreground_retry: {
+          attempts: num(retry.attempts, "foreground_retry.attempts"),
+          attempt_seconds: num(retry.attempt_seconds, "foreground_retry.attempt_seconds"),
+          total_seconds: num(retry.total_seconds, "foreground_retry.total_seconds"),
+        },
+      } : {}),
       character: {
         name: str(char.name, "name"),
         one_line: str(char.one_line, "one_line"),
@@ -530,12 +552,7 @@ export function parseConfigView(raw: unknown): ConfigView {
       const mr = record(m, `models[${idx}]`);
       const kind: "generation" | "decision" = mr.kind === "decision" ? "decision" : "generation";
       const rawLimit = mr.input_limit;
-      const inputLimit =
-        rawLimit === null || rawLimit === undefined
-          ? kind === "decision"
-            ? 12000
-            : null
-          : num(rawLimit, "model.input_limit");
+      const inputLimit = kind === "generation" && rawLimit == null ? null : num(rawLimit, "model.input_limit");
       return {
         name: str(mr.name, "model.name"),
         kind,
@@ -546,8 +563,8 @@ export function parseConfigView(raw: unknown): ConfigView {
         env_expr: optStr(mr.env_expr, "model.env_expr"),
         has_api_key: bool(mr.has_api_key, "model.has_api_key"),
         supports_contents: parseSupportsContents(mr.supports_contents, kind),
-        context_window: typeof mr.context_window === "number" && Number.isFinite(mr.context_window) ? mr.context_window : 64000,
-        max_output_tokens: typeof mr.max_output_tokens === "number" && Number.isFinite(mr.max_output_tokens) ? mr.max_output_tokens : 4096,
+        context_window: num(mr.context_window, "model.context_window"),
+        max_output_tokens: num(mr.max_output_tokens, "model.max_output_tokens"),
         input_limit: inputLimit,
         reasoning_effort: typeof mr.reasoning_effort === "string" ? mr.reasoning_effort : "",
       };

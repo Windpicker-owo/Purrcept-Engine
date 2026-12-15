@@ -43,6 +43,7 @@ api_key = "${TEST_SUBJECT_KEY}"
 context_window = 100000
 [subject]
 foreground = "main"
+attention_batch_seconds = 0.0
 [subject.character]
 name = "角色"
 [[plugins]]

@@ -263,6 +263,7 @@ def _config(
         },
         "subject": {
             "foreground": "main",
+            "attention_batch_seconds": 0.0,
         },
         "plugins": [{"instance_id": identity, "entry": identity} for identity in plugins],
     }

@@ -132,7 +132,7 @@ def _config(directory: Path) -> EngineConfig:
                 "max_output_tokens": 1000,
             }
         },
-        "subject": {"foreground": "local"},
+        "subject": {"foreground": "local", "attention_batch_seconds": 0.0},
         "plugins": [{"instance_id": "fixture", "entry": "local", "config": {}}],
     }
     return EngineConfig.validate(raw, base_dir=directory)

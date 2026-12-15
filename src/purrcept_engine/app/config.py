@@ -3,8 +3,8 @@
 支持从 TOML 文件或 Python 字典加载配置，提供以下能力：
 1. 字符串字段支持 ``${ENV_VAR}`` 与 ``${ENV_VAR:-默认值}`` 环境变量插值（``$$`` 转义字面量 ``$``）。
 2. 本机回环、局域网地址或免密本地推理服务可省略 ``api_key`` 或留空。
-3. 模型默认 ``kind = "generation"`` 及合理的上下文窗口默认值；``subject.attention`` 省略时消息
-   直接唤醒主脑，填写时仅接受 ``kind = "decision"`` 专用快速判断模型。
+3. 模型默认 ``kind = "generation"``，省略 ``subject.attention`` 时
+   普通输入合批后唤醒主脑，填写时仅接受 ``kind = "decision"`` 专用快速判断模型。
 4. 未知字段自动给出最相近的拼写建议或 v1 -> v2 迁移指引；TOML 语法报错定位到具体行列号。
 """
 
@@ -38,6 +38,14 @@ from pydantic import (
 
 from purrcept_engine.domain.execution.settings import ExecutionSettings
 from purrcept_engine.domain.model_requests.models import ContentKind, validate_supported_contents
+from purrcept_engine.domain.subject.settings import (
+    DEFAULT_BATCH_SECONDS,
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_IDLE_SECONDS,
+    DEFAULT_OBSERVE_LIMIT,
+    DEFAULT_TURN_REQUESTS,
+    DEFAULT_TURN_SECONDS,
+)
 from purrcept_engine.errors import ConfigError
 from purrcept_engine.infrastructure.logging import redact_secrets
 from purrcept_engine.values import JsonObject, decode_object, encode_json
@@ -48,6 +56,9 @@ if TYPE_CHECKING:
 __all__ = [
     "BUILTIN_PLUGIN_ENTRIES",
     "CURRENT_SCHEMA_VERSION",
+    "DEFAULT_CONTEXT_WINDOW",
+    "DEFAULT_DECISION_INPUT",
+    "DEFAULT_OUTPUT_TOKENS",
     "MASCOT_PALETTES",
     "MASCOT_VARIANTS",
     "ActivitySettings",
@@ -69,6 +80,7 @@ __all__ = [
     "SubjectSettings",
     "TurnSettings",
     "WebSettings",
+    "default_output_tokens",
     "expand_env_vars",
     "is_local_or_private_endpoint",
     "load_config",
@@ -78,6 +90,15 @@ __all__ = [
 ]
 
 CURRENT_SCHEMA_VERSION = 2
+DEFAULT_CONTEXT_WINDOW = 64_000
+DEFAULT_OUTPUT_TOKENS = 16_384
+DEFAULT_DECISION_INPUT = 12_000
+
+
+def default_output_tokens(context_window: int) -> int:
+    """未声明输出额度时，最多预留窗口的三分之一给输出。"""
+    return min(DEFAULT_OUTPUT_TOKENS, max(1, context_window // 3))
+
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 PositiveInt = Annotated[int, Field(gt=0)]
@@ -231,15 +252,15 @@ class RetrySettings(_Settings):
     """单次逻辑模型请求的重试次数与超时上限。"""
 
     attempts: PositiveInt = 2
-    attempt_seconds: PositiveSeconds = 120.0
-    total_seconds: PositiveSeconds = 180.0
+    attempt_seconds: PositiveSeconds = 240.0
+    total_seconds: PositiveSeconds = 420.0
 
 
 class TurnSettings(_Settings):
     """单轮连续思考的最大模型请求轮数与总时长上限。"""
 
-    max_requests: PositiveInt = 8
-    total_seconds: PositiveSeconds = 600.0
+    max_requests: PositiveInt = DEFAULT_TURN_REQUESTS
+    total_seconds: PositiveSeconds = DEFAULT_TURN_SECONDS
 
 
 class HostSettings(_Settings):
@@ -341,12 +362,15 @@ class _ModelSettings(_Settings):
 
 
 class GenerationModelSettings(_ModelSettings):
-    """对话生成模型配置（默认上下文窗口 64000、最大输出 4096）。"""
+    """对话生成模型的输入、输出共用上下文窗口；显式额度必须符合端点能力。"""
 
     kind: Literal["generation"] = "generation"
     supports_contents: tuple[ContentKind, ...] = ("text",)
-    context_window: PositiveInt = 64000
-    max_output_tokens: PositiveInt = 4096
+    # Pydantic 按声明顺序校验，输出默认值依赖已校验的窗口。
+    context_window: PositiveInt = DEFAULT_CONTEXT_WINDOW
+    max_output_tokens: PositiveInt = Field(
+        default_factory=lambda data: default_output_tokens(data["context_window"])
+    )
     input_limit: PositiveInt | None = None
     reasoning_effort: NonEmptyString | None = None
     allowed_openai_params: tuple[NonEmptyString, ...] = ()
@@ -384,7 +408,7 @@ class DecisionModelSettings(_ModelSettings):
     """专用快速判断模型配置（LiteLLM Decisions API，例如 JEV、OpenRouter 或本地判断网关）。"""
 
     kind: Literal["decision"]
-    input_limit: PositiveInt = 12000
+    input_limit: PositiveInt = DEFAULT_DECISION_INPUT
     supports_contents: tuple[DecisionContentKind, ...] = ("text", "image")
 
     @field_validator("supports_contents", mode="before")
@@ -460,6 +484,9 @@ class CharacterSettings(_Settings):
         }
 
 
+_ATTENTION_RETRY = RetrySettings(attempt_seconds=5.0, total_seconds=8.0)
+
+
 class SubjectSettings(_Settings):
     """主脑对话、摘要压缩、可选专用注意门控与主动思考设置。"""
 
@@ -467,16 +494,24 @@ class SubjectSettings(_Settings):
     attention: NonEmptyString | None = None
     foreground_retry: RetrySettings = Field(default_factory=RetrySettings)
     summary_retry: RetrySettings = Field(default_factory=RetrySettings)
-    attention_retry: RetrySettings = Field(
-        default_factory=lambda: RetrySettings(attempt_seconds=5.0, total_seconds=8.0)
-    )
+    attention_retry: RetrySettings = _ATTENTION_RETRY
     foreground_turn: TurnSettings = Field(default_factory=TurnSettings)
     character: CharacterSettings = Field(default_factory=CharacterSettings)
-    attention_batch_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.1
-    attention_batch_size: PositiveInt = 8
+    attention_batch_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = (
+        DEFAULT_BATCH_SECONDS
+    )
+    attention_batch_size: PositiveInt = DEFAULT_BATCH_SIZE
     proactive_thinking: bool = False
-    proactive_idle_seconds: PositiveSeconds = 300.0
-    observe_inbox_per_source_limit: PositiveInt | None = None
+    proactive_idle_seconds: PositiveSeconds = DEFAULT_IDLE_SECONDS
+    observe_inbox_per_source_limit: PositiveInt | None = DEFAULT_OBSERVE_LIMIT
+
+    @field_validator("attention_retry", mode="before")
+    @classmethod
+    def _attention_retry_defaults(cls, value: object) -> object:
+        """部分覆盖仍沿用短超时，避免普通判断被生成模型的重试预算阻塞。"""
+        if _is_mapping(value):
+            return {**_ATTENTION_RETRY.model_dump(), **value}
+        return value
 
 
 class ContextSettings(_Settings):
@@ -490,7 +525,7 @@ class ContextSettings(_Settings):
     media_cleanup_threshold_mb: PositiveInt = 30
     unknown_call_protection_seconds: PositiveSeconds = 86400.0
     page_chars: PositiveInt = 8000
-    recall_mode: Literal["off", "shadow", "inject"] = "shadow"
+    recall_mode: Literal["off", "shadow", "inject"] = "off"
 
     @property
     def media_cleanup_threshold_bytes(self) -> int:
@@ -666,7 +701,7 @@ class EngineConfig(_Settings):
                 raise ValueError(
                     f"subject.attention 引用了生成模型 '{self.subject.attention}'，"
                     '但快速注意判断仅支持专用决策模型（kind = "decision"，例如 JEV）；'
-                    "如不需要快速筛选，请省略 subject.attention（消息将直接唤醒主脑），"
+                    "如不需要快速筛选，请省略 subject.attention（普通消息合批后唤醒主脑），"
                     "或运行 `purrcept-engine migrate` 自动升级旧配置。"
                 )
         instance_ids = [item.instance_id for item in self.plugins]

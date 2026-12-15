@@ -1119,12 +1119,13 @@ async def test_later_input_does_not_refresh_oldest_admission_window(tmp_path: Pa
 
 async def test_attention_page_limit_does_not_limit_foreground_intake(rig: _Rig) -> None:
     """注意分页只限制单次判断；首页判为 wake 时整个收件箱随它进入前台。"""
-    identities = [await _admit(rig, str(index), str(index)) for index in range(9)]
+    limit = rig.coordinator.settings.attention_batch
+    identities = [await _admit(rig, str(index), str(index)) for index in range(limit + 1)]
     await rig.coordinator.start()
     for identity in identities:
         await _stage(rig, identity, "processed")
     assert len(rig.decision.requests) == 1
-    assert sum(identity in _text(rig.decision.requests[0]) for identity in identities) == 8
+    assert sum(identity in _text(rig.decision.requests[0]) for identity in identities) == limit
     assert len(rig.generation.requests) == 1
     assert all(identity in rig.generation.requests[0].messages[-1].text for identity in identities)
 

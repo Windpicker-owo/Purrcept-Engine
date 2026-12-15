@@ -49,7 +49,7 @@ jobs:
         run: |
           uv venv --python 3.12 build/ci-install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --python build/ci-install/Scripts/python.exe 'dist/purrcept_engine-0.1.0-py3-none-any.whl[all]'
+          uv pip install --python build/ci-install/Scripts/python.exe 'dist/purrcept_engine-0.1.1-py3-none-any.whl[all]'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip check --python build/ci-install/Scripts/python.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -78,6 +78,6 @@ jobs:
         run: |
           uv build --wheel --no-sources
           uv venv --python 3.12 build/ci-install
-          uv pip install --python build/ci-install/bin/python 'dist/purrcept_engine-0.1.0-py3-none-any.whl[web,browser]'
+          uv pip install --python build/ci-install/bin/python 'dist/purrcept_engine-0.1.1-py3-none-any.whl[web,browser]'
           uv pip check --python build/ci-install/bin/python
           build/ci-install/bin/python -I -X utf8 scripts/verify_installation.py

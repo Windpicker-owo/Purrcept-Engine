@@ -20,9 +20,15 @@ import tomlkit
 from tomlkit.items import Table
 
 from purrcept_engine.app.config import (
+    BUILTIN_PLUGIN_ENTRIES,
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_DECISION_INPUT,
+    DEFAULT_OUTPUT_TOKENS,
     DecisionModelSettings,
     EngineConfig,
     GenerationModelSettings,
+    SubjectSettings,
+    default_output_tokens,
     is_local_or_private_endpoint,
 )
 from purrcept_engine.app.config_migration import build_validation_environ
@@ -35,6 +41,7 @@ __all__ = [
     "PluginGuideEntry",
     "ProviderPreset",
     "find_config_placeholders",
+    "qq_filter_warnings",
     "render_plugin_guide",
     "run_interactive_init",
 ]
@@ -51,8 +58,8 @@ class ProviderPreset:
     api_base: str
     model: str
     api_key_default: str
-    context_window: int = 64000
-    max_output_tokens: int = 4096
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+    max_output_tokens: int = DEFAULT_OUTPUT_TOKENS
     is_local: bool = False
 
 
@@ -61,19 +68,17 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         choice="1",
         label="DeepSeek 官方接口（推荐中文日常使用）",
         api_base="https://api.deepseek.com/v1",
-        model="openai/deepseek-chat",
+        model="openai/deepseek-flash",
         api_key_default="${DEEPSEEK_API_KEY}",
-        context_window=64000,
-        max_output_tokens=4096,
+        context_window=1_000_000,
     ),
     ProviderPreset(
         choice="2",
         label="OpenAI 官方接口",
         api_base="https://api.openai.com/v1",
-        model="openai/gpt-4.1",
+        model="openai/gpt-5.4-mini",
         api_key_default="${OPENAI_API_KEY}",
-        context_window=128000,
-        max_output_tokens=8192,
+        context_window=400_000,
     ),
     ProviderPreset(
         choice="3",
@@ -81,8 +86,7 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         api_base="https://openrouter.ai/api/v1",
         model="openai/anthropic/claude-sonnet-4",
         api_key_default="${OPENROUTER_API_KEY}",
-        context_window=128000,
-        max_output_tokens=8192,
+        context_window=200_000,
     ),
     ProviderPreset(
         choice="4",
@@ -90,18 +94,16 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         api_base="http://127.0.0.1:11434/v1",
         model="openai/qwen2.5:14b",
         api_key_default="",
-        context_window=64000,
-        max_output_tokens=4096,
+        context_window=32_768,
+        max_output_tokens=8192,
         is_local=True,
     ),
     ProviderPreset(
         choice="5",
         label="自定义 OpenAI 兼容中转 / 私有网关",
         api_base="https://api.openai.com/v1",
-        model="openai/deepseek-chat",
+        model="openai/gpt-5.4-mini",
         api_key_default="${OPENAI_API_KEY}",
-        context_window=64000,
-        max_output_tokens=4096,
     ),
 )
 
@@ -227,7 +229,7 @@ host = "127.0.0.1"
 port = 8095
 access_token = "${ONEBOT_ACCESS_TOKEN:-}"
 private_list_type = "whitelist"
-private_list = ["123456789"]
+private_list = []
 group_list_type = "whitelist"
 group_list = []""",
         key_fields=(
@@ -239,11 +241,11 @@ group_list = []""",
             ("access_token", "OneBot 鉴权 Token，支持 '${ONEBOT_ACCESS_TOKEN:-}'，免密可留空"),
             (
                 "private_list_type / private_list",
-                "私聊过滤模式（'whitelist' 或 'blacklist'）与 QQ 号数组",
+                "空白名单不接收私聊，请填允许的 QQ 号。省略过滤设置时使用空黑名单",
             ),
             (
                 "group_list_type / group_list",
-                "群聊过滤模式（'whitelist' 或 'blacklist'）与群号数组",
+                "空白名单不接收群消息，请填允许的群号。省略过滤设置时使用空黑名单",
             ),
         ),
     ),
@@ -500,6 +502,22 @@ def find_config_placeholders(config: EngineConfig) -> list[str]:
     return findings
 
 
+def qq_filter_warnings(config: EngineConfig) -> list[str]:
+    """提示空名单的实际接入范围，不改变旧版 QQ 配置的过滤行为。"""
+    warnings: list[str] = []
+    for plugin in config.plugins:
+        if not plugin.enabled or plugin.factory_entry != BUILTIN_PLUGIN_ENTRIES["qq"]:
+            continue
+        settings = plugin.configuration()
+        for key, label in (("private", "私聊"), ("group", "群聊")):
+            if settings.get(f"{key}_list"):
+                continue
+            mode = settings.get(f"{key}_list_type", "blacklist")
+            scope = "空白名单，不接收消息" if mode == "whitelist" else "空黑名单，未限制来源"
+            warnings.append(f"QQ 实例 {plugin.instance_id} 的{label}使用{scope}。")
+    return warnings
+
+
 def _ask(
     prompt: str,
     default: str,
@@ -536,6 +554,27 @@ def _ask_yes_no(
     if not answer:
         return default
     return answer in {"y", "yes", "1", "true", "是"}
+
+
+def _ask_capacity(
+    window: int, output_cap: int, *, input_fn: Callable[[str], str], output: TextIO
+) -> tuple[int, int]:
+    """服务商、网关和本地部署可能使用不同限额，让用户在写入前确认建议值。"""
+    while True:
+        answer = _ask(
+            "按端点实际额度填写上下文窗口和最大输出 Token（空格分隔）",
+            f"{window} {output_cap}",
+            input_fn=input_fn,
+            output=output,
+        )
+        try:
+            context, tokens = map(int, answer.split())
+        except ValueError:
+            output.write("请填写两个整数，例如 64000 16384。\n")
+            continue
+        if 0 < tokens < context:
+            return context, tokens
+        output.write("最大输出必须大于 0 且小于上下文窗口。\n")
 
 
 def _web_extra_installed() -> bool:
@@ -639,7 +678,7 @@ def run_interactive_init(
         )
 
     enable_attention = _ask_yes_no(
-        "是否配置专用快速注意判断模型（如 JEV；新手推荐直接回车跳过，消息直连主脑）？",
+        "是否配置专用快速注意判断模型（如 JEV；可直接回车跳过，普通消息合批后唤醒主脑）？",
         default=False,
         input_fn=input_fn,
         output=output,
@@ -699,6 +738,26 @@ def run_interactive_init(
             output=output,
         )
 
+    # 场景只负责初始化，运行时仍读取普通 TOML 字段，后续手动调参不会被预设覆盖。
+    output.write(
+        "\n1) 日常陪伴：普通消息等 3 秒，每轮最多 16 次请求。\n"
+        "2) 高频社交：普通消息等 10 秒或满 20 条，私聊和直接 @ 优先。\n"
+        "3) 复杂任务：每轮最多 24 次请求，优先为长输出预留空间。\n"
+    )
+    scenario = _ask("使用场景 (1/2/3)", "2", input_fn=input_fn, output=output)
+    while scenario not in {"1", "2", "3"}:
+        scenario = _ask("请输入 1、2 或 3", "2", input_fn=input_fn, output=output)
+    if scenario == "2" and attention_model is None:
+        output.write("没有专用判断模型，普通消息会在合批后唤醒主脑。\n")
+
+    # 用户换了模型或网关时，不沿用原服务商的大窗口声明。
+    use_preset = model_name == preset.model and api_base.rstrip("/") == preset.api_base.rstrip("/")
+    window = preset.context_window if use_preset else DEFAULT_CONTEXT_WINDOW
+    output_cap = preset.max_output_tokens if use_preset else default_output_tokens(window)
+    if scenario == "3" and window >= 100_000:
+        output_cap = 32_768
+    window, output_cap = _ask_capacity(window, output_cap, input_fn=input_fn, output=output)
+
     # 基于带完整中文注释的 default.toml 原位填充，保留全部字段说明与插件模板。
     doc = tomlkit.parse(_load_template_bytes().decode("utf-8"))
     models_tbl = _as_table(doc["models"])
@@ -706,10 +765,24 @@ def run_interactive_init(
     main_tbl["model"] = model_name
     main_tbl["api_base"] = api_base
     main_tbl["api_key"] = api_key
-    main_tbl["context_window"] = preset.context_window
-    main_tbl["max_output_tokens"] = preset.max_output_tokens
+    main_tbl["context_window"] = window
+    main_tbl["max_output_tokens"] = output_cap
 
     subject_tbl = _as_table(doc["subject"])
+    defaults = SubjectSettings(foreground="main")
+    subject_tbl["attention_batch_seconds"] = {
+        "1": 3.0,
+        "2": defaults.attention_batch_seconds,
+        "3": 5.0,
+    }[scenario]
+    subject_tbl["attention_batch_size"] = 12 if scenario == "1" else defaults.attention_batch_size
+    if scenario == "1":
+        turn = _as_table(subject_tbl["foreground_turn"])
+        turn["max_requests"] = 16
+        turn["total_seconds"] = 900.0
+        retry = _as_table(subject_tbl["foreground_retry"])
+        retry["attempt_seconds"] = 180.0
+        retry["total_seconds"] = 300.0
     if attention_model is not None:
         att_tbl = tomlkit.table()
         att_tbl["kind"] = "decision"
@@ -717,7 +790,7 @@ def run_interactive_init(
         if attention_base is not None:
             att_tbl["api_base"] = attention_base
         att_tbl["api_key"] = attention_key
-        att_tbl["input_limit"] = 12000
+        att_tbl["input_limit"] = DEFAULT_DECISION_INPUT
         att_tbl["supports_contents"] = ["text", "image"]
         models_tbl["attention"] = att_tbl
         subject_tbl["attention"] = "attention"

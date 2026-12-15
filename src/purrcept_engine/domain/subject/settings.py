@@ -11,6 +11,14 @@ from purrcept_engine.domain.context.delivery import CapacityCheck
 from purrcept_engine.domain.model_requests.models import ContentKind, validate_supported_contents
 from purrcept_engine.domain.model_requests.ports import MaterialCompiler, RetryPolicy, UsageObserver
 
+# TOML 和嵌入式协调器共用调度基线。优先输入仍由协调器立即提交。
+DEFAULT_BATCH_SECONDS = 10.0
+DEFAULT_BATCH_SIZE = 20
+DEFAULT_OBSERVE_LIMIT = 20
+DEFAULT_TURN_REQUESTS = 24
+DEFAULT_TURN_SECONDS = 1200.0
+DEFAULT_IDLE_SECONDS = 600.0
+
 
 @dataclass(frozen=True, slots=True)
 class SubjectModel:
@@ -34,13 +42,13 @@ class CoordinatorSettings:
     """刺激合批、单轮预算与主动思考间隔参数。"""
 
     diagnostic_bytes: int
-    coalesce_seconds: float = 0.1
-    attention_batch: int = 8
-    max_requests: int = 8
-    turn_seconds: float = 600.0
+    coalesce_seconds: float = DEFAULT_BATCH_SECONDS
+    attention_batch: int = DEFAULT_BATCH_SIZE
+    max_requests: int = DEFAULT_TURN_REQUESTS
+    turn_seconds: float = DEFAULT_TURN_SECONDS
     proactive_thinking: bool = False
-    proactive_idle_seconds: float = 300.0
-    observe_inbox_per_source_limit: int | None = None
+    proactive_idle_seconds: float = DEFAULT_IDLE_SECONDS
+    observe_inbox_per_source_limit: int | None = DEFAULT_OBSERVE_LIMIT
 
     def __post_init__(self) -> None:
         for value in (self.attention_batch, self.max_requests):

@@ -31,8 +31,8 @@ console = true
 [models.main]
 # [必填] 模型名称，OpenAI 兼容接口请保留 "openai/" 前缀，后接服务商真实的模型 ID
 # 示例：
-#   - DeepSeek:   "openai/deepseek-chat"
-#   - OpenAI:     "openai/gpt-4.1"
+#   - DeepSeek:   "openai/deepseek-flash"
+#   - OpenAI:     "openai/gpt-5.4-mini"
 #   - OpenRouter: "openai/anthropic/claude-sonnet-4"
 #   - 本地 Ollama: "openai/qwen2.5:14b"
 model = "openai/replace-with-your-model"
@@ -49,9 +49,10 @@ api_base = "http://127.0.0.1:11434/v1"
 # 示例："${DEEPSEEK_API_KEY}" / "${OPENAI_API_KEY}" / ""（本机免密）
 api_key = ""
 
-# [可选，默认 64000 / 4096] 上下文窗口与单次最大输出 Token 数（须满足 max_output_tokens < context_window）
+# [可选] 按实际服务配置窗口与输出上限，输出必须小于窗口，且不能超过服务商限制。
+# 省略 max_output_tokens 时取 16384 和窗口三分之一中较小的值。前台与历史摘要共用此额度。
 context_window = 64000
-max_output_tokens = 4096
+max_output_tokens = 16384
 
 # [可选，默认 ["text"]] 模型原生支持的多模态输入类型，按模型能力可填写 ["text", "image", "audio", "video"]
 supports_contents = ["text"]
@@ -71,12 +72,38 @@ supports_contents = ["text"]
 foreground = "main"
 
 # [可选，默认省略] 专用快速注意判断模型名（仅接受下方 kind = "decision" 的模型，如 JEV）
-# 省略时所有入站消息直接唤醒主脑，零额外模型成本；如需高频消息预筛选再取消注释：
+# 省略时普通消息合批后唤醒主脑；高频群聊可配置专用判断模型进行预筛选。
 # attention = "attention"
 
-# [可选，默认 false / 300.0] 空闲满指定秒数后是否主动唤醒思考一次（开启后会按间隔消耗 Token）
+# 普通消息从第一条开始计时，满批提前提交。QQ 私聊和直接 @ 等优先输入直接提交。
+# 设为 0 秒表示不等待。仅观察的消息按来源保留最近的原文，折叠不删除历史。
+attention_batch_seconds = 10.0
+attention_batch_size = 20
+observe_inbox_per_source_limit = 20
+
+# [可选，默认 false / 600.0] 空闲满指定秒数后是否主动唤醒思考一次（开启后会按间隔消耗 Token）
 proactive_thinking = false
-proactive_idle_seconds = 300.0
+proactive_idle_seconds = 600.0
+
+# 一轮包括多次推理与行动。请求重试受单次、单个逻辑请求及整轮剩余时间共同限制。
+[subject.foreground_turn]
+max_requests = 24
+total_seconds = 1200.0
+
+[subject.foreground_retry]
+attempts = 2
+attempt_seconds = 240.0
+total_seconds = 420.0
+
+# [subject.summary_retry]
+# attempts = 2
+# attempt_seconds = 240.0
+# total_seconds = 420.0
+
+# [subject.attention_retry]
+# attempts = 2
+# attempt_seconds = 5.0
+# total_seconds = 8.0
 
 # --- 角色身份设定（全部可选，留空字符串视为未设置） ---
 [subject.character]
@@ -185,9 +212,9 @@ level = "INFO"
 # port = 8095                               # [可选，默认 8095] WebSocket 端口
 # access_token = "${ONEBOT_ACCESS_TOKEN:-}" # [可选] OneBot 鉴权 Token，免密可留空
 # private_list_type = "whitelist"           # [可选] 私聊过滤模式："whitelist" 或 "blacklist"
-# private_list = ["123456789"]              # 替换为允许私聊的 QQ 号数组
+# private_list = []                         # 填入允许私聊的 QQ 号字符串，空白名单不接收私聊
 # group_list_type = "whitelist"             # [可选] 群聊过滤模式："whitelist" 或 "blacklist"
-# group_list = []                           # 替换为允许接收消息的 QQ 群号数组
+# group_list = []                           # 空白名单不接收群消息。旧配置省略过滤项时默认使用空黑名单。
 
 # --- [插件 6/13] Phone：Purrcept Go 安卓协同客户端（需 uv sync --extra phone，推荐用 `purrcept-phone` 配置） ---
 # [[plugins]]
@@ -286,6 +313,7 @@ level = "INFO"
 
 # --- 上下文摘要与媒体裁剪 ---
 # [context]
+# recall_mode = "off"                       # off 不自动召回，inject 注入相关笔记，shadow 仅评估。后两者可能额外调用判断模型。
 # summary_trigger = 0.8                     # 上下文占用达 80% 时触发旧轮次摘要压缩
 # summary_target = 0.5                      # 摘要压缩目标占用比例（须小于 summary_trigger）
 # input_reserve_fraction = 0.1              # 为系统指令与下轮新刺激预留的窗口比例
@@ -307,7 +335,7 @@ level = "INFO"
 # source_bytes = 262144                     # 单次行动代码最大字节数（默认 256 KiB）
 # output_bytes = 262144                     # 单次行动 print 输出最大字节数（默认 256 KiB）
 # max_workers = 4                           # 隔离 Worker 最大并发数
-# max_calls = 32                            # 单次行动允许的跨进程能力调用上限
+# max_calls = 64                            # 单次行动允许的跨进程能力调用上限
 # worker_memory_bytes = 536870912           # 单个隔离 Worker 内存上限（默认 512 MiB）
 # pending_input_bytes = 268435456           # 待发送刺激队列字节上限（默认 256 MiB）
-# frame_bytes = 67108864                    # 单帧 IPC 消息字节上限（默认 64 MiB）
+# frame_bytes = 2097152                     # 单帧 IPC 消息字节上限（默认 2 MiB）

@@ -62,7 +62,7 @@ def config(directory: Path) -> EngineConfig:
                     "max_output_tokens": 1000,
                 }
             },
-            "subject": {"foreground": "main"},
+            "subject": {"foreground": "main", "attention_batch_seconds": 0.0},
         }
     )
 

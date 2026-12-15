@@ -317,6 +317,7 @@ async def test_foreground_receives_native_audio_after_explicit_file_read(
             },
             "subject": {
                 "foreground": "main",
+                "attention_batch_seconds": 0.0,
             },
         },
         base_dir=tmp_path,

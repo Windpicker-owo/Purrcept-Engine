@@ -64,15 +64,15 @@ def test_configuration_resolves_and_freezes_startup_snapshot(tmp_path: Path) -> 
     assert not hasattr(config.subject, "reflection")
     assert not hasattr(config.subject, "behavior_review_enabled")
     assert config.subject.foreground_retry.attempts == 2
-    assert config.subject.foreground_retry.attempt_seconds == 120
-    assert config.subject.foreground_retry.total_seconds == 180
+    assert config.subject.foreground_retry.attempt_seconds == 240
+    assert config.subject.foreground_retry.total_seconds == 420
     assert config.subject.summary_retry.attempts == 2
     assert config.subject.attention_retry.attempt_seconds == 5
     assert config.subject.attention_retry.total_seconds == 8
-    assert config.subject.foreground_turn.max_requests == 8
-    assert config.subject.foreground_turn.total_seconds == 600
+    assert config.subject.foreground_turn.max_requests == 24
+    assert config.subject.foreground_turn.total_seconds == 1200
     assert config.subject.proactive_thinking is False
-    assert config.subject.proactive_idle_seconds == 300
+    assert config.subject.proactive_idle_seconds == 600
     assert config.storage == StorageSettings()
     assert config.storage.history_retention_days == 60
     assert config.storage.evidence_ttl_hours == 24
@@ -110,10 +110,38 @@ def test_minimal_single_model_config_infers_defaults_and_local_no_auth(tmp_path:
     assert config.schema_version == 2
     assert isinstance(main_model, GenerationModelSettings)
     assert main_model.context_window == 64000
-    assert main_model.max_output_tokens == 4096
+    assert main_model.max_output_tokens == 16384
     assert main_model.reasoning_effort is None
     assert main_model.api_key.get_secret_value() == "local-no-auth"
     assert config.subject.attention is None
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ({}, (2, 5, 8)),
+        ({"attempts": 1}, (1, 5, 8)),
+        ({"attempt_seconds": 3.0}, (2, 3, 8)),
+        ({"attempts": 3, "attempt_seconds": 4.0, "total_seconds": 11.0}, (3, 4, 11)),
+    ],
+)
+def test_partial_attention_retry_preserves_short_deadlines(
+    override: dict[str, int | float], expected: tuple[int, int, int]
+) -> None:
+    """判断重试的部分配置不能继承前台几分钟的超时。"""
+    subject = SubjectSettings.model_validate({"foreground": "main", "attention_retry": override})
+    retry = subject.attention_retry
+    assert (retry.attempts, retry.attempt_seconds, retry.total_seconds) == expected
+
+
+def test_small_window_only_limits_implicit_output() -> None:
+    """小窗口保留输入空间；显式输出限额必须原样保留或明确拒绝。"""
+    data = {"model": "local", "api_key": "synthetic", "context_window": 8192}
+    assert GenerationModelSettings.model_validate(data).max_output_tokens == 8192 // 3
+    explicit = GenerationModelSettings.model_validate({**data, "max_output_tokens": 4096})
+    assert explicit.max_output_tokens == 4096
+    with pytest.raises(ValidationError, match="max_output_tokens"):
+        GenerationModelSettings.model_validate({**data, "max_output_tokens": 8192})
 
 
 def test_attention_requires_dedicated_decision_model(tmp_path: Path) -> None:
@@ -534,6 +562,18 @@ def test_default_toml_is_valid_v2_starter_with_all_13_plugins_documented(tmp_pat
     assert config.host.data_dir == tmp_path / ".purrcept-engine"
     assert config.subject.foreground == "main"
     assert config.subject.attention is None
+    defaults = SubjectSettings(foreground="main")
+    assert config.subject.attention_batch_seconds == defaults.attention_batch_seconds == 10
+    assert config.subject.attention_batch_size == defaults.attention_batch_size == 20
+    assert (
+        config.subject.observe_inbox_per_source_limit
+        == defaults.observe_inbox_per_source_limit
+        == 20
+    )
+    assert config.subject.foreground_turn == defaults.foreground_turn
+    assert config.subject.foreground_retry == defaults.foreground_retry
+    assert config.subject.proactive_idle_seconds == defaults.proactive_idle_seconds
+    assert config.context.recall_mode == "off"
     assert config.subject.character.name == "小咕"
     assert config.plugins == ()
     assert expand_env_vars("$$literal") == "$literal"
@@ -548,10 +588,10 @@ def test_default_toml_is_valid_v2_starter_with_all_13_plugins_documented(tmp_pat
 
 def test_subject_observe_inbox_per_source_limit_config(tmp_path: Path) -> None:
     base = files("purrcept_engine.app").joinpath("default.toml").read_text(encoding="utf-8")
-    marker = 'foreground = "main"'
+    marker = "observe_inbox_per_source_limit = 20"
     ok_path = tmp_path / "ok.toml"
     ok_path.write_text(
-        base.replace(marker, marker + "\nobserve_inbox_per_source_limit = 12", 1),
+        base.replace(marker, "observe_inbox_per_source_limit = 12", 1),
         encoding="utf-8",
     )
     cfg = load_config(ok_path)
@@ -559,7 +599,7 @@ def test_subject_observe_inbox_per_source_limit_config(tmp_path: Path) -> None:
 
     bad_path = tmp_path / "bad.toml"
     bad_path.write_text(
-        base.replace(marker, marker + "\nobserve_inbox_per_source_limit = 0", 1),
+        base.replace(marker, "observe_inbox_per_source_limit = 0", 1),
         encoding="utf-8",
     )
     with pytest.raises(ConfigError):

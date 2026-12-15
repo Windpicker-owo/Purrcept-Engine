@@ -35,6 +35,7 @@ from purrcept_engine.app.lifecycle import storage_retention_policy
 from purrcept_engine.app.manifest import ProcessConfig, load_process_config
 from purrcept_engine.app.onboarding import (
     find_config_placeholders,
+    qq_filter_warnings,
     render_plugin_guide,
     run_interactive_init,
 )
@@ -281,9 +282,10 @@ def _cmd_check(config_path: Path, *, migrate: bool) -> int:
         EngineHost(config)
         prefix = f"[{key}] " if len(process.subjects) > 1 else ""
         warnings.extend(prefix + item for item in find_config_placeholders(config))
+        warnings.extend(prefix + item for item in qq_filter_warnings(config))
     print(f"配置校验通过（{config_path}）：模型引用、插件声明与本地依赖均正常。")
     if warnings:
-        print("注意：配置中仍包含尚未替换的模板占位值：")
+        print("请核对以下配置：")
         for item in warnings:
             print(f"  ! {item}")
     return 0
@@ -489,6 +491,7 @@ def _cmd_doctor(config_path: Path, *, probe: bool) -> int:
         except ConfigError as error:
             checks.append(("FAIL", f"{prefix}插件声明校验失败：{error}"))
 
+        checks.extend(("WARN", prefix + item) for item in qq_filter_warnings(config))
         placeholders = find_config_placeholders(config)
         if placeholders:
             for item in placeholders:

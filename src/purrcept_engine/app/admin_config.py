@@ -17,12 +17,19 @@ from tomlkit.items import AoT, Array, Comment, InlineTable, Item, Table, Trivia,
 
 from purrcept_engine.app.config import (
     CURRENT_SCHEMA_VERSION,
+    DEFAULT_CONTEXT_WINDOW,
+    DEFAULT_DECISION_INPUT,
+    DEFAULT_OUTPUT_TOKENS,
     MASCOT_PALETTES,
     MASCOT_VARIANTS,
     EngineConfig,
     MascotPalette,
     MascotVariant,
+    RetrySettings,
     StorageSettings,
+    SubjectSettings,
+    TurnSettings,
+    default_output_tokens,
 )
 from purrcept_engine.app.config_migration import detect_schema_version, save_toml_atomic
 from purrcept_engine.app.onboarding import PLUGIN_GUIDES, find_config_placeholders
@@ -31,6 +38,7 @@ from purrcept_engine.infrastructure.locking import InstanceLock
 from purrcept_engine.plugins.live2d.models import ModelProfile
 from purrcept_engine.values import JsonObject, JsonValue
 
+_SUBJECT_DEFAULTS = SubjectSettings(foreground="main")
 _MASKED_SECRET = "********"
 _ENV_REFERENCE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-)?\}")
 _CREDENTIAL_FIELDS = {
@@ -81,8 +89,8 @@ class GeneralPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     data_dir: str = Field(min_length=1, max_length=512)
     console: bool = True
-    web_enabled: bool = True
-    web_port: int = Field(ge=1, le=65535)
+    web_enabled: bool = False
+    web_port: int = Field(ge=0, le=65535)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
 
@@ -91,7 +99,14 @@ class SubjectPayload(BaseModel):
     foreground: str = Field(min_length=1, max_length=64)
     attention: str = ""
     proactive_thinking: bool = False
-    proactive_idle_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    proactive_idle_seconds: float = Field(
+        default=_SUBJECT_DEFAULTS.proactive_idle_seconds, gt=0, allow_inf_nan=False
+    )
+    attention_batch_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    attention_batch_size: int | None = Field(default=None, gt=0)
+    observe_inbox_per_source_limit: int | None = Field(default=None, gt=0)
+    foreground_turn: TurnSettings | None = None
+    foreground_retry: RetrySettings | None = None
     character: CharacterPayload = Field(default_factory=CharacterPayload)
 
 
@@ -119,8 +134,8 @@ class ModelPayload(BaseModel):
     api_key: str = ""
     keep_existing_key: bool = True
     supports_contents: list[Literal["text", "image", "audio", "video"]] | None = None
-    context_window: int = Field(default=64000, gt=0)
-    max_output_tokens: int = Field(default=4096, gt=0)
+    context_window: int = Field(default=DEFAULT_CONTEXT_WINDOW, gt=0)
+    max_output_tokens: int = Field(default=DEFAULT_OUTPUT_TOKENS, gt=0)
     input_limit: int | None = Field(default=None, gt=0)
     reasoning_effort: str | None = Field(default=None, max_length=32)
 
@@ -295,11 +310,21 @@ def read_config_view(config_path: Path | None) -> JsonObject:
 
     validation_error: str | None = None
     placeholder_warnings: list[JsonValue] = []
+    schedule: JsonObject = {}
     try:
         validated = EngineConfig.validate(
             tomllib.loads(text), base_dir=config_path.parent, interpolate_env=True
         )
         placeholder_warnings = list(find_config_placeholders(validated))
+        # 下发解析后的有效预算。配置无效时不给可视化页填一组可能覆盖原文的猜测值。
+        subject = validated.subject
+        schedule = {
+            "attention_batch_seconds": subject.attention_batch_seconds,
+            "attention_batch_size": subject.attention_batch_size,
+            "observe_inbox_per_source_limit": subject.observe_inbox_per_source_limit,
+            "foreground_turn": subject.foreground_turn.model_dump(),
+            "foreground_retry": subject.foreground_retry.model_dump(),
+        }
     except ConfigError as error:
         validation_error = str(error)
 
@@ -324,8 +349,12 @@ def read_config_view(config_path: Path | None) -> JsonObject:
     subj_dict: Mapping[str, object] = subj_sec if is_str_dict(subj_sec) else {}
     char_sec = subj_dict.get("character")
     char_dict: Mapping[str, object] = char_sec if is_str_dict(char_sec) else {}
-    idle_raw = subj_dict.get("proactive_idle_seconds", 300.0)
-    idle_seconds = float(idle_raw) if isinstance(idle_raw, (int, float)) else 300.0
+    idle_raw = subj_dict.get("proactive_idle_seconds")
+    idle_seconds = (
+        float(idle_raw)
+        if isinstance(idle_raw, (int, float))
+        else _SUBJECT_DEFAULTS.proactive_idle_seconds
+    )
 
     models_out: list[JsonValue] = []
     models_sec = raw_data.get("models")
@@ -336,13 +365,13 @@ def read_config_view(config_path: Path | None) -> JsonObject:
             kind = "decision" if item.get("kind") == "decision" else "generation"
             raw_key = str(item.get("api_key", ""))
             hint, env_expr, has_key = _mask_key_hint(raw_key)
-            cw_raw = item.get("context_window", 64000)
-            mot_raw = item.get("max_output_tokens", 4096)
+            window = _read_int(item, "context_window", DEFAULT_CONTEXT_WINDOW)
+            output = _read_int(item, "max_output_tokens", default_output_tokens(window))
             il_raw = item.get("input_limit")
             if isinstance(il_raw, int) and not isinstance(il_raw, bool) and il_raw > 0:
                 input_limit: int | None = il_raw
             else:
-                input_limit = 12000 if kind == "decision" else None
+                input_limit = DEFAULT_DECISION_INPUT if kind == "decision" else None
             raw_contents = item.get("supports_contents")
             if is_obj_list(raw_contents) and all(isinstance(v, str) for v in raw_contents):
                 supports_contents: list[JsonValue] = [str(v) for v in raw_contents]
@@ -361,8 +390,8 @@ def read_config_view(config_path: Path | None) -> JsonObject:
                     "env_expr": env_expr,
                     "has_api_key": has_key,
                     "supports_contents": supports_contents,
-                    "context_window": cw_raw if isinstance(cw_raw, int) else 64000,
-                    "max_output_tokens": mot_raw if isinstance(mot_raw, int) else 4096,
+                    "context_window": window,
+                    "max_output_tokens": output,
                     "input_limit": input_limit,
                     "reasoning_effort": reasoning_effort,
                 }
@@ -432,6 +461,7 @@ def read_config_view(config_path: Path | None) -> JsonObject:
             "attention": str(subj_dict.get("attention", "")),
             "proactive_thinking": bool(subj_dict.get("proactive_thinking", False)),
             "proactive_idle_seconds": idle_seconds,
+            **schedule,
             "character": {
                 "name": str(char_dict.get("name", "") or ""),
                 "one_line": str(char_dict.get("one_line", "") or ""),
@@ -692,12 +722,22 @@ def _apply_visual_update(
         if m.supports_contents is not None:
             entry["supports_contents"] = list(m.supports_contents)
         if m.kind == "generation":
-            entry["context_window"] = m.context_window
-            entry["max_output_tokens"] = m.max_output_tokens
-            if m.input_limit is not None:
-                entry["input_limit"] = m.input_limit
-            elif "input_limit" in entry:
-                del entry["input_limit"]
+            # 未改动的隐式额度继续跟随默认策略，避免只编辑角色也固化旧上限。
+            if "context_window" in m.model_fields_set and (
+                "context_window" in previous or m.context_window != DEFAULT_CONTEXT_WINDOW
+            ):
+                entry["context_window"] = m.context_window
+            window = _read_int(entry, "context_window", DEFAULT_CONTEXT_WINDOW)
+            if "max_output_tokens" in m.model_fields_set and (
+                "max_output_tokens" in previous
+                or m.max_output_tokens != default_output_tokens(window)
+            ):
+                entry["max_output_tokens"] = m.max_output_tokens
+            if "input_limit" in m.model_fields_set:
+                if m.input_limit is not None:
+                    entry["input_limit"] = m.input_limit
+                elif "input_limit" in entry:
+                    del entry["input_limit"]
             if m.reasoning_effort is not None:
                 effort_val = m.reasoning_effort.strip()
                 if effort_val:
@@ -714,7 +754,12 @@ def _apply_visual_update(
             ):
                 if extra_key in entry:
                     del entry[extra_key]
-            entry["input_limit"] = m.input_limit if m.input_limit is not None else 12000
+            if "input_limit" in m.model_fields_set:
+                if m.input_limit is None:
+                    if "input_limit" in entry:
+                        del entry["input_limit"]
+                elif "input_limit" in previous or m.input_limit != DEFAULT_DECISION_INPUT:
+                    entry["input_limit"] = m.input_limit
 
     subj_tbl = _ensure_table(doc, "subject")
     subj_tbl["foreground"] = payload.subject.foreground
@@ -726,8 +771,36 @@ def _apply_visual_update(
         subj_tbl["attention"] = att_val
     elif "attention" in subj_tbl:
         del subj_tbl["attention"]
-    subj_tbl["proactive_thinking"] = payload.subject.proactive_thinking
-    subj_tbl["proactive_idle_seconds"] = payload.subject.proactive_idle_seconds
+    if "proactive_thinking" in payload.subject.model_fields_set:
+        subj_tbl["proactive_thinking"] = payload.subject.proactive_thinking
+    for key in (
+        "proactive_idle_seconds",
+        "attention_batch_seconds",
+        "attention_batch_size",
+        "observe_inbox_per_source_limit",
+    ):
+        value = getattr(payload.subject, key)
+        if (
+            key in payload.subject.model_fields_set
+            and value is not None
+            and (key in subj_tbl or value != getattr(_SUBJECT_DEFAULTS, key))
+        ):
+            subj_tbl[key] = value
+
+    # 只更新客户端实际提交的子字段，兼容只改重试次数的旧配置和旧版面板。
+    for section, policy, defaults in (
+        ("foreground_turn", payload.subject.foreground_turn, _SUBJECT_DEFAULTS.foreground_turn),
+        ("foreground_retry", payload.subject.foreground_retry, _SUBJECT_DEFAULTS.foreground_retry),
+    ):
+        if policy is None:
+            continue
+        for field, value in policy.model_dump(exclude_unset=True).items():
+            if value != getattr(defaults, field) or (
+                section in subj_tbl and field in subj_tbl[section]
+            ):
+                if section not in subj_tbl:
+                    subj_tbl[section] = tomlkit.table()
+                subj_tbl[section][field] = value
 
     char_tbl = _ensure_table(subj_tbl, "character")
     char_tbl["name"] = payload.subject.character.name

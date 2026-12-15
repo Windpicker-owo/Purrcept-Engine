@@ -29,6 +29,28 @@ import { describe, expect, it } from "vitest";
         expect(paths.size).toBe(6);
       });
 
+      it("呆毛小耳连续转头时，发梢不会跳回额头", () => {
+        const eng = new VolumetricCatEngine();
+        eng.setVariant("ahoge");
+        for (const axis of ["roll", "yaw", "pitch"] as const) {
+          let previous: number[] | undefined;
+          let maxDelta = 0;
+          for (let step = -200; step <= 200; step++) {
+            eng[axis].x = step * 0.002;
+            const path = eng.computeFrame(0).silPath;
+            const points = path.match(/-?\d+\.\d+/g)!.map(Number);
+            if (previous) {
+              for (let i = 0; i < points.length; i++) {
+                maxDelta = Math.max(maxDelta, Math.abs(points[i]! - previous[i]!));
+              }
+            }
+            previous = points;
+          }
+          expect(maxDelta, axis).toBeLessThan(1);
+          eng[axis].x = 0;
+        }
+      });
+
       it("5 套色环可稳定校验且干活态持续生成前后遮挡的实心 3D 体素方块", () => {
         expect(CAT_PALETTES.map((p) => p.id)).toEqual(["cobalt", "dusk", "coral", "glacial", "ember"]);
         expect(normalizePalette("dusk")).toBe("dusk");

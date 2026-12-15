@@ -106,6 +106,8 @@ def test_interactive_init_wizard_generates_valid_cloud_and_local_configs(tmp_pat
             "傲娇猫娘助手",
             "y",
             "n",
+            "",
+            "",
         ]
     )
     buf = io.StringIO()
@@ -123,7 +125,7 @@ def test_interactive_init_wizard_generates_valid_cloud_and_local_configs(tmp_pat
     assert any(p.entry == "notebook" for p in loaded_cloud.plugins)
 
     local_answers = iter(
-        ["2", "http://127.0.0.1:11434/v1", "qwen2.5:14b", "", "n", "小咕", "", "n", "n"]
+        ["2", "http://127.0.0.1:11434/v1", "qwen2.5:14b", "", "n", "小咕", "", "n", "n", "", ""]
     )
     local_toml = run_interactive_init(
         tmp_path / "local.toml",

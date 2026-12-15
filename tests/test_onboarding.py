@@ -70,7 +70,7 @@ def test_run_interactive_init_deepseek_preserves_comments_and_starter_plugins(
     assert loaded.subject.character.one_line == "住在桌面的温柔伙伴。"
     main_model = loaded.models["main"]
     assert isinstance(main_model, GenerationModelSettings)
-    assert main_model.model == "openai/deepseek-chat"
+    assert main_model.model == "openai/deepseek-flash"
     assert main_model.api_base == "https://api.deepseek.com/v1"
     assert [p.entry for p in loaded.plugins] == ["notebook", "bed", "clock"]
 
@@ -143,6 +143,44 @@ def test_run_interactive_init_with_optional_jev_decision_model(
     assert att.model == "openrouter/typesafe/jev-1.13"
     assert att.input_limit == 12000
     assert att.supports_contents == ("text", "image")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "capacity", "seconds", "size", "requests", "output"),
+    [
+        ("1", "", 3, 12, 16, 16384),
+        ("", "", 10, 20, 24, 16384),
+        ("3", "", 5, 20, 24, 32768),
+        ("3", "8192 2048", 5, 20, 24, 2048),
+    ],
+)
+def test_init_writes_selected_budgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    capacity: str,
+    seconds: int,
+    size: int,
+    requests: int,
+    output: int,
+) -> None:
+    """预设写入普通字段，用户确认的端点容量优先。"""
+    monkeypatch.setattr(onboarding, "_web_extra_installed", lambda: False)
+    path = tmp_path / "purrcept.toml"
+    path.write_bytes(
+        onboarding.run_interactive_init(
+            path,
+            input_fn=_scripted_input(["1", "", "", "", "n", "", "", "n", scenario, capacity]),
+            output=io.StringIO(),
+        )
+    )
+    config = load_config(path, environ={"DEEPSEEK_API_KEY": "synthetic"})
+    assert config.subject.attention_batch_seconds == seconds
+    assert config.subject.attention_batch_size == size
+    assert config.subject.foreground_turn.max_requests == requests
+    model = config.models["main"]
+    assert isinstance(model, GenerationModelSettings)
+    assert model.max_output_tokens == output
 
 
 def test_run_interactive_init_skip_option_returns_default_template(tmp_path: Path) -> None:
