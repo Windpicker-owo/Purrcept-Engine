@@ -6,7 +6,20 @@
      * - 5 tasteful narrow-span analogous gradient palettes (persisted per character as `mascot_palette`)
      */
 
-    export type MascotVariant = "classic" | "fold" | "ahoge" | "round" | "flop" | "lynx";
+    import {
+          DEFAULT_PIXEL_VFX_CONFIG,
+          PixelVfxSystem,
+          pixelVfxHasContent,
+          renderPixelVfxLayer,
+          renderPixelVfxSvg,
+          type PixelVfxConfig,
+          type PixelVfxSnapshot,
+          type PixelVfxSvgTarget,
+        } from "./pixelVfx";
+
+        export { DEFAULT_PIXEL_VFX_CONFIG, pixelVfxHasContent, type PixelVfxConfig, type PixelVfxSnapshot, type PixelVfxSvgTarget };
+
+        export type MascotVariant = "classic" | "fold" | "ahoge" | "round" | "flop" | "lynx";
 
     export type MascotPalette = "cobalt" | "dusk" | "coral" | "glacial" | "ember";
 
@@ -215,6 +228,7 @@
       ribbons: RibbonFrame[];
       backCubes: VoxelCubeFrame[];
       frontCubes: VoxelCubeFrame[];
+      pixelVfx: PixelVfxSnapshot;
       paletteId: MascotPalette;
       cutoutWidth: number;
     }
@@ -246,18 +260,6 @@
       eyeScale: [number, number];
     }
 
-    interface SurgeRibbon {
-      id: number;
-      age: number;
-      life: number;
-      startAngle: number;
-      speed: number;
-      rad: number;
-      tiltX: number;
-      tiltZ: number;
-      tailSlots: number;
-      drift: number;
-    }
 
     type Mat3 = [number, number, number, number, number, number, number, number, number];
     type EyePoly = [number, number][];
@@ -279,22 +281,6 @@
     const rand = (a: number, b: number): number => a + Math.random() * (b - a);
     const makeSpring = (val: number): Spring => ({ x: val, v: 0, t: val });
 
-    function hash01(seed: number): number {
-      let x = (seed | 0) ^ 0x9e3779b9;
-      x = Math.imul(x ^ (x >>> 16), 0x85ebca6b);
-      x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35);
-      return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
-    }
-
-    function easeGrowPop(t: number): number {
-      const u = clamp(t, 0, 1);
-      if (u <= 0) return 0;
-      if (u >= 1) return 1;
-      const c1 = 1.45;
-      const c3 = c1 + 1;
-      const m = u - 1;
-      return 1 + c3 * m * m * m + c1 * m * m;
-    }
 
     function stepSpring(s: Spring, omega: number, zeta: number, dt: number): void {
       const f = -2 * zeta * omega * s.v - omega * omega * (s.x - s.t);
@@ -416,7 +402,38 @@
     }
 
     /** 将一批 3D 实心立方体按背面剔除＋三面明暗＋画家算法渲染至与 SVG viewBox(0..300) 对齐的 Canvas。 */
-    export function renderSolidVoxelLayer(
+    /** 渲染单层 3D 像素粒子星流与双级 HDR Bloom（isBack=true 背面层 / false 前景层）。 */
+        export function renderPixelParticleLayer(
+          ctx: CanvasRenderingContext2D,
+          widthPx: number,
+          heightPx: number,
+          snap: PixelVfxSnapshot,
+          paletteId: MascotPalette,
+          dark: boolean,
+          isBack: boolean,
+          tx: number,
+          ty: number,
+          bloomCanvas?: HTMLCanvasElement | null,
+        ): void {
+          const palette = PALETTE_MAP[paletteId] ?? PALETTE_MAP.cobalt;
+          renderPixelVfxLayer(ctx, widthPx, heightPx, snap, palette, dark, isBack, tx, ty, bloomCanvas);
+        }
+
+        /** 零 Canvas 纯 SVG 渲染单层 3D 像素粒子星流与径向溢光（彻底免疫 Windows GPU Canvas2D 闪屏）。 */
+        export function renderPixelParticleSvg(
+          target: PixelVfxSvgTarget,
+          snap: PixelVfxSnapshot,
+          paletteId: MascotPalette,
+          dark: boolean,
+          isBack: boolean,
+          tx: number,
+          ty: number,
+        ): boolean {
+          const palette = PALETTE_MAP[paletteId] ?? PALETTE_MAP.cobalt;
+          return renderPixelVfxSvg(target, snap, palette, dark, isBack, tx, ty);
+        }
+
+        export function renderSolidVoxelLayer(
       ctx: CanvasRenderingContext2D,
       widthPx: number,
       heightPx: number,
@@ -776,146 +793,6 @@
       resting: "sleep",
     };
 
-    const PIXEL_Z: readonly [number, number][] = [
-      [-1, -1.5], [0, -1.5], [1, -1.5],
-      [0.5, -0.5], [-0.5, 0.5],
-      [-1, 1.5], [0, 1.5], [1, 1.5],
-    ];
-
-    interface OrbitEvalResult {
-      pos: [number, number, number];
-      n1: [number, number, number];
-      n2: [number, number, number];
-    }
-
-    function makeOrbitEval(
-      rad: number, tiltX: number, tiltZ: number, yWaveAmp = 0, yOffset = 0,
-    ): (a: number) => OrbitEvalResult {
-      const rm3 = rotMatrix(0, tiltX, tiltZ);
-      const up = applyMat(rm3, 0, 1, 0);
-      return (a: number): OrbitEvalResult => {
-        const ca = Math.cos(a), sa = Math.sin(a);
-        const pos = applyMat(rm3, ca * rad, yWaveAmp ? Math.sin(a * 2) * yWaveAmp : 0, sa * rad);
-        pos[1] += yOffset;
-        const radN = applyMat(rm3, ca, 0, sa);
-        return { pos, n1: radN, n2: up };
-      };
-    }
-
-    function emitGrowingInterlockStream(
-      list: VoxelCubeFrame[],
-      cfg: {
-        streamId: number;
-        headParam: number;
-        slotStep: number;
-        tailSlots: number;
-        dir: number;
-        evalPoint: (param: number) => OrbitEvalResult;
-        latticeRot: [number, number, number];
-        baseSize: number;
-        tailMinSize: number;
-        headClusterStrength: number;
-        opacity: number;
-        drift: number;
-        tint?: "sleep" | "rose" | null;
-      },
-    ): void {
-      const {
-        streamId, headParam, slotStep, tailSlots, dir, evalPoint,
-        latticeRot, baseSize, tailMinSize, headClusterStrength, opacity, drift, tint = null,
-      } = cfg;
-      if (opacity <= 0.02 || baseSize <= 0.3) return;
-
-      const headSlotF = headParam / slotStep;
-      const headK = dir > 0 ? Math.floor(headSlotF) : Math.ceil(headSlotF);
-      const endK = headK - dir * tailSlots;
-      const stepK = -dir;
-      const [lrx, lry, lrz] = latticeRot;
-
-      for (let k = headK; dir > 0 ? k >= endK : k <= endK; k += stepK) {
-        const dist = (headSlotF - k) * dir;
-        if (dist <= 0 || dist >= tailSlots) continue;
-        const frac = dist / tailSlots;
-
-        const growIn = easeGrowPop(dist / 3.8);
-        const shrinkOut = frac > 0.84 ? smoothstep((1 - frac) / 0.16) : 1.0;
-        const spineTaper = lerp(1.0, Math.max(tailMinSize, 2.75) / baseSize, Math.pow(frac, 0.78));
-
-        const seedBase = streamId * 7919 + k * 104729;
-        const rSize = hash01(seedBase + 1);
-        const rOff1 = (hash01(seedBase + 2) - 0.5) * 2;
-        const rOff2 = (hash01(seedBase + 3) - 0.5) * 2;
-        const rLum = (hash01(seedBase + 4) - 0.5) * 2;
-
-        const pt = evalPoint(k * slotStep);
-        const [px, py, pz] = pt.pos;
-        const [n1x, n1y, n1z] = pt.n1;
-        const [n2x, n2y, n2z] = pt.n2;
-
-        const coreMod = lerp(0.84, 1.18, rSize);
-        const jitterAmp = baseSize * 0.30 * (1 - frac * 0.72) * headClusterStrength;
-        const coreSize = baseSize * coreMod * spineTaper * growIn * (0.20 + 0.80 * shrinkOut);
-
-        if (coreSize <= 0.35) continue;
-
-        const cx = px + (n1x * rOff1 + n2x * rOff2) * jitterAmp;
-        const cy = py + (n1y * rOff1 + n2y * rOff2) * jitterAmp;
-        const cz = pz + (n1z * rOff1 + n2z * rOff2) * jitterAmp;
-
-        list.push({
-          x: cx, y: cy, z: cz,
-          rx: lrx, ry: lry, rz: lrz,
-          size: coreSize,
-          u: clamp(frac + rLum * 0.04, 0, 1),
-          drift,
-          tint,
-          lShift: rLum * 3.5,
-          opacity: opacity * (frac > 0.84 ? lerp(1, 0.35, (frac - 0.84) / 0.16) : 1),
-        });
-
-        if (headClusterStrength > 0.05 && frac < 0.70) {
-          const clusterEnvelope = smoothstep((0.70 - frac) / 0.42);
-          const subCount = frac < 0.28 ? 3 : frac < 0.48 ? 2 : 1;
-
-          for (let s = 0; s < subCount; s++) {
-            const subSeed = seedBase + (s + 1) * 3571;
-            const hPresence = hash01(subSeed + 11);
-            if (hPresence > (0.76 - frac * 0.48) * headClusterStrength) continue;
-
-            const subGrow = easeGrowPop((dist - (0.55 + s * 0.65)) / 3.0);
-            if (subGrow <= 0.05) continue;
-
-            const subEndFrac = 0.72 - s * 0.16;
-            const subRetract = frac < subEndFrac ? smoothstep((subEndFrac - frac) / 0.22) : 0;
-            if (subRetract <= 0.05) continue;
-
-            const hAng = hash01(subSeed + 17) * Math.PI * 2;
-            const hScale = lerp(0.46, 0.92, hash01(subSeed + 23));
-            const hLum = (hash01(subSeed + 29) - 0.5) * 2;
-            const subSize = coreSize * hScale * subGrow * subRetract * (0.65 + 0.35 * clusterEnvelope);
-            if (subSize < 0.65) continue;
-
-            const embedFactor = lerp(0.56, 0.86, hash01(subSeed + 31));
-            const radialDist = (coreSize + subSize) * embedFactor * (0.72 + 0.28 * clusterEnvelope);
-            const ca = Math.cos(hAng), sa = Math.sin(hAng);
-
-            list.push({
-              x: cx + (n1x * ca + n2x * sa) * radialDist,
-              y: cy + (n1y * ca + n2y * sa) * radialDist,
-              z: cz + (n1z * ca + n2z * sa) * radialDist,
-              rx: lrx, ry: lry, rz: lrz,
-              size: subSize,
-              u: clamp(frac + (s - 0.8) * 0.05, 0, 1),
-              drift,
-              tint,
-              lShift: (s === 0 ? 4.5 : -3.5) + hLum * 3.0,
-              opacity,
-            });
-          }
-        }
-      }
-    }
-
     export class VolumetricCatEngine {
       mood: CatMood = "idle";
       variant: MascotVariant = "classic";
@@ -960,8 +837,11 @@
       private hopAt = -10;
       private dizzyAt = -10;
       private clickTimes: number[] = [];
-      private surgeRibbons: SurgeRibbon[] = [];
-      private surgeCounter = 1;
+          readonly pixelVfx = new PixelVfxSystem();
+
+          setPixelVfxConfig(patch: Partial<PixelVfxConfig>): void {
+            this.pixelVfx.setConfig(patch);
+          }
 
       setVariant(next: MascotVariant): void {
         this.variant = normalizeVariant(next);
@@ -972,13 +852,13 @@
       }
 
       setReduceMotion(flag: boolean): void {
-        this.reduceMotion = flag;
-        if (flag) {
-          this.spinTurn.x = this.spinTurn.t = this.spinTurn.v = 0;
-          this.hopAt = -10;
-          this.dizzyAt = -10;
-          this.surgeRibbons = [];
-        }
+            this.reduceMotion = flag;
+            this.pixelVfx.setReduceMotion(flag);
+            if (flag) {
+              this.spinTurn.x = this.spinTurn.t = this.spinTurn.v = 0;
+              this.hopAt = -10;
+              this.dizzyAt = -10;
+            }
       }
 
       setHostPose(pose: HostPose | null): void {
@@ -1017,9 +897,10 @@
             sp.v = 0;
           }
         }
+        this.pixelVfx.setMood(next, this.time, immediate);
       }
 
-      setPointer(nx: number, ny: number, active: boolean): void {
+          setPointer(nx: number, ny: number, active: boolean): void {
         this.pointer.active = active;
         this.pointer.x = clamp(nx, -1, 1);
         this.pointer.y = clamp(ny, -1, 1);
@@ -1042,73 +923,66 @@
       }
 
       triggerHop(): void {
-        if (this.reduceMotion) return;
-        this.hopAt = this.time;
-        this.squash.v -= 2.2;
-      }
+            if (this.reduceMotion) return;
+            this.hopAt = this.time;
+            this.squash.v -= 2.2;
+            this.pixelVfx.spawnRing(1.38, 0, 50, 108, 38);
+          }
 
-      triggerSpin(dir = 1, turns = 1): void {
-        if (this.reduceMotion) return;
-        const delta = Math.PI * 2 * turns * (dir >= 0 ? 1 : -1);
-        this.spinTurn.t = Math.round(this.spinTurn.t / (Math.PI * 2)) * (Math.PI * 2) + delta;
-        this.squash.v += 1.9;
-        this.ty.v -= 20;
-        this.earBack.v += 2.2;
-        this.spawnSurgeRibbons(2, dir >= 0 ? 1 : -1);
-      }
+          triggerSpin(dir = 1, turns = 1): void {
+            if (this.reduceMotion) return;
+            const sDir = dir >= 0 ? 1 : -1;
+            const delta = Math.PI * 2 * turns * sDir;
+            this.spinTurn.t = Math.round(this.spinTurn.t / (Math.PI * 2)) * (Math.PI * 2) + delta;
+            this.squash.v += 1.9;
+            this.ty.v -= 20;
+            this.earBack.v += 2.2;
+            this.pixelVfx.spawnRing(rand(-0.30, 0.30), rand(-0.30, 0.30), 66, 126);
+            this.pixelVfx.spawnBurst(14, 0.85);
+            this.spawnSurgeRibbons(2, sDir);
+          }
 
-      triggerDizzy(): void {
-        if (this.reduceMotion) return;
-        this.dizzyAt = this.time;
-        const dir = Math.random() < 0.5 ? 1 : -1;
-        const delta = Math.PI * 2 * 3 * dir;
-        this.spinTurn.t = Math.round(this.spinTurn.t / (Math.PI * 2)) * (Math.PI * 2) + delta;
-        this.transitionEyes("dizzy");
-        this.spawnSurgeRibbons(2, dir);
-      }
+          triggerDizzy(): void {
+            if (this.reduceMotion) return;
+            this.dizzyAt = this.time;
+            const dir = Math.random() < 0.5 ? 1 : -1;
+            const delta = Math.PI * 2 * 3 * dir;
+            this.spinTurn.t = Math.round(this.spinTurn.t / (Math.PI * 2)) * (Math.PI * 2) + delta;
+            this.transitionEyes("dizzy");
+            this.pixelVfx.spawnBurst(26, 1.15);
+            this.pixelVfx.spawnRing(0.32, 0.24, 62, 138);
+            this.spawnSurgeRibbons(2, dir);
+          }
 
-      /** 瞬发紧实原地生长嵌合体素丝带（用于点击互动、切角色、预览色环等）。 */
-      spawnSurgeRibbons(count = 2, dirPref = 0): void {
-        if (this.reduceMotion) return;
-        for (let i = 0; i < count; i++) {
-          if (this.surgeRibbons.length >= 4) this.surgeRibbons.shift();
-          const dir = dirPref || (i % 2 === 0 ? 1 : -1);
-          this.surgeRibbons.push({
-            id: 500 + (this.surgeCounter++ % 8000),
-            age: 0,
-            life: rand(1.25, 1.65),
-            startAngle: rand(0, Math.PI * 2),
-            speed: dir * rand(3.4, 4.3),
-            rad: rand(90, 102),
-            tiltX: i % 2 === 0 ? rand(0.28, 0.5) : rand(-0.5, -0.28),
-            tiltZ: i % 2 === 0 ? rand(0.2, 0.42) : rand(-0.42, -0.2),
-            tailSlots: 40,
-            drift: rand(-8, 8),
-          });
-        }
-      }
+          /** 瞬发 3D 像素粒子星流涌动（用于点击互动、切角色、预览色环等）。 */
+          spawnSurgeRibbons(count = 2, dirPref = 0): void {
+            if (this.reduceMotion) return;
+            this.pixelVfx.triggerSurge(count, dirPref);
+            this.pixelVfx.spawnBurst(12, 0.85);
+          }
 
-      poke(): void {
-        if (this.reduceMotion) return;
-        const now = this.time;
-        this.clickTimes.push(now);
-        this.clickTimes = this.clickTimes.filter((ts) => now - ts < 1.35);
-        if (this.clickTimes.length >= 5) {
-          this.clickTimes = [];
-          this.triggerDizzy();
-          return;
-        }
-        this.triggerHop();
-        this.nudge(rand(-0.34, 0.34), -0.16, rand(1.6, 2.4));
-        if (Math.random() < 0.45) {
-          this.winkSide = Math.random() < 0.5 ? 0 : 1;
-          this.winkUntil = now + 0.3;
-        }
-        this.spawnSurgeRibbons(2);
-      }
+          poke(): void {
+            if (this.reduceMotion) return;
+            const now = this.time;
+            this.clickTimes.push(now);
+            this.clickTimes = this.clickTimes.filter((ts) => now - ts < 1.35);
+            if (this.clickTimes.length >= 5) {
+              this.clickTimes = [];
+              this.triggerDizzy();
+              return;
+            }
+            this.triggerHop();
+            this.nudge(rand(-0.34, 0.34), -0.16, rand(1.6, 2.4));
+            if (Math.random() < 0.45) {
+              this.winkSide = Math.random() < 0.5 ? 0 : 1;
+              this.winkUntil = now + 0.3;
+            }
+            this.pixelVfx.spawnBurst(22, 1.0);
+            this.pixelVfx.triggerSurge(2);
+          }
 
-      /** 休眠后沿用运动中的眨眼曲线，无需持续计算空闲帧。 */
-      blinkOnce(): void {
+          /** 休眠后沿用运动中的眨眼曲线，无需持续计算空闲帧。 */
+          blinkOnce(): void {
         if (!this.reduceMotion && this.eyeToKey !== "sleep" && this.eyeToKey !== "happy") {
           this.blinkPhase = 0;
           this.doubleBlink = Math.random() < 0.16;
@@ -1162,7 +1036,7 @@
           this.mood === "resting" ||
           this.mood === "humming" ||
           this.drag.active ||
-          this.surgeRibbons.length > 0 ||
+          this.pixelVfx.isActive() ||
           (this.time - this.hopAt >= 0 && this.time - this.hopAt < 0.98) ||
           (this.time - this.dizzyAt >= 0 && this.time - this.dizzyAt < 2.75) ||
           this.time < this.winkUntil + 0.2
@@ -1302,243 +1176,25 @@
             stepSpring(this.blush, 8.5, 0.94, dt);
             stepSpring(this.wLoad, 10.0, 0.94, dt); stepSpring(this.wThink, 10.0, 0.94, dt);
             stepSpring(this.wListen, 10.0, 0.94, dt); stepSpring(this.wRest, 8.0, 0.94, dt); stepSpring(this.wHum, 10.0, 0.94, dt);
-          }
 
-          for (let i = this.surgeRibbons.length - 1; i >= 0; i--) {
-            const sr = this.surgeRibbons[i]!;
-            sr.age += dt;
-            if (sr.age >= sr.life) this.surgeRibbons.splice(i, 1);
           }
         }
-      }
 
-      private buildVoxels(): VoxelCubeFrame[] {
-        const t = this.time;
-        const rm = this.reduceMotion ? 0.15 : 1;
-        const slowDrift = Math.sin(t * 0.45 * rm) * 10;
-        const list: VoxelCubeFrame[] = [];
-
-        // 1. Dizzy continuous interlocking halo overhead
-        const dizzyDt = t - this.dizzyAt;
-        if (dizzyDt >= 0 && dizzyDt < 2.6) {
-          const fade = smoothstep(dizzyDt / 0.2) * smoothstep((2.6 - dizzyDt) / 0.45);
-          emitGrowingInterlockStream(list, {
-            streamId: 91,
-            headParam: t * 5.2,
-            slotStep: 0.085,
-            tailSlots: 32,
-            dir: 1,
-            evalPoint: makeOrbitEval(68, 0.24, 0.05, 0, -64),
-            latticeRot: [0.28, 0.45, 0.1],
-            baseSize: 4.8 * fade,
-            tailMinSize: 2.2 * fade,
-            headClusterStrength: 0.85,
-            opacity: fade,
-            drift: slowDrift,
-          });
-        }
-
-        // 2. Loading ("干活") — signature dual in-place growing interlocking voxel streams
-        const wLoad = clamp(this.wLoad.x, 0, 1);
-        if (wLoad > 0.03) {
-          emitGrowingInterlockStream(list, {
-            streamId: 41,
-            headParam: this.orbitAngle * 1.0,
-            slotStep: 0.056,
-            tailSlots: Math.max(10, Math.round(48 * wLoad)),
-            dir: 1,
-            evalPoint: makeOrbitEval(94, 0.42, 0.28, 5, 0),
-            latticeRot: [0.34, 0.52, 0.16],
-            baseSize: 6.1 * (0.45 + 0.55 * wLoad),
-            tailMinSize: 2.75 * wLoad,
-            headClusterStrength: 1.08 * wLoad,
-            opacity: wLoad,
-            drift: slowDrift - 6,
-          });
-          emitGrowingInterlockStream(list, {
-            streamId: 42,
-            headParam: -this.orbitAngle * 0.88 + Math.PI * 1.92,
-            slotStep: 0.060,
-            tailSlots: Math.max(10, Math.round(44 * wLoad)),
-            dir: -1,
-            evalPoint: makeOrbitEval(88, -0.38, -0.34, 4, 0),
-            latticeRot: [-0.28, -0.44, -0.18],
-            baseSize: 5.5 * (0.45 + 0.55 * wLoad),
-            tailMinSize: 2.65 * wLoad,
-            headClusterStrength: 1.0 * wLoad,
-            opacity: wLoad,
-            drift: slowDrift + 7,
-          });
-        }
-
-        // 3. Thinking ("琢磨") — growing stream periodically snapping into a 13-piece irregular solid voxel Rubik cluster
-        const wThink = clamp(this.wThink.x, 0, 1);
-        if (wThink > 0.03) {
-          const cyc = (t * 0.20 * rm) % 1;
-          let pack = 0;
-          if (this.reduceMotion) pack = 1;
-          else if (cyc > 0.34 && cyc < 0.74) {
-            pack = Math.min(smoothstep((cyc - 0.34) / 0.13), smoothstep((0.74 - cyc) / 0.13));
-          }
-          if (pack < 0.94) {
-            emitGrowingInterlockStream(list, {
-              streamId: 21,
-              headParam: this.orbitAngle * 1.02,
-              slotStep: 0.062,
-              tailSlots: Math.max(10, Math.round(38 * (1 - pack * 0.7))),
-              dir: 1,
-              evalPoint: makeOrbitEval(92, 0.36, 0.26),
-              latticeRot: [0.38, 0.52, 0.14],
-              baseSize: 5.3 * wThink * (1 - pack * 0.65),
-              tailMinSize: 2.5 * wThink * (1 - pack * 0.65),
-              headClusterStrength: 0.98 * (1 - pack),
-              opacity: wThink * (1 - pack),
-              drift: slowDrift,
-            });
-          }
-          if (pack > 0.04) {
-            const cubeRotY = t * 1.25 * rm;
-            const cubeRotX = 0.44 + Math.sin(t * 0.85 * rm) * 0.2;
-            const cm = rotMatrix(cubeRotY, cubeRotX, 0.16);
-            const clusterCx = 82, clusterCy = -48, clusterCz = 32;
-            const parts: readonly [number, number, number, number][] = [
-              [-5.4, -5.4, -5.4, 5.7], [5.4, -5.4, -5.4, 5.5], [-5.4, 5.4, -5.4, 5.4], [5.4, 5.4, -5.4, 5.8],
-              [-5.4, -5.4, 5.4, 5.6], [5.4, -5.4, 5.4, 6.0], [-5.4, 5.4, 5.4, 5.7], [5.4, 5.4, 5.4, 5.3],
-              [9.8, -7.4, 5.0, 3.6], [-9.2, -4.2, 6.5, 3.4], [5.8, 9.4, 4.6, 3.3],
-              [-6.2, -9.2, -2.4, 3.4], [2.2, 2.6, 9.8, 3.9],
-            ];
-            for (let i = 0; i < parts.length; i++) {
-              const [bx, by, bz, bs] = parts[i]!;
-              const g = easeGrowPop(clamp((pack - i * 0.035) / 0.45, 0, 1)) * wThink;
-              if (g <= 0.02) continue;
-              const [tx, ty, tz] = applyMat(cm, bx, by, bz);
-              list.push({
-                x: clusterCx + tx, y: clusterCy + ty, z: clusterCz + tz,
-                rx: cubeRotX, ry: cubeRotY, rz: 0.16,
-                size: bs * g,
-                u: (i / (parts.length - 1)) * 0.85,
-                drift: slowDrift,
-                lShift: i % 3 === 0 ? 4 : i % 3 === 1 ? -3 : 0,
-                opacity: wThink,
-              });
+            const vfxSteps = Math.max(1, Math.ceil(dtClamped / (1 / 60)));
+            const vfxDt = dtClamped / vfxSteps;
+            const dizzyDtNow = this.time - this.dizzyAt;
+            const dizzyActive = dizzyDtNow >= 0 && dizzyDtNow < 2.6;
+            for (let v = 0; v < vfxSteps; v++) {
+              this.pixelVfx.step(
+                vfxDt,
+                this.time,
+                this.mood,
+                this.spinTurn.x,
+                this.drag.active,
+                this.yaw.x,
+                dizzyActive,
+              );
             }
-          }
-        }
-
-        // 4. Listening ("竖耳听") — seamlessly stacked growing voxel EQ columns flanking the ears
-        const wListen = clamp(this.wListen.x, 0, 1);
-        if (wListen > 0.04) {
-          const sides = [-1, 1];
-          for (let sIdx = 0; sIdx < 2; sIdx++) {
-            const side = sides[sIdx]!;
-            for (let col = 0; col < 3; col++) {
-              const wave = this.reduceMotion
-                ? 0.5
-                : 0.5 + 0.5 * Math.sin(t * (4.1 + col * 1.05) + col * 1.35 + sIdx * 0.9);
-              const hFloat = (1.6 + wave * 3.4) * wListen;
-              const maxRow = Math.ceil(hFloat);
-              const x = side * (86 + col * 11.0);
-              const z = 16 - col * 9;
-              for (let row = 0; row < maxRow; row++) {
-                const g = easeGrowPop(clamp(hFloat - row, 0, 1));
-                if (g <= 0.04) continue;
-                const sMod = lerp(0.92, 1.08, hash01(sIdx * 311 + col * 53 + row * 17));
-                list.push({
-                  x, y: 24 - row * 9.0, z,
-                  rx: 0.22, ry: side * -0.35, rz: 0,
-                  size: 4.9 * sMod * g,
-                  u: clamp(1 - row / 5.2, 0, 1),
-                  drift: slowDrift + col * 5,
-                  lShift: row % 2 === 0 ? 2.5 : -2.5,
-                  opacity: wListen * (0.96 - col * 0.05),
-                });
-              }
-            }
-          }
-        }
-
-        // 5. Resting ("打盹") — serene solid voxel Z rising in cool slate-blue
-        const wRest = clamp(this.wRest.x, 0, 1);
-        if (wRest > 0.05) {
-          for (let k = 0; k < 2; k++) {
-            const u = this.reduceMotion ? 0.35 + k * 0.32 : (t * 0.20 + k * 0.5) % 1;
-            const cx = 62 + u * 36 + Math.sin(u * 4.5) * 5;
-            const cy = -24 - u * 64;
-            const cz = 20 - u * 14;
-            const sc = 0.65 + u * 0.38;
-            const op = smoothstep(u / 0.18) * smoothstep((1 - u) / 0.26) * 0.88 * wRest;
-            const m = rotMatrix(-0.28 + Math.sin(t * 0.8 + k) * 0.14 * rm, 0.2, -0.08);
-            for (let i = 0; i < PIXEL_Z.length; i++) {
-              const pt = PIXEL_Z[i]!;
-              const [wx, wy, wz] = applyMat(m, pt[0] * 4.3 * sc, pt[1] * 4.3 * sc, 0);
-              list.push({
-                x: cx + wx, y: cy + wy, z: cz + wz,
-                rx: 0.2, ry: -0.28, rz: -0.08,
-                size: 2.4 * sc,
-                u: i / (PIXEL_Z.length - 1),
-                drift: 0,
-                tint: "sleep",
-                lShift: i % 2 === 0 ? 2 : -2,
-                opacity: op,
-              });
-            }
-          }
-        }
-
-        // 6. Humming ("开心") — cheerful flanking upward growing voxel waves
-        const wHum = clamp(this.wHum.x, 0, 1);
-        if (wHum > 0.04) {
-          for (let sIdx = 0; sIdx < 2; sIdx++) {
-            const side = sIdx === 0 ? -1 : 1;
-            const evalWave = (p: number): OrbitEvalResult => {
-              const u = ((p * 0.35) % 1 + 1) % 1;
-              const env = Math.sin(u * Math.PI);
-              return {
-                pos: [side * (78 + env * 16), 40 - u * 90 + Math.sin(p * 2.1) * 6, Math.cos(p * 1.4) * 24 + 10],
-                n1: [side, 0, 0],
-                n2: [0, 0, 1],
-              };
-            };
-            emitGrowingInterlockStream(list, {
-              streamId: 61 + sIdx,
-              headParam: t * 1.1 * rm + sIdx * 1.6,
-              slotStep: 0.060,
-              tailSlots: 28,
-              dir: 1,
-              evalPoint: evalWave,
-              latticeRot: [0.28, side * -0.4, 0.1],
-              baseSize: 4.8 * wHum,
-              tailMinSize: 2.3 * wHum,
-              headClusterStrength: 0.85 * wHum,
-              opacity: wHum,
-              drift: slowDrift + side * 6,
-            });
-          }
-        }
-
-        // 7. Interactive surge ribbons (triggered on poke, spin, subject switch, palette preview)
-        for (let s = 0; s < this.surgeRibbons.length; s++) {
-          const sr = this.surgeRibbons[s]!;
-          const lifeU = sr.age / sr.life;
-          const env = smoothstep(lifeU / 0.14) * smoothstep((1 - lifeU) / 0.34);
-          if (env <= 0.03) continue;
-          emitGrowingInterlockStream(list, {
-            streamId: sr.id,
-            headParam: sr.startAngle + sr.speed * sr.age,
-            slotStep: 0.060,
-            tailSlots: Math.max(12, Math.round(sr.tailSlots * (0.42 + 0.58 * env))),
-            dir: Math.sign(sr.speed) || 1,
-            evalPoint: makeOrbitEval(sr.rad + lifeU * 10, sr.tiltX, sr.tiltZ),
-            latticeRot: [0.32, 0.48, 0.16],
-            baseSize: 5.6 * env,
-            tailMinSize: 2.5 * env,
-            headClusterStrength: 1.02 * env,
-            opacity: env,
-            drift: slowDrift + sr.drift,
-          });
-        }
-
-        return list;
       }
 
       computeFrame(cutoutWidth = 0): CatRenderFrame {
@@ -1608,27 +1264,65 @@
             })
           : [];
 
-        const allCubes = this.buildVoxels();
-        const backCubes: VoxelCubeFrame[] = [];
-        const frontCubes: VoxelCubeFrame[] = [];
-        for (let i = 0; i < allCubes.length; i++) {
-          const c = allCubes[i]!;
-          if (c.z < -6) backCubes.push(c);
-          else frontCubes.push(c);
-        }
+        const pixelVfx = this.pixelVfx.snapshot(
+              clamp(this.wThink.x, 0, 1),
+              clamp(this.wListen.x, 0, 1),
+              clamp(this.wRest.x, 0, 1),
+            );
+            const backCubes: VoxelCubeFrame[] = [];
+            const frontCubes: VoxelCubeFrame[] = [];
+            for (let i = 0; i < pixelVfx.particles.length; i++) {
+              const p = pixelVfx.particles[i]!;
+              const u = clamp(p.life / p.maxLife, 0, 1);
+              const item: VoxelCubeFrame = {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                rx: 0,
+                ry: 0,
+                rz: 0,
+                size: p.size0 * lerp(1.1, 0.38, u),
+                u,
+                drift: p.hueShift,
+                tint: p.tint,
+                opacity: clamp(1 - u, 0, 1),
+              };
+              if (p.z < -4) backCubes.push(item);
+              else frontCubes.push(item);
+            }
+            for (let i = 0; i < pixelVfx.freeDust.length; i++) {
+              const p = pixelVfx.freeDust[i]!;
+              const u = clamp(p.life / p.max, 0, 1);
+              const item: VoxelCubeFrame = {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                rx: 0,
+                ry: 0,
+                rz: 0,
+                size: p.size * lerp(1.05, 0.32, u),
+                u: p.uHue,
+                drift: 0,
+                tint: p.tint,
+                opacity: clamp(1 - u, 0, 1),
+              };
+              if (p.z < -4) backCubes.push(item);
+              else frontCubes.push(item);
+            }
 
-        return {
-          tx: this.tx.x,
-          ty: this.ty.x,
-          silPath,
-          eyes,
-          blushes,
-          thinkDots: [],
-          ribbons: [],
-          backCubes,
-          frontCubes,
-          paletteId: this.palette,
-          cutoutWidth,
+            return {
+              tx: this.tx.x,
+              ty: this.ty.x,
+              silPath,
+              eyes,
+              blushes,
+              thinkDots: [],
+              ribbons: [],
+              backCubes,
+              frontCubes,
+              pixelVfx,
+              paletteId: this.palette,
+              cutoutWidth,
         };
       }
     }

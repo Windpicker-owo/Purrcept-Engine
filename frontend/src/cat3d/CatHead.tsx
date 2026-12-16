@@ -1,8 +1,9 @@
 /**
-     * 3D 活猫头 React 组件（按需 rAF 自动休眠、6 款同源猫耳变体、5 套原地生长嵌合体素色环、拖拽与点击互动）
+     * 3D 活猫头 React 组件（按需 rAF 自动休眠、6 款同源猫耳变体、5 套 3D 像素粒子星流、零 Canvas 纯 SVG 同源合成、拖拽与点击互动）
      */
     import {
       useEffect,
+      useId,
       useImperativeHandle,
       useRef,
       type PointerEvent as ReactPointerEvent,
@@ -11,7 +12,7 @@
     } from "react";
     import {
       VolumetricCatEngine,
-      renderSolidVoxelLayer,
+      renderPixelParticleSvg,
       type CatMood,
       type CatRenderFrame,
       type HostPose,
@@ -25,7 +26,7 @@
       nudge: (dx: number, dy: number, roll: number) => void;
       /** 沿主体切换方向转身，保存成功时默认向右。 */
       spin: (direction?: number) => void;
-      /** 瞬发两道绕头生长的嵌合体素丝带（用于切换色环预览等）。 */
+      /** 瞬发两道绕头生长的 3D 像素粒子星流（用于切换色环预览等）。 */
       surge?: (count?: number) => void;
     }
 
@@ -49,7 +50,7 @@
       ariaLabel?: string;
     }
 
-    /** 保持同一份投影与拖拽状态，在姿态变化或用户互动时唤醒渲染；双层 Canvas 夹住猫头 SVG 实现真实前后遮挡。 */
+    /** 保持同一份投影与拖拽状态，在姿态变化或用户互动时唤醒渲染；同源 SVG 前后双层节点池夹住猫头实体实现真实 Z 轴遮挡，零 Canvas 避免 GPU 合成器闪屏。 */
     export function CatHead({
       ref,
       variant,
@@ -69,6 +70,9 @@
       className = "",
       ariaLabel = "Purrcept 3D 活猫头",
     }: CatHeadProps): ReactElement {
+      const rawUid = useId();
+      const fxUid = `pfx${rawUid.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+
       const engineRef = useRef<VolumetricCatEngine | null>(null);
       if (engineRef.current === null) {
         const e = new VolumetricCatEngine();
@@ -81,8 +85,15 @@
       }
 
       const wrapRef = useRef<HTMLDivElement>(null);
-      const backCanvasRef = useRef<HTMLCanvasElement>(null);
-      const frontCanvasRef = useRef<HTMLCanvasElement>(null);
+      const fxDefsRef = useRef<SVGDefsElement>(null);
+      const backFxRootRef = useRef<SVGGElement>(null);
+      const backHaloRef = useRef<SVGGElement>(null);
+      const backLineRef = useRef<SVGGElement>(null);
+      const backRectRef = useRef<SVGGElement>(null);
+      const frontFxRootRef = useRef<SVGGElement>(null);
+      const frontHaloRef = useRef<SVGGElement>(null);
+      const frontLineRef = useRef<SVGGElement>(null);
+      const frontRectRef = useRef<SVGGElement>(null);
       const rootGRef = useRef<SVGGElement>(null);
       const cutoutRef = useRef<SVGPathElement>(null);
       const bodyRef = useRef<SVGPathElement>(null);
@@ -118,18 +129,6 @@
         [],
       );
 
-      const syncCanvasBuffer = (canvas: HTMLCanvasElement | null): CanvasRenderingContext2D | null => {
-        if (!canvas) return null;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const cssW = canvas.clientWidth || (wrapRef.current ? wrapRef.current.clientWidth * 2 : 360);
-        const px = Math.max(180, Math.min(960, Math.round(cssW * dpr)));
-        if (canvas.width !== px || canvas.height !== px) {
-          canvas.width = px;
-          canvas.height = px;
-        }
-        return canvas.getContext("2d");
-      };
-
       const paintFrame = (frame: CatRenderFrame): void => {
         const transform = `translate(${frame.tx.toFixed(2)} ${frame.ty.toFixed(2)})`;
         rootGRef.current?.setAttribute("transform", transform);
@@ -161,8 +160,8 @@
 
         const blushNodes = [blush0Ref.current, blush1Ref.current];
         blushNodes.forEach((el, i) => {
-          if (!el) return;
           const bl = frame.blushes[i];
+          if (!el) return;
           if (!bl || !bl.visible || bl.opacity < 0.01) {
             el.style.display = "none";
             return;
@@ -177,13 +176,18 @@
         });
 
         const isDark = darkRef.current ?? document.body.classList.contains("night");
-        const bCtx = syncCanvasBuffer(backCanvasRef.current);
-        if (bCtx && backCanvasRef.current) {
-          renderSolidVoxelLayer(
-            bCtx,
-            backCanvasRef.current.width,
-            backCanvasRef.current.height,
-            frame.backCubes,
+        const defs = fxDefsRef.current;
+        if (defs && backFxRootRef.current && backHaloRef.current && backLineRef.current && backRectRef.current) {
+          renderPixelParticleSvg(
+            {
+              root: backFxRootRef.current,
+              haloGroup: backHaloRef.current,
+              lineGroup: backLineRef.current,
+              rectGroup: backRectRef.current,
+              gradPrefix: fxUid,
+              defs,
+            },
+            frame.pixelVfx,
             frame.paletteId,
             isDark,
             true,
@@ -191,16 +195,20 @@
             frame.ty,
           );
         }
-        const fCtx = syncCanvasBuffer(frontCanvasRef.current);
-        if (fCtx && frontCanvasRef.current) {
-          renderSolidVoxelLayer(
-            fCtx,
-            frontCanvasRef.current.width,
-            frontCanvasRef.current.height,
-            frame.frontCubes,
+        if (defs && frontFxRootRef.current && frontHaloRef.current && frontLineRef.current && frontRectRef.current) {
+          renderPixelParticleSvg(
+            {
+              root: frontFxRootRef.current,
+              haloGroup: frontHaloRef.current,
+              lineGroup: frontLineRef.current,
+              rectGroup: frontRectRef.current,
+              gradPrefix: fxUid,
+              defs,
+            },
+            frame.pixelVfx,
             frame.paletteId,
             isDark,
-            true,
+            false,
             frame.tx,
             frame.ty,
           );
@@ -387,12 +395,17 @@
             }
           }}
         >
-          {/* 底色描边只隔开页面文字。背面的体素仅由猫头实体遮挡。 */}
+          {/* 底色描边只隔开页面文字。像素粒子通过同源 SVG 前后层夹住猫头实体，实现真前后遮挡且零 Canvas 闪烁。 */}
           <svg className="ed-cat-svg ed-cat-cutout" viewBox="0 0 300 300" aria-hidden="true">
             <path ref={cutoutRef} fill={cutoutColor} stroke={cutoutColor} strokeLinejoin="round" strokeLinecap="round" style={{ display: "none" }} />
           </svg>
-          <canvas ref={backCanvasRef} className="ed-cat-fx ed-cat-fx-back" aria-hidden="true" />
           <svg className="ed-cat-svg" viewBox="0 0 300 300" aria-hidden="true">
+            <defs ref={fxDefsRef} />
+            <g ref={backFxRootRef} style={{ display: "none" }}>
+              <g ref={backHaloRef} />
+              <g ref={backLineRef} />
+              <g ref={backRectRef} />
+            </g>
             <g ref={rootGRef}>
               <path ref={bodyRef} fill="var(--ed-cat-fill)" />
               <ellipse ref={blush0Ref} rx="12.5" ry="6.2" fill="var(--ed-blush)" style={{ display: "none" }} />
@@ -400,8 +413,13 @@
               <path ref={eye0Ref} fill="var(--ed-cat-eye)" />
               <path ref={eye1Ref} fill="var(--ed-cat-eye)" />
             </g>
+            <g ref={frontFxRootRef} style={{ display: "none" }}>
+              <g ref={frontHaloRef} />
+              <g ref={frontLineRef} />
+              <g ref={frontRectRef} />
+            </g>
           </svg>
-          <canvas ref={frontCanvasRef} className="ed-cat-fx ed-cat-fx-front" aria-hidden="true" />
         </div>
       );
     }
+    

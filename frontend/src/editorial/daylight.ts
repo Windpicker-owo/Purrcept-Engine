@@ -1,4 +1,4 @@
-/** 首页按浏览器本地时间选择天色与问候。只取本地时钟，不定位或请求天气。 */
+/** 工作区按浏览器本地时间选择天色与问候。只取本地时钟，不定位或请求天气。 */
 import { useEffect, useState } from "react";
 
 const PERIODS = [
@@ -28,11 +28,12 @@ export function daylightAt(now: Date) {
   };
 }
 
-/** 只在封面可见时安排下一次整分钟更新，后台恢复时立刻校准。 */
-export function useDaylight(active: boolean) {
+export type DayPeriod = ReturnType<typeof daylightAt>["period"];
+
+/** 全页背景与输入框共用整分钟更新的时钟，标签页从后台恢复时立刻校准。 */
+export function useDaylight() {
   const [light, setLight] = useState(() => daylightAt(new Date()));
   useEffect(() => {
-    if (!active) return;
     let timer: number;
     const sync = (): void => {
       window.clearTimeout(timer);
@@ -47,6 +48,6 @@ export function useDaylight(active: boolean) {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", sync);
     };
-  }, [active]);
+  }, []);
   return light;
 }

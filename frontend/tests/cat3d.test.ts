@@ -123,4 +123,54 @@ import { describe, expect, it } from "vitest";
         expect(cfg.available && cfg.subject.character.mascot_variant).toBe("lynx");
         expect(cfg.available && cfg.subject.character.mascot_palette).toBe("glacial");
       });
+
+          it("3D 像素粒子星流支持配置项切换，并在干活/互动/降噪模式下行为正确", () => {
+            const eng = new VolumetricCatEngine();
+            expect(eng.pixelVfx.config.withFilament).toBe(true);
+            expect(eng.pixelVfx.config.density).toBe(1.0);
+
+            eng.setPixelVfxConfig({ withFilament: false, density: 1.25 });
+            expect(eng.pixelVfx.config.withFilament).toBe(false);
+            expect(eng.pixelVfx.config.density).toBe(1.25);
+
+            eng.setMood("idle", true);
+            eng.poke();
+            eng.step(0.18);
+            const framePoke = eng.computeFrame(0);
+            expect(framePoke.pixelVfx.freeDust.length).toBeGreaterThan(0);
+            expect(framePoke.pixelVfx.emitters.length).toBeGreaterThan(0);
+            expect(framePoke.pixelVfx.rings.length).toBeGreaterThan(0);
+
+            eng.setReduceMotion(true);
+            const frameRm = eng.computeFrame(0);
+            expect(frameRm.pixelVfx.particles.length).toBe(0);
+            expect(frameRm.pixelVfx.freeDust.length).toBe(0);
+          });
+    
+
+          it("长时间挂机与反复切态后发射器正常回收、半径受控且切回 idle 可彻底休眠", () => {
+            const eng = new VolumetricCatEngine();
+            const moods = ["thinking", "loading", "idle", "listening", "thinking", "idle"] as const;
+            for (let cycle = 0; cycle < 18; cycle++) {
+              eng.setMood(moods[cycle % moods.length]!);
+              for (let step = 0; step < 600; step++) {
+                eng.step(0.05);
+              }
+              expect(eng.pixelVfx.emitters.length).toBeLessThanOrEqual(4);
+              for (const e of eng.pixelVfx.emitters) {
+                expect(e.rad).toBeLessThanOrEqual(165);
+              }
+              for (const p of eng.pixelVfx.particles) {
+                expect(p.z).toBeLessThan(320);
+              }
+            }
+            eng.setMood("idle");
+            for (let step = 0; step < 120; step++) {
+              eng.step(0.05);
+            }
+            expect(eng.pixelVfx.emitters.length).toBe(0);
+            expect(eng.pixelVfx.particles.length).toBe(0);
+            expect(eng.pixelVfx.isActive()).toBe(false);
+          });
+    
     });

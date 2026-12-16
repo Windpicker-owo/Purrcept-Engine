@@ -1,5 +1,5 @@
 /**
- * 首页与对话共用一份草稿和输入框。首页回归极净纸面，让 3D 猫头、姿态与状态成为视觉主角；
+ * 首页与对话共用一份草稿和输入框。输入框沿用工作区的天色，中央留给猫头、姿态与状态。
  * 对话固定采用打磨后的三层降噪，保留自定义称呼、思考中态、出错提示与一键回看轨迹。
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactElement } from "react";
@@ -11,6 +11,8 @@ import { chatTimeline } from "../model/chat-timeline";
 import { blocked } from "../model/controls";
 import { routeHref } from "../model/routes";
 import { ChatStream } from "./ChatStream";
+import { ComposerSky } from "./ComposerSky";
+import type { DayPeriod } from "./daylight";
 import { PanelIcon } from "./PanelIcon";
 import type { SubjectSummary } from "./spreads";
 
@@ -25,6 +27,7 @@ function readSender(key: string): string {
 }
 
 export interface SpreadLiveProps {
+  period: DayPeriod;
   client: PanelClient;
   state: PanelState;
   active: boolean;
@@ -47,7 +50,7 @@ export interface SpreadLiveProps {
 /** 首页从快照读取状态，对话按时间合并输入、文字回复与操作回执。 */
 export function SpreadLive({
   client, state, active, isChat, reduceMotion, displayName, agent, attention, subjectInfos, subjectIndex,
-  drafts, noteCount, senseStats, usageText, onSwitchSubject, onArrowHover, onNudge,
+  drafts, period, noteCount, senseStats, usageText, onSwitchSubject, onArrowHover, onNudge,
 }: SpreadLiveProps): ReactElement {
   const [chatFeed, setChatFeed] = useState<ChatFeed | null>(null);
   const draftKey = client.subjectId ?? "";
@@ -355,6 +358,7 @@ export function SpreadLive({
         {isChat && readError && <div className="inline-error" role="alert">对话刷新失败，{readError}</div>}
         {sendError && <div className="inline-error" role="alert">{sendError}</div>}
         <form className="composer-shell" ref={composer} onSubmit={(event) => void send(event)} autoComplete="off">
+          <ComposerSky period={period} />
           <textarea ref={textarea} aria-label={`向${displayName}发送消息`} rows={1} value={draft} maxLength={8000}
             placeholder={reason || (longName ? "输入消息…" : `给${displayName}发消息…`)}
             onChange={(event) => {

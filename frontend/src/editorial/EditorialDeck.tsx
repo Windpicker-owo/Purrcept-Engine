@@ -11,6 +11,8 @@ import type { AttentionItem } from "../model/attention";
 import { PAGES, routeHref, type Page, type Route } from "../model/routes";
 import { PanelIcon, type PanelIconName } from "./PanelIcon";
 import { PageRail } from "./PageRail";
+import { useDaylight } from "./daylight";
+import { Landscape } from "./Landscape";
 import { SpreadLive } from "./SpreadLive";
 import { SpreadMemory } from "./SpreadMemory";
 import { SpreadSenses } from "./SpreadSenses";
@@ -302,6 +304,7 @@ export function EditorialDeck({
   onToggleDark, onToggleReduceMotion, onRefresh,
 }: EditorialDeckProps): ReactElement {
   const pageIndex = routeToSpreadIndex(route);
+  const { period } = useDaylight();
   const isChat = route.page === "chat";
   const [cmdOpen, setCmdOpen] = useState(false);
   // 离开时保留对话内容，避免退出动画和滚轮翻回时意外变成封面。
@@ -401,7 +404,8 @@ export function EditorialDeck({
   });
 
   return (
-    <div className="ed-root" data-page={pageIndex}>
+    <div className="ed-root" data-page={pageIndex} data-period={period}>
+      <Landscape period={period} interactive={pageIndex === 0 && !reduceMotion} />
       <PageRail index={pageIndex} attention={attention.filter((item) => item.needsUser).length}
         summaries={[
           `${displayName} · ${agent.headline}`,
@@ -444,7 +448,7 @@ export function EditorialDeck({
 
       <main className="spatial-viewport">
         <div className="spatial-deck" key={currentSubjectId} style={{ transform: `translateY(${-pageIndex * 100}%)` }}>
-          <SpreadLive
+          <SpreadLive period={period}
             client={client} state={state} active={pageIndex === 0} isChat={livePage === "chat"} reduceMotion={reduceMotion}
             displayName={displayName} agent={agent} attention={attention} subjectInfos={subjectInfos}
             subjectIndex={subjectIndex} onSwitchSubject={switchSubject} onArrowHover={setArrowPeek}
